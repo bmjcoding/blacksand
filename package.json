@@ -1,0 +1,22 @@
+{
+  "name": "blacksand",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node scripts/test.ts fast",
+    "test:fast": "node scripts/test.ts fast",
+    "test:deep": "node scripts/test.ts deep",
+    "test:all": "node scripts/test.ts all",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tooling/blacksand-t3"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "esbuild": "0.28.2",
+    "fast-check": "4.10.2",
+    "typescript": "7.0.2"
+  }
+}
