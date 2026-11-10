@@ -1,0 +1,7 @@
+# Left by running terraform in a module folder. Modules carry no lock file:
+# the configuration that calls them pins the provider.
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+crash.log

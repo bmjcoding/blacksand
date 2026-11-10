@@ -2,9 +2,9 @@
   "version": 1,
   "channels": {
     "nightly": {
-      "ref": "v0.1.8-nightly.20261104.4179",
-      "sha": "9e85538535c8553901351112ab02dd1dd62db5ee",
-      "evaluatedAt": "2026-11-06T03:35:49.801Z",
+      "ref": "v0.1.9-nightly.20261110.4478",
+      "sha": "20c3dd3689782bfcb1a04332086d08017028c718",
+      "evaluatedAt": "2026-11-10T22:06:37.755Z",
       "leftOut": []
     }
   },

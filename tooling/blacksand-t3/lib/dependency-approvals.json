@@ -1,0 +1,60 @@
+{
+  "note": "The owner's approvals of red-flagged dependency versions (lib/dependency-approvals.mjs). Each entry clears one red flag on one exact version: { \"package\": \"name@version\", \"flag\": \"baseline-unavailable\" | \"new-publisher\" | \"provenance-dropped\" | \"repository-changed\" | \"install-script-added\" | \"new-package-install-script\", \"reason\": \"why you accept it\" }. The evaluator's report prints the entry to add for each held version. Changing this file needs a commit the repository owner signs; the evaluator's key can't.",
+  "approvals": [
+    {
+      "package": "@modelcontextprotocol/sdk@1.32.2",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from modelcontextprotocol/typescript-sdk at tag 1.32.2, the package's own repository"
+    },
+    {
+      "package": "@pierre/highlights@0.5.0",
+      "flag": "new-publisher",
+      "reason": "Published by amadeusdemarzi, a listed maintainer of the @pierre packages who published highlights 0.3.0 and most @pierre/diffs releases"
+    },
+    {
+      "package": "body-parser@2.4.0",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from expressjs/body-parser at tag v2.4.0, the package's own repository"
+    },
+    {
+      "package": "fast-uri@3.1.9",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from fastify/fast-uri at branch v3.x, the package's own repository"
+    },
+    {
+      "package": "nitrogen@0.37.2",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from margelo/nitro at main, the package's own repository"
+    },
+    {
+      "package": "nitrogen@0.37.2",
+      "flag": "repository-changed",
+      "reason": "The nitro repository moved from mrousavy/nitro to margelo/nitro, the author's company organisation; this version was built there"
+    },
+    {
+      "package": "proxy-addr@2.0.8",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from jshttp/proxy-addr at tag v2.0.8, the package's own repository"
+    },
+    {
+      "package": "react-native-nitro-modules@0.37.2",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from margelo/nitro at main, the package's own repository"
+    },
+    {
+      "package": "react-native-nitro-modules@0.37.2",
+      "flag": "repository-changed",
+      "reason": "The nitro repository moved from mrousavy/nitro to margelo/nitro, the author's company organisation; this version was built there"
+    },
+    {
+      "package": "seroval-plugins@1.7.8",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from lxsmnsyc/seroval at main, the package's own repository"
+    },
+    {
+      "package": "seroval@1.7.10",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from lxsmnsyc/seroval at main, the package's own repository"
+    }
+  ]
+}

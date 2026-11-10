@@ -22,6 +22,7 @@
 
 import * as fs from "node:fs";
 
+import { parseLockfile } from "./lockfile.mjs";
 import { compareVersions, lineFloor as floorOf, parseVersion } from "./semver.mjs";
 import { RuleDrift } from "./strip-engine.mjs";
 import { entryOf, parseDocuments } from "./yaml.mjs";
@@ -141,6 +142,34 @@ const spans = (overrides) =>
 export const overrideYamlLines = (overrides = readOverrides()) => [
   ...new Set(spans(overrides).map((s) => `  "${s.name}@>=${s.from} <${s.to}": ${s.to}`)),
 ].join("\n");
+
+/**
+ * The overrides a checkout needs: those whose span holds a version its
+ * pnpm-lock.yaml (`lockText`) locks. pnpm applies an override to every
+ * dependency whose range overlaps the span, not only to the versions in it: with
+ * `zod@>=4.0.0 <4.6.6`, a `^4.6.5` that upstream already locks at 4.6.7 goes back
+ * to 4.6.6. So an override upstream has moved past would only pull its fixed
+ * versions back down. Leaving it out loosens nothing: a resolution that brings a
+ * span's version in anyway still fails, because lib/resolution.mjs
+ * checkResolution checks against every override.
+ */
+export function neededOverrides(lockText, overrides = readOverrides()) {
+  const locked = [...parseLockfile(lockText).packages].filter((pkg) => parseVersion(split(pkg).version));
+  return overrides.filter((o) => locked.some((pkg) => overrideFor(pkg, [o])));
+}
+
+/**
+ * pnpm-workspace.yaml (`yaml`) with `overrides` written at the top of its
+ * `overrides:` map, which must be there exactly once (RuleDrift otherwise).
+ * Unchanged when there are none.
+ */
+export function addOverrides(yaml, overrides) {
+  const anchor = "\noverrides:\n";
+  const found = yaml.split(anchor).length - 1;
+  if (found !== 1) throw new RuleDrift(`pnpm-workspace.yaml: expected 1 match(es) of ${JSON.stringify(anchor)}, found ${found}`, { file: "pnpm-workspace.yaml", anchor });
+  if (!overrides.length) return yaml;
+  return yaml.replace(anchor, () => `${anchor}  # blacksand security overrides (lib/overrides.json)\n${overrideYamlLines(overrides)}\n`);
+}
 
 /** The override covering `pkg` (name@version), or null. */
 export function overrideFor(pkg, overrides = readOverrides()) {

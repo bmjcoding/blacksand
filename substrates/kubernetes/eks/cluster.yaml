@@ -1,0 +1,67 @@
+# The EKS gate's cluster, for eksctl: a template (README, "EKS and Amazon Bedrock", step 5 fills it in).
+# Every value that names an environment is a placeholder; nothing here assumes a Region or an account:
+#   <CLUSTER>                 the cluster's name; the proxy's role is <CLUSTER>-proxy-bedrock (IAM allows 64 characters)
+#   <REGION>                  the cluster's Region, where the proxy calls Bedrock
+#   <ZONE_A>, <ZONE_B>        two of its Availability Zones, for the VPC eksctl makes: the node subnet in one, the proxy subnet in the other
+#   <ACCOUNT_ID>              the account's id
+#   <INFERENCE_PROFILE_ID>    the inference profile the proxy may invoke
+#   <DESTINATION_MODEL_ARNS>  the models behind it, one ARN per destination Region, as AWS lists them:
+#       aws bedrock get-inference-profile --region <REGION> --inference-profile-identifier <INFERENCE_PROFILE_ID> \
+#         --query 'models[].modelArn' --output json | tr -d ' \n'
+#   <your public IP>, <v1.23.2-eksbuild.N>   by hand (see each below)
+# Then:
+#   eksctl create cluster -f cluster.yaml --without-nodegroup --dry-run    # every field checked
+#   eksctl create cluster -f cluster.yaml --without-nodegroup
+# Node groups come next, from `blacksand k8s eks-nodegroups --cluster … --region … --proxy-subnet … --node-subnet …`.
+#
+# The proxy's role may invoke one inference profile, only from Pod Identity's session for the
+# proxy's own ServiceAccount, and the models behind it only through that profile, in its
+# destination Regions alone; it can't use Bedrock API keys at all. For now that's a Claude
+# profile: GPT models wait for zero-data-retention approval (the account's retention is
+# `none`, which Bedrock refuses for models that retain).
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata: { name: <CLUSTER>, region: <REGION>, version: "1.37" }
+availabilityZones: [<ZONE_A>, <ZONE_B>]
+accessConfig: { authenticationMode: API, bootstrapClusterCreatorAdminPermissions: true }
+vpc:
+  nat: { gateway: Single }
+  clusterEndpoints: { privateAccess: true, publicAccess: true }
+  publicAccessCIDRs: ["<your public IP>/32"]
+addons:
+  - name: vpc-cni
+    # aws eks describe-addon-versions --addon-name vpc-cni --kubernetes-version 1.37; check the env key with
+    # aws eks describe-addon-configuration --addon-name vpc-cni --addon-version <it>.
+    version: "<v1.23.2-eksbuild.N>"
+    configurationValues: '{"enableNetworkPolicy":"true","env":{"NETWORK_POLICY_ENFORCING_MODE":"strict"}}'
+  - name: eks-pod-identity-agent
+  - name: coredns
+  - name: kube-proxy
+iam:
+  podIdentityAssociations:
+    - namespace: blacksand-egress
+      serviceAccountName: blacksand-proxy
+      roleName: <CLUSTER>-proxy-bedrock
+      permissionPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: InvokeTheProfile
+            Effect: Allow
+            Action: ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+            Resource: ["arn:aws:bedrock:<REGION>:<ACCOUNT_ID>:inference-profile/<INFERENCE_PROFILE_ID>"]
+            Condition:
+              StringEquals:
+                "aws:PrincipalTag/eks-cluster-name": <CLUSTER>
+                "aws:PrincipalTag/kubernetes-namespace": blacksand-egress
+                "aws:PrincipalTag/kubernetes-service-account": blacksand-proxy
+          - Sid: DestinationModelsOnlyThroughThatProfile
+            Effect: Allow
+            Action: ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+            Resource: <DESTINATION_MODEL_ARNS>
+            Condition:
+              StringLike:
+                "bedrock:InferenceProfileArn": "arn:aws:bedrock:<REGION>:<ACCOUNT_ID>:inference-profile/<INFERENCE_PROFILE_ID>"
+          - Sid: NoBearerKeys
+            Effect: Deny
+            Action: ["bedrock:CallWithBearerToken", "bedrock-mantle:CallWithBearerToken"]
+            Resource: "*"
