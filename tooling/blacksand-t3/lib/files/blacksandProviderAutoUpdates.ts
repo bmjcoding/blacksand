@@ -1,11 +1,13 @@
 // Injected by blacksand (rule provider/automatic-updates-file).
-// T3 updates each provider by itself to the newest release at least
-// MIN_RELEASE_AGE_DAYS old, through the server's one update runner and the same
-// gated, exact-version path as Update now (providerMaintenanceRunner.ts,
-// blacksandReleaseAge.ts), so it waits for any other update into the same place.
-// It acts on upstream's own version checks: when a provider's snapshot shows a
-// settled version newer than the installed one (versionAdvisory behind_latest,
-// with a gated update to run).
+// T3 updates each provider by itself to exactly the version this build's pin.json
+// pins for it (the provider lane: blacksandReleaseAge.ts pinnedProviderVersion),
+// forward only, through the server's one update runner and the same gated,
+// exact-version path as Update now (providerMaintenanceRunner.ts), so it waits for
+// any other update into the same place. It acts on upstream's own version checks,
+// which now read the pin and ask no registry: when a provider's snapshot shows the
+// pinned version newer than the installed one (versionAdvisory behind_latest, with
+// a gated update to run). An installed version at or above the pin reads
+// "current", so nothing moves back.
 //
 // It runs only while no session of that driver is opening, open or still closing,
 // and holds new sessions back until it ends (the session manager's whenDriverIdle),
@@ -80,7 +82,7 @@ export function legacyCodexDaemon(codexHome: string | undefined): boolean {
  * run the two it doesn't:
  * - Native Grok: a minimum Grok's own config requires (required_minimum_version) wins
  *   over the one-version range the update sets, so Grok could install a newer build
- *   than the one shown 3 days old, and no environment can lower it (xai-grok-shell
+ *   than the one pinned, and no environment can lower it (xai-grok-shell
  *   config/resolve/version.rs: resolve_version_bound, clamp_version).
  * - Standalone Codex, while a legacy daemon runs from its package (legacyCodexDaemon),
  *   checked in the executable's own CODEX_HOME, the one its update installs into.

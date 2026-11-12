@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "jobs": {
+    "checks": {"trigger": {"push": {"refs": ["refs/heads/main", "refs/pull/*/head"]}}, "platform": "linux-x64", "size": "large", "minutes": 30},
+    "deep": {"trigger": {"push": {"refs": ["refs/heads/main", "refs/pull/*/head"]}}, "platform": "linux-x64", "size": "large", "minutes": 30},
+    "build": {"trigger": {"push": {"refs": ["refs/heads/main", "refs/pull/*/head"], "paths": ["tooling/blacksand-t3/bin/**", "tooling/blacksand-t3/lib/**", "tooling/blacksand-t3/pin.json", "tooling/blacksand-t3/test/stripped/**", "tooling/blacksand-t3/ci/build-channels.mjs", "tooling/blacksand-t3/ci/is-main.mjs", "tooling/blacksand-t3/ci/render-runner.mjs", "tooling/blacksand-t3/ci/stripped-tests.mjs", "ci/run", "ci/jobs.json"]}}, "platform": "linux-x64", "size": "large", "minutes": 130},
+    "report": {"trigger": {"schedule": "13 * * * *"}, "platform": "linux-x64", "size": "small", "minutes": 20, "needs": ["report", "evaluate-check@last", "evaluate@last"], "outputs": ["watch.json", "state.json"], "secret": "pipeline"},
+    "evaluate": {"trigger": {"push": {"refs": ["refs/heads/main"], "paths": ["tooling/blacksand-t3/lib/dependency-approvals.json", "tooling/blacksand-t3/lib/known-hosts.txt", "tooling/blacksand-t3/lib/known-resolutions.txt", "tooling/blacksand-t3/lib/known-device-tools.txt", "tooling/blacksand-t3/lib/overrides.json", "tooling/blacksand-t3/lib/rules.mjs", "tooling/blacksand-t3/lib/features.mjs"]}}, "platform": "linux-x64", "size": "large", "minutes": 125, "needs": ["report", "evaluate-check@last", "evaluate"], "outputs": ["exit"]},
+    "evaluate-check": {"platform": "linux-x64", "size": "small", "minutes": 30, "needs": ["evaluate", "evaluate-check"], "outputs": ["verdict"]},
+    "trust-sweep": {"trigger": {"schedule": "23 7 * * *"}, "platform": "linux-x64", "size": "large", "minutes": 60},
+    "codeql": {"trigger": {"schedule": "41 5 * * 1"}, "platform": "linux-x64", "size": "large", "minutes": 60, "secret": "code-scanning-token"}
+  }
+}
