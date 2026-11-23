@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Runs one CI job by name, anywhere: in a guest (ci/guest/start.sh calls it as
+# an unprivileged user, in a checkout of the commit), or by hand in a clone.
+#
+#   ci/run JOB
+#
+# The jobs are ci/jobs.json's: what each runs is here, the same commands the
+# GitHub Actions workflows ran, and what triggers it, where, for how long and
+# with which secret is the job table's, read by the launcher from a verified
+# commit only. A guest sets:
+#   CI_OUT     a size-capped folder for the job's outputs (default: a new temporary one)
+#   CI_NEEDS   the outputs of the jobs it needs, one folder each (CI_NEEDS/evaluate/...)
+#   CI_SECRET  a file holding its one secret, when it was granted one
+#   CI_BASE    for a push job with paths: the commit its change is measured from
+#   CI_REF, CI_COMMIT  the ref and commit it runs; CI_KEY, the run's key (a commit, a timer's time, a request)
+#   CI_SIGNER_OUTCOMES  for report: a folder of the signer's outcome records
+# and the plain variables the site's configuration gives the repository (GH_REPO; for the update pipeline,
+# CI_NIGHTLY_HOUR, CI_CLEAN_NIGHT_LINE and CI_TRIPWIRE_SINCE).
+# Every CI result is advice: each machine checks a pin itself before installing it.
+set -euo pipefail
+
+job=${1:?usage: ci/run JOB (one of ci/jobs.json)}
+cd "$(dirname "$0")/.."
+root=$PWD
+: "${CI_OUT:=$(mktemp -d)}"
+: "${CI_NEEDS:=$(mktemp -d)}"
+: "${CI_BASE:=}"
+: "${CI_REF:=}"
+: "${CI_COMMIT:=$(git rev-parse HEAD 2>/dev/null || true)}"
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+# Only nightly is evaluated (tooling/blacksand-t3/docs/updates/evaluator.md).
+CHANNEL=nightly
+
+secret() {
+  [ -n "${CI_SECRET:-}" ] && [ -f "$CI_SECRET" ] || { echo "$job needs its secret, and this run wasn't given one (only the verified default tip is)" >&2; exit 1; }
+  cat "$CI_SECRET"
+}
+
+# install.sh's pnpm, from the registry tarballs it pins by SHA-512.
+pnpm_pinned() {
+  timeout 300 bash -c 'source ./install.sh && install_pnpm "$HOME/.local"'
+  export PATH="$HOME/.local/bin:$PATH"
+}
+
+dev_dependencies() {
+  npm ci --ignore-scripts --no-audit --no-fund
+}
+
+checks() {
+  dev_dependencies
+  npm audit signatures
+  node_modules/.bin/tsc --noEmit
+  node_modules/.bin/tsc --noEmit -p tooling/blacksand-t3
+  node scripts/test.ts fast
+
+  # One script per syntax check (bash -n reads only its first file), with the shell its shebang names.
+  local scripts="blacksand .githooks/pre-push tooling/blacksand-t3/install.sh tooling/blacksand-t3/scripts/*.sh substrates/kubernetes/images/agent-tools.sh substrates/kubernetes/sandbox/steps.sh ci/run ci/guest/*.sh ci/images/*.sh ci/signer/*.sh ci/cloud/*.sh"
+  local script
+  # shellcheck disable=SC2086 # the list above, one word per path
+  for script in $scripts; do
+    case "$(head -n 1 "$script")" in
+      *bash*) bash -n "$script" ;;
+      *) sh -n "$script" ;;
+    esac || { echo "syntax error in $script"; exit 1; }
+  done
+  # shellcheck disable=SC2086
+  shellcheck -S warning $scripts
+
+  # The injected runner is template-literal source; check what /bin/sh on the host runs.
+  (
+    cd tooling/blacksand-t3
+    node ci/render-runner.mjs fragment lib/files/ssh-runner-blacksand.sh "$temp/runner.sh"
+    sh -n "$temp/runner.sh"
+    bash --posix -n "$temp/runner.sh"
+    shellcheck -s sh -S warning -e SC1090,SC3067 "$temp/runner.sh"
+  )
+
+  # The workflows, while any remain (actionlint 1.7.12, checksum pinned; amd64 only).
+  curl -fsSL --max-time 120 -o "$temp/actionlint.tgz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+  echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $temp/actionlint.tgz" | sha256sum -c -
+  tar -xzf "$temp/actionlint.tgz" -C "$temp" actionlint
+  "$temp/actionlint"
+  node tooling/blacksand-t3/ci/check-action-pins.mjs
+
+  (
+    cd tooling/blacksand-t3
+    node -e 'import("./lib/pin.mjs").then((m) => m.readPin()).then((p) => console.log(JSON.stringify(p.channels)))'
+    node -e 'import("./lib/overrides.mjs").then((m) => console.log(m.readOverrides().length, "security overrides,", m.readToolOverrides().length, "device tool overrides"))'
+    node bin/t3 pin-check
+    # The pinned commit itself, not its tag. A guest is no install: it checks as itself.
+    sha=$(node -p "require('./pin.json').channels.nightly.sha")
+    BLACKSAND_T3_UNISOLATED_BUILD=1 node bin/t3 check --ref "$sha"
+  )
+}
+
+deep() {
+  dev_dependencies
+  node scripts/test.ts deep
+}
+
+build() {
+  cd tooling/blacksand-t3
+  local list channel sha
+  list=$(node ci/build-channels.mjs "$CI_BASE")
+  echo "building: $list"
+  [ "$list" = "[]" ] && return 0
+  pnpm_pinned
+  for channel in $(node -e 'for (const c of JSON.parse(process.argv[1])) console.log(c)' "$list"); do
+    echo "== $channel"
+    sha=$(CHANNEL=$channel node -p "require('./pin.json').channels[process.env.CHANNEL].sha")
+    BLACKSAND_T3_UNISOLATED_BUILD=1 node bin/t3 check --ref "$sha" --build
+    # The *.browser.test.tsx ones run in upstream's Playwright project; the image has Chromium's system libraries.
+    (cd build/work/apps/web && pnpm exec playwright install chromium)
+    node ci/stripped-tests.mjs build/work
+    node ci/render-runner.mjs tunnel build/work/packages/ssh/src/tunnel.ts "$temp/runner.sh"
+    sh -n "$temp/runner.sh"
+  done
+}
+
+# Hostile by design: it builds and runs upstream code. Its outputs are only ever a proposal. Each hour, after the watch
+# (report), it first decides whether this is a full run (ci/pipeline/decide.mjs), from the watch's and the last check's
+# outputs and git alone, never from an earlier evaluate output; when it isn't, it ends here, within a minute.
+evaluate() {
+  node ci/pipeline/decide.mjs --key "${CI_KEY:?the guest gives each run its key}" --nightly-hour "${CI_NIGHTLY_HOUR:-}" --report "$CI_NEEDS/report" --check "$CI_NEEDS/evaluate-check@last" \
+    --head "$(git rev-parse HEAD)" --out "$CI_OUT/decision.json"
+  if [ "$(jq -r .run "$CI_OUT/decision.json")" != true ]; then
+    # A quiet hour carries the last full run's outputs forward, its exit as ran-exit, so the watch's alerts commands
+    # read the latest full run even when a quiet hour ends after it (one timed run of a job at a time).
+    local last="$CI_NEEDS/evaluate" f
+    for f in "$last"/*; do
+      case "${f##*/}" in exit | decision.json) ;; *) if [ -e "$f" ]; then cp -R "$f" "$CI_OUT/"; fi ;; esac
+    done
+    if [ -f "$last/exit" ] && [ "$(cat "$last/exit")" != skip ]; then cp "$last/exit" "$CI_OUT/ran-exit"; fi
+    echo skip > "$CI_OUT/exit"
+    return 0
+  fi
+  cd tooling/blacksand-t3
+  pnpm_pinned
+  timeout 900 node --test test/*.test.mjs
+  # Its own last outputs, if this site has them: the pinned release's stage records, used only if they check out (lib/inventory.mjs).
+  local previous="$CI_NEEDS/evaluate/resolved" status=0
+  [ -d "$previous" ] || previous="$temp/none"
+  BLACKSAND_T3_UNISOLATED_BUILD=1 timeout 5400 node bin/t3 evaluate --channel "$CHANNEL" --build --write --stage-from "$previous" \
+    --report "$CI_OUT/report.md" --resolved "$CI_OUT/resolved" --metrics "$CI_OUT/metrics.json" || status=$?
+  echo "$status" > "$CI_OUT/exit"
+  cp pin.json "$CI_OUT/pin.json" 2>/dev/null || true
+}
+
+# A fresh guest, no secret: re-derives every gate it can from git, npm and the advisory sources, and writes the held
+# list (ci/pipeline/held.mjs, its own derivation, not the evaluation's word). An hour with no full run carries the last
+# check's outputs forward, so the next hour's decision and the report read the latest full run.
+evaluate-check() {
+  local evaluation="$CI_NEEDS/evaluate" last="$CI_NEEDS/evaluate-check" outcome
+  # Only an explicit "skip" is a quiet hour: a missing or unreadable result (a guest that died, an archive refused) is a
+  # failed attempt, said as one.
+  outcome=$(cat "$evaluation/exit" 2>/dev/null || echo missing)
+  if [ "$outcome" = skip ]; then
+    # The last check's outputs carry forward; a checked pin waiting for a signature goes as ready/, never as pin/, so
+    # the launcher doesn't hand the signer the same proposal again each hour.
+    if [ -d "$last" ]; then cp -R "$last/." "$CI_OUT/"; fi
+    if [ -d "$CI_OUT/pin" ]; then rm -rf "$CI_OUT/ready"; mv "$CI_OUT/pin" "$CI_OUT/ready"; fi
+    [ -f "$CI_OUT/verdict" ] || echo skipped > "$CI_OUT/verdict"
+    return 0
+  fi
+  # The check's status, in fixed words the report turns into fixed text: a hold is a normal, completed outcome
+  # (evaluate's exit 3: every candidate held); a failure anywhere is said, and the night isn't announced as clean.
+  local status=checked
+  if [ "$outcome" = missing ]; then
+    # No result at all: nothing new was evaluated, so the last held list stands, and the attempt is said as failed.
+    status="evaluation-failed"
+    if [ -f "$last/held.json" ]; then cp "$last/held.json" "$temp/held.json"; else echo '{"releases":[]}' > "$temp/held.json"; fi
+  else
+    # (The held list runs the build's pre-build check on the newest release, as itself: a guest is no install.)
+    BLACKSAND_T3_UNISOLATED_BUILD=1 node ci/pipeline/held.mjs --channel "$CHANNEL" --out "$temp/held.json" || { status="held-list-failed"; echo '{"releases":[]}' > "$temp/held.json"; }
+  fi
+  case "$outcome" in
+    0 | 3) ;;
+    *) status="evaluation-failed" ;;
+  esac
+  echo skipped > "$CI_OUT/verdict"
+  # Exit 0 or 3: the channel moved or every candidate was held; either way the provider CLIs may have moved
+  # (the provider lane), so the candidate pin is checked against main's whenever the evaluation finished.
+  if [ "$outcome" = 0 ] || [ "$outcome" = 3 ]; then
+    if (cd tooling/blacksand-t3 && node bin/t3 pin-check --channel "$CHANNEL" --candidate "$evaluation/pin.json" --resolved "$evaluation/resolved" --result "$temp/verdict"); then
+      cp "$temp/verdict" "$CI_OUT/verdict"
+      # Data only, for the signer, which checks it all again: the pin, the exact main commit it was checked on, the channel.
+      if [ "$(cat "$temp/verdict")" = changed ]; then
+        mkdir "$CI_OUT/pin"
+        cp tooling/blacksand-t3/pin.json "$CI_OUT/pin/pin.json"
+        git rev-parse HEAD > "$CI_OUT/pin/main-sha"
+        echo "$CHANNEL" > "$CI_OUT/pin/channel"
+      fi
+    else
+      status="pin-check-failed"
+      echo failed > "$CI_OUT/verdict"
+    fi
+  fi
+  # The evaluation's resolved lockfiles and stage records, as data for the watch's advisory check, which checks them
+  # against upstream's own lockfile and the build code before it uses them (lib/inventory.mjs), as the alerts job did.
+  # With none (a failed or missing evaluation), the last check's copy stands, as its held list does.
+  if [ -d "$evaluation/resolved" ]; then cp -R "$evaluation/resolved" "$CI_OUT/resolved"; elif [ -d "$last/resolved" ]; then cp -R "$last/resolved" "$CI_OUT/resolved"; fi
+  # Last, once the check is done: the held list, its status, and the nightly run it made up.
+  node ci/pipeline/decide.mjs --mark "$temp/held.json" --status "$status" --key "${CI_KEY:?the guest gives each run its key}" --nightly-hour "${CI_NIGHTLY_HOUR:-}" --check "$last"
+  cp "$temp/held.json" "$CI_OUT/held.json"
+}
+
+# The hourly watch, on the verified default tip, with the pipeline's one secret (a JSON document: the two outside
+# checks' ping addresses, the issues token, and the messenger: the Grok Bot routine's URL and bearer key). It runs today's alerts commands, the
+# held issue against the last full evaluation's exit and report, and the advisory issues against one advisory check
+# over the last check's copy of the resolved lockfiles (checked again before use), which the push message
+# (ci/pipeline/report.mjs) and the next hour's decision read too. A failure here is said through the hourly check's /fail; the job itself passes whenever
+# the push reporter kept its state, so the next hour starts from it (a failed record is never a run's last outputs).
+report() {
+  local evaluation="$CI_NEEDS/evaluate@last" failed=false pinned releases=0 token ran
+  [ -n "${CI_SECRET:-}" ] && [ -f "$CI_SECRET" ] || { echo "report needs its secret, and this run wasn't given one (only the verified default tip is)" >&2; exit 1; }
+  token=$(jq -er '.issuesToken | strings' "$CI_SECRET")
+  # The last full run's exit: a quiet hour's evaluate carries it as ran-exit. Before any full run there's none, and
+  # nothing for the held issue to say.
+  ran=$(cat "$evaluation/exit" 2>/dev/null || true)
+  if [ "$ran" = skip ]; then ran=$(cat "$evaluation/ran-exit" 2>/dev/null || echo skip); fi
+  (
+    cd tooling/blacksand-t3
+    export GH_TOKEN="$token" BLACKSAND_T3_GITHUB_TOKEN="$token" GH_REPO="${GH_REPO:?the site configuration gives this repository GH_REPO}"
+    status=0
+    # One advisory check, over the last check's copy of the resolved lockfiles and stage records (checked again before
+    # use): the advisory issues and the watch both read it. A failed scan leaves no file, which the report says as
+    # coverage it couldn't get: never as a clean answer.
+    if node bin/t3 advisories --channel "$CHANNEL" --resolved "$CI_NEEDS/evaluate-check@last/resolved" --out "$temp/advisories.json"; then
+      node ci/security-issues.mjs advisories "$temp/advisories.json" || status=1
+    else
+      status=1
+      rm -f "$temp/advisories.json"
+    fi
+    # The exit and the report come from the job that ran upstream code: they can open the held issue, never close it.
+    pinned=$(CHANNEL=$CHANNEL node -p "require('./pin.json').channels[process.env.CHANNEL]?.ref ?? ''")
+    node bin/t3 releases --channel "$CHANNEL" --out "$temp/newer.json" || releases=$?
+    if [ "$ran" != skip ]; then
+      node ci/security-issues.mjs held --channel "$CHANNEL" --exit "$ran" --published "" \
+        --pinned "$pinned" --newer "$temp/newer.json" --report "$evaluation/report.md" || status=1
+    fi
+    [ "$releases" = 0 ] || status=1
+    # Figures only, and never the job's failure (a run's figures are counted once, by its time).
+    timeout 300 node ci/security-issues.mjs metrics --channel "$CHANNEL" --run "$evaluation/metrics.json" || echo "warning: the age gate metrics weren't filed" >&2
+    exit "$status"
+  ) || failed=true
+  node ci/pipeline/report.mjs --secret "$CI_SECRET" --check "$CI_NEEDS/evaluate-check@last" --state "$CI_NEEDS/report" \
+    --advisories "$temp/advisories.json" --outcomes "${CI_SIGNER_OUTCOMES:-$temp/none}" --repo "$root" --out "$CI_OUT" \
+    --key "${CI_KEY:?the guest gives each run its key}" --nightly-hour "${CI_NIGHTLY_HOUR:-}" --since "${CI_TRIPWIRE_SINCE:-}" --upstream-failed "$failed"
+}
+
+# The commit-trust differential at full size: the old and new verifiers on 10,000 generated signed histories.
+trust-sweep() {
+  TRUST_HISTORIES=10000 node --test tooling/blacksand-t3/test/trust-port.deep.test.mjs
+}
+
+# CodeQL, only while its licence allows automated analysis of this codebase: the owner says so in the site's
+# configuration (CI_CODEQL_LICENSED=true). The bundle is the one codeql-action v4.39.1 pins (2.27.3), by SHA-256.
+codeql() {
+  if [ "${CI_CODEQL_LICENSED:-}" != true ]; then
+    echo "CodeQL is off: the site's configuration doesn't confirm its licence condition (CI_CODEQL_LICENSED=true)"
+    return 0
+  fi
+  local token language
+  token=$(secret)
+  curl -fsSL --max-time 900 -o "$temp/codeql.tgz" https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.3/codeql-bundle-linux64.tar.gz
+  echo "64518dc413c8e7b5733fee2489e830a899bb1e3f28c8873b5869d5cc90164c5c  $temp/codeql.tgz" | sha256sum -c -
+  tar -xzf "$temp/codeql.tgz" -C "$temp"
+  printf 'paths-ignore:\n  - tooling/blacksand-t3/test/vendor\n' > "$temp/codeql-config.yml"
+  for language in javascript-typescript actions; do
+    "$temp/codeql/codeql" database create "$temp/db-$language" --language="$language" --build-mode=none --source-root="$root" --codescanning-config="$temp/codeql-config.yml"
+    "$temp/codeql/codeql" database analyze "$temp/db-$language" --format=sarif-latest --output="$CI_OUT/$language.sarif" --sarif-category="/language:$language"
+    printf '%s' "$token" | "$temp/codeql/codeql" github upload-results --repository="${GH_REPO:?the site configuration gives this repository GH_REPO}" \
+      --ref="$CI_REF" --commit="$CI_COMMIT" --sarif="$CI_OUT/$language.sarif" --github-auth-stdin
+  done
+}
+
+case "$job" in
+  checks | deep | build | evaluate | evaluate-check | report | trust-sweep | codeql) "$job" ;;
+  *) echo "no job named $job in ci/run" >&2; exit 2 ;;
+esac

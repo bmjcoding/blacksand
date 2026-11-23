@@ -1,54 +1,49 @@
 // Injected by blacksand as @t3tools/provider-core/server/blacksandReleaseAge.
-// Provider updates and ACP Registry installs take only releases at least
-// MIN_RELEASE_AGE_DAYS old, the age the build pipeline requires of every
-// dependency (lib/gates.mjs), so a hijacked release has time to be caught and
-// pulled before anything here installs it.
 //
-// The automatic provider version checks (npm's registry) are kept on purpose:
-// an accepted exception to stripping outbound calls, because the owner updates
-// providers with Update all. They report only a release at least
-// MIN_RELEASE_AGE_DAYS old by npm's publish time, picked the way npm picks it
-// (newestSettledVersion), so the app never offers a release an install would
-// refuse. A native Claude Code install also asks its own release channel
-// (downloads.claude.ai). Its version is only a ceiling: the install is offered
-// the newest npm release at or below it that npm's own publish time shows is
-// MIN_RELEASE_AGE_DAYS old (newestSettledVersion's ceiling). Native and npm
-// releases share version numbers. Muse's channel publishes no release dates, so
-// Muse's check asks nothing (rule provider/muse-version-check-off).
+// The provider lane (docs/updates/provider-updates.md): the version a provider
+// CLI updates to is the one this build's pin.json pins for it
+// (pinnedProviderVersion, from blacksandProviderPins.ts, which the build writes
+// from pin.json's `providers`), never a registry lookup. The evaluator proposes
+// it nightly, under the one rule for waiting (24 hours, and no red flag the
+// owner hasn't approved, lib/gates.mjs providerGate), and each machine re-derives
+// it before it takes the commit. resolveLatestProviderVersion, the only caller of
+// every version lookup (all of them upstream's), returns the pin (rule
+// provider/pinned-versions), so the server asks no registry or channel.
 //
-// A native Grok install asks Grok's own release channel (x.ai/cli/stable), which
-// names one version and no date. Its age counts from when this server first saw
-// that version there (firstSeenChannelVersion): a version this server saw 3 days
-// ago is at least 3 days old. That holds only because the gated Grok update
-// installs exactly that version or nothing, short of a minimum Grok's own config
-// requires (EXACT_UPDATES); it's never paired with an updater that takes whatever
-// the channel names when it runs.
+// Installs still take only releases at least MIN_RELEASE_AGE (24 hours) old for
+// what they pull in: npm's --before, pnpm's minimum release age, uv's
+// --exclude-newer for ACP Registry agents (releaseAgeCutoff), the age the build
+// pipeline requires of every dependency.
+//
+// newestSettledVersion below is what `npm install <name>@latest --before=<cutoff>` would
+// take. The server no longer calls it (since the provider lane nothing asks a registry);
+// test/stripped's tests use it to stand for the version the evaluator would pin.
 //
 // Every update T3 runs by itself, or with Update now, installs exactly the
-// version the check offered (exactUpdateAction, and maintenanceResolver.ts for
-// npm and pnpm), or nothing; an updater that can't isn't run that way, and Settings
-// says why (onlyExactUpdates). The one exception is native Grok's minimum above,
-// which is why T3 never runs that update by itself (docs/updates/provider-updates.md). Update to latest is the user's exception: it runs
-// the vendor's own update to its newest release, with no age gate (latestUpdate).
+// pinned version (exactUpdateAction, and maintenanceResolver.ts for npm and pnpm),
+// or nothing; an updater that can't isn't run that way, and Settings says why
+// (onlyExactUpdates). Native Grok's builds aren't npm's, so no pin names them, and
+// even its exact update would yield to a minimum Grok's own config requires, which
+// is why T3 never runs that update by itself (docs/updates/provider-updates.md).
+// Update to latest is the user's exception: it runs the vendor's own update to its
+// newest release, with no age gate (latestUpdate).
 
-import * as Clock from "effect/Clock";
-import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
-
+import { BLACKSAND_PROVIDER_PINS, BLACKSAND_PROVIDER_PUBLISHED } from "./blacksandProviderPins.ts";
 import type { ProviderMaintenanceCapabilities, ProviderMaintenanceCommandAction } from "./maintenance.ts";
 
-export const MIN_RELEASE_AGE_DAYS = 3;
+// For the tests in upstream's checkout, which import this module by its package path.
+export { BLACKSAND_PROVIDER_PINS, BLACKSAND_PROVIDER_PUBLISHED };
+
+/** The one rule for waiting, as every dependency follows it (lib/gates.mjs MIN_AGE_DAYS): 24 hours. */
+export const MIN_RELEASE_AGE_HOURS = 24;
+/** The same, as messages say it. */
+export const MIN_RELEASE_AGE = "24 hours";
 /** For pnpm's minimum-release-age, which is in minutes. */
-export const MIN_RELEASE_AGE_MINUTES = MIN_RELEASE_AGE_DAYS * 24 * 60;
+export const MIN_RELEASE_AGE_MINUTES = MIN_RELEASE_AGE_HOURS * 60;
 
 /** The newest publish time an install accepts (npm --before, uv --exclude-newer): RFC 3339, whole seconds. */
 export function releaseAgeCutoff(now: number = Date.now()): string {
-  return new Date(now - MIN_RELEASE_AGE_DAYS * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  return new Date(now - MIN_RELEASE_AGE_HOURS * 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 // ---------------------------------------------------------------------------
@@ -289,17 +284,11 @@ const sameRelease = (a: SemVer, b: SemVer) => a.main.every((part, i) => part ===
  * valid publish time is never taken (npm treats a missing one as old enough),
  * and a version key that isn't strict SemVer is skipped (the registry only
  * publishes strict ones).
- *
- * `ceiling`: an exact x.y.z version to stay at or below, such as a native
- * install's update channel. Below the latest tag it takes the tag's place, so it
- * too must be a release npm lists with a valid publish time. Null when it isn't
- * an exact x.y.z version.
  */
 export function newestSettledVersion(
   document: unknown,
   now: number = Date.now(),
   engines: Engines = { node: typeof process === "undefined" ? null : process.version, npm: null },
-  ceiling: string | null = null,
 ): string | null {
   if (!isRecord(document)) return null;
   const { "dist-tags": tags, versions, time } = document;
@@ -307,24 +296,20 @@ export function newestSettledVersion(
   const latest = tags.latest;
   const tagged = parseVersion(latest);
   if (typeof latest !== "string" || !tagged) return null;
-  const capped = ceiling === null ? null : /^\d+\.\d+\.\d+$/.test(ceiling) ? parseVersion(ceiling) : null;
-  if (ceiling !== null && !capped) return null;
-  // The version to stay at or below: the latest tag, or a lower ceiling in its place.
-  const [top, bound] = ceiling !== null && capped && compareVersions(capped, tagged) < 0 ? [ceiling, capped] : [latest, tagged];
   const cutoff = Date.parse(releaseAgeCutoff(now));
   const settled = (version: string) => {
     const published = time[version];
     return typeof published === "string" && Date.parse(published) <= cutoff;
   };
   // npm reads a tag with no publish time as old enough. This offers nothing then, or when the time can't be read.
-  const published = time[top];
+  const published = time[latest];
   if (typeof published !== "string" || Number.isNaN(Date.parse(published))) return null;
-  if (settled(top)) return isRecord(versions[top]) ? top : null;
+  if (settled(latest)) return isRecord(versions[latest]) ? latest : null;
   const candidates = Object.keys(versions).flatMap((version) => {
     const manifest = versions[version];
     const parsed = parseVersion(version);
-    if (!isRecord(manifest) || !parsed || !settled(version) || compareVersions(parsed, bound) > 0) return [];
-    if (parsed.prerelease.length > 0 && !(bound.prerelease.length > 0 && sameRelease(parsed, bound))) return [];
+    if (!isRecord(manifest) || !parsed || !settled(version) || compareVersions(parsed, tagged) > 0) return [];
+    if (parsed.prerelease.length > 0 && !(tagged.prerelease.length > 0 && sameRelease(parsed, tagged))) return [];
     return [{ version, parsed, live: !manifest.deprecated, fits: engineOk(manifest, engines) }];
   });
   // A stable sort, like npm's: equal precedence (build metadata) keeps the document's order.
@@ -339,105 +324,16 @@ export function newestSettledVersion(
 }
 
 // ---------------------------------------------------------------------------
-// First seen on a vendor's channel, for a channel that names one version and no
-// date. Kept in the server's state directory, so a wait outlasts restarts.
-
-const DAY_MS = 86_400_000;
-
-/** When this server first saw each version on each channel: { [channel]: { [version]: epoch ms } }. */
-const FirstSeenFile = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Finite)));
-const decodeFirstSeen = Schema.decodeUnknownEffect(FirstSeenFile);
-const encodeFirstSeen = Schema.encodeEffect(FirstSeenFile);
-
-/**
- * The newest version this server first saw on `channel` at least
- * MIN_RELEASE_AGE_DAYS ago, and no newer than `version`, the one the channel
- * names now; null when none is. `version` must be plain x.y.z. It's recorded
- * the first time it's seen. A channel that has moved back has pulled whatever
- * was above it: nothing above is offered, and a pulled version named again
- * waits from then. One check at a time in this server reads and writes the
- * record; it's written whole to a file of its own, then renamed over the record,
- * so a reader never sees half of it. A record it can't
- * read starts every wait over, an entry dated ahead of the clock that version's
- * wait, and a record it can't write keeps every new version back.
- */
-const firstSeenLock = Semaphore.makeUnsafe(1);
-let firstSeenWrites = 0;
-
-export const settledSinceFirstSeen = Effect.fn("settledSinceFirstSeen")(function* (input: {
-  readonly file: string;
-  readonly channel: string;
-  readonly version: string;
-}) {
-  const current = /^\d+\.\d+\.\d+$/.test(input.version) ? parseVersion(input.version) : null;
-  if (!current) return null;
-  const fs = yield* FileSystem.FileSystem;
-  const now = yield* Clock.currentTimeMillis;
-  const record = yield* fs.readFileString(input.file).pipe(
-    Effect.flatMap(decodeFirstSeen),
-    Effect.orElseSucceed((): typeof FirstSeenFile.Type => ({})),
-  );
-  const seen = { ...record[input.channel] };
-  const added = !(seen[input.version]! <= now);
-  if (added) seen[input.version] = now;
-  const settled = (version: string) => now - seen[version]! >= MIN_RELEASE_AGE_DAYS * DAY_MS;
-  const newest =
-    Object.keys(seen)
-      .flatMap((version) => {
-        const parsed = parseVersion(version);
-        return parsed && settled(version) && compareVersions(parsed, current) <= 0 ? [{ version, parsed }] : [];
-      })
-      .sort((a, b) => compareVersions(b.parsed, a.parsed))[0]?.version ?? null;
-  // Keep what may still settle, and the version offered; drop the rest, and anything
-  // above the version named now: the channel has pulled it, so it waits again if named again.
-  const kept = Object.fromEntries(
-    Object.entries(seen).filter(([version]) => {
-      const parsed = parseVersion(version);
-      return parsed !== null && compareVersions(parsed, current) <= 0 && (!settled(version) || version === newest);
-    }),
-  );
-  if (added || Object.keys(kept).length < Object.keys(seen).length) {
-    const temp = `${input.file}.${process.pid}.${++firstSeenWrites}.tmp`;
-    yield* encodeFirstSeen({ ...record, [input.channel]: kept }).pipe(
-      Effect.flatMap((text) => fs.writeFileString(temp, text)),
-      Effect.andThen(fs.rename(temp, input.file)),
-      Effect.ignore,
-    );
-  }
-  return newest;
-}, (effect) => firstSeenLock.withPermit(effect));
-
-/**
- * The version a channel pointer at `url` (a plain-text x.y.z, such as Grok's
- * https://x.ai/cli/stable) names, once this server has seen it there for
- * MIN_RELEASE_AGE_DAYS (settledSinceFirstSeen, recorded in `file`). Null when
- * the channel can't be read in 4 seconds, or names anything else.
- */
-export const firstSeenChannelVersion = Effect.fn("firstSeenChannelVersion")(function* (url: string, file: string) {
-  const client = yield* HttpClient.HttpClient;
-  const named = yield* client.get(url).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap((response) => response.text),
-    Effect.timeoutOption("4 seconds"),
-    Effect.map((text) => Option.getOrNull(text)?.trim() ?? null),
-    Effect.orElseSucceed(() => null),
-  );
-  return named === null ? null : yield* settledSinceFirstSeen({ file, channel: url, version: named });
-});
-
-// ---------------------------------------------------------------------------
 // Gated updates: the ones T3 runs by itself, and Update now / Update all. npm and
-// pnpm install exactly the version the check reported, as an exact package spec,
-// and hold the whole install to the minimum age as well (--before,
-// minimum-release-age; maintenanceResolver.ts). Each native updater in
-// EXACT_UPDATES installs an exact version too: the one the check reported. For
-// Claude Code, Codex and OpenCode that's an npm release whose own publish time
-// shows it MIN_RELEASE_AGE_DAYS old (newestSettledVersion), an age only because
-// the vendor builds its native and npm releases from the same release, under the
-// same version number, which each entry's source shows. For native Grok it's the
-// version first seen on Grok's own channel MIN_RELEASE_AGE_DAYS ago
-// (firstSeenChannelVersion), and its updater downloads that build from the same
-// host. Any other updater gets no gated update (onlyExactUpdates): one that takes
+// pnpm install exactly the pinned version, as an exact package spec, and hold the
+// whole install to the minimum age as well (--before, minimum-release-age;
+// maintenanceResolver.ts). Each native updater in EXACT_UPDATES installs an exact
+// version too. For Claude Code, Codex and OpenCode that's the pinned npm version,
+// because the vendor builds its native and npm releases from the same release,
+// under the same version number, which each entry's source shows. Native Grok's
+// builds aren't npm's, so no pin names them (pinnedProviderVersion): its entry
+// stays so that Update now can say why it runs nothing. Any other updater gets no
+// gated update (onlyExactUpdates): one that takes
 // no version, such as Homebrew's `brew upgrade`, Pi's `pi update --self` or
 // Muse's launcher, and any upstream adds. Every updater, gated or not, keeps
 // Update to latest (latestUpdate). None of these commands writes the vendor's own
@@ -446,23 +342,35 @@ export const firstSeenChannelVersion = Effect.fn("firstSeenChannelVersion")(func
 type UpdateAction = ProviderMaintenanceCommandAction;
 
 type ExactUpdate = {
-  /** Upstream's arguments for the updater. */
-  readonly args: string;
+  /** Upstream's arguments for the updater, as each release that ships it writes them. */
+  readonly args: ReadonlyArray<string>;
   /** Its command for exactly one version. */
   readonly pin: (update: UpdateAction, version: string) => UpdateAction;
-  /** The version is the one first seen on the vendor's channel, which the driver checks; never npm's. */
+  /** The vendor's builds aren't npm's: no pin names them, and no lookup gives this updater a version. */
   readonly firstSeen?: true;
 };
 
 /** By lock key: each native updater blacksand can make install an exact version. */
 const EXACT_UPDATES = new Map<string, ExactUpdate>([
   // `claude install <version>`, never `claude update` (the newest build, however young).
-  ["claudeAgent-native", { args: "update", pin: (update, version) => ({ ...update, args: ["install", version], command: `${update.command.slice(0, -"update".length)}install ${version}` }) }],
+  ["claudeAgent-native", { args: ["update"], pin: (update, version) => ({ ...update, args: ["install", version], command: `${update.command.slice(0, -"update".length)}install ${version}` }) }],
   // `codex update` reruns Codex's installer (install.sh, install.ps1), which installs CODEX_RELEASE when it's set.
-  ["codex-native", { args: "update", pin: (update, version) => ({ ...update, env: { ...update.env, CODEX_RELEASE: version }, command: `CODEX_RELEASE=${version} ${update.command}` }) }],
+  ["codex-native", { args: ["update"], pin: (update, version) => ({ ...update, env: { ...update.env, CODEX_RELEASE: version }, command: `CODEX_RELEASE=${version} ${update.command}` }) }],
   // `opencode upgrade <version>`, in both generations, with its background updater off
-  // like every other OpenCode process T3 starts (provider/opencode-autoupdate-off).
-  ["opencode-native", { args: "upgrade", pin: (update, version) => ({ ...update, args: ["upgrade", version], env: { ...update.env, OPENCODE_DISABLE_AUTOUPDATE: "1" }, command: `${update.command} ${version}` }) }],
+  // like every other OpenCode process T3 starts (provider/opencode-autoupdate-off). Since
+  // 0.1.11-nightly.20261117.4838 upstream names the curl installer (`--method curl`); it stays after the version.
+  [
+    "opencode-native",
+    {
+      args: ["upgrade", "upgrade --method curl"],
+      pin: (update, version) => ({
+        ...update,
+        args: ["upgrade", version, ...update.args.slice(1)],
+        env: { ...update.env, OPENCODE_DISABLE_AUTOUPDATE: "1" },
+        command: `${update.command.slice(0, -update.args.join(" ").length)}upgrade ${version}${update.args.length > 1 ? ` ${update.args.slice(1).join(" ")}` : ""}`,
+      }),
+    },
+  ],
   // `grok update` with Grok's own version range set to exactly <version>
   // (GROK_MINIMUM_VERSION, GROK_MAXIMUM_VERSION; xai-grok-shell config/resolve/version.rs,
   // where the environment can only narrow it). Grok clamps the channel's version to that
@@ -471,18 +379,68 @@ const EXACT_UPDATES = new Map<string, ExactUpdate>([
   // higher minimum, which wins (clamp_version). So T3 never runs it by itself, only when the
   // user presses Update now (blacksandProviderAutoUpdates.ts, runsByItself). Never `--version <version>`: that branch also
   // writes cli.auto_update=false to the user's Grok config. GROK_INSTALLER=internal makes the
-  // installer the one that downloads Grok's own build grok-<version>-<platform> (from x.ai/cli,
-  // or the same name from Grok's storage mirror), whatever installer Grok's config names (rule
+  // installer the one that downloads Grok's own build grok-<version>-<platform> (from Grok's
+  // own release host or its storage mirror), whatever installer Grok's config names (rule
   // provider/grok-native-updates). Its own background updater stays off meanwhile.
-  ["grok-native", { args: "update", firstSeen: true, pin: (update, version) => ({ ...update, env: { ...update.env, GROK_INSTALLER: "internal", GROK_MINIMUM_VERSION: version, GROK_MAXIMUM_VERSION: version, GROK_DISABLE_AUTOUPDATER: "1" }, command: `GROK_INSTALLER=internal GROK_MINIMUM_VERSION=${version} GROK_MAXIMUM_VERSION=${version} ${update.command}` }) }],
+  ["grok-native", { args: ["update"], firstSeen: true, pin: (update, version) => ({ ...update, env: { ...update.env, GROK_INSTALLER: "internal", GROK_MINIMUM_VERSION: version, GROK_MAXIMUM_VERSION: version, GROK_DISABLE_AUTOUPDATER: "1" }, command: `GROK_INSTALLER=internal GROK_MINIMUM_VERSION=${version} GROK_MAXIMUM_VERSION=${version} ${update.command}` }) }],
 ]);
 
 const isPackageManager = (lockKey: string) => /^(?:npm-global:|pnpm-global$)/.test(lockKey);
 const keepsMinimumAge = (lockKey: string) => isPackageManager(lockKey) || EXACT_UPDATES.has(lockKey);
 
 /**
+ * The version this build installs for a provider (the provider lane): the one
+ * pin.json pins for its npm package, for an install whose updater installs that
+ * exact version (npm, pnpm, and the native installers of Claude Code, Codex and
+ * OpenCode, which share npm's version numbers). Null for anything else, native
+ * Grok included (its channel's builds aren't npm's): those get Update to latest
+ * only. A pinned version older than the installed one is never offered: the
+ * version check reads "current" then, so nothing moves back.
+ */
+/**
+ * The install of exactly the pinned version, when the security fast lane took it under 24 hours old (the publish
+ * time the build carries is later than the 24-hour cutoff; every machine re-derived the fast lane before taking
+ * the pin). The exception covers that one version and nothing it pulls in:
+ * - pnpm excludes exactly `name@version` from its minimum release age (minimumReleaseAgeExclude); strict mode and
+ *   the 24 hours stay for every dependency.
+ * - npm's --before applies to the whole install, and can't exempt one version without letting young dependencies
+ *   in too, so the install is held (null: nothing runs) until the version is 24 hours old. The cutoff never moves.
+ * Anything else is returned as it is: a version old enough, one that isn't the pin, a native installer (no age
+ * flag), or no publish time carried (the install then keeps the 24-hour rule, and waits if it must).
+ */
+export function pinnedInstallAction(
+  capabilities: ProviderMaintenanceCapabilities,
+  version: string | null,
+  action: ProviderMaintenanceCommandAction | null,
+  now: number = Date.now(),
+): ProviderMaintenanceCommandAction | null {
+  const name = capabilities.packageName;
+  if (action === null || version === null || !name) return action;
+  if (!Object.hasOwn(BLACKSAND_PROVIDER_PINS, name) || BLACKSAND_PROVIDER_PINS[name] !== version) return action;
+  const published = Object.hasOwn(BLACKSAND_PROVIDER_PUBLISHED, name) ? Date.parse(BLACKSAND_PROVIDER_PUBLISHED[name] ?? "") : Number.NaN;
+  if (!Number.isFinite(published) || published <= now - MIN_RELEASE_AGE_HOURS * 3_600_000) return action;
+  if (action.lockKey.startsWith("npm-global:")) return null;
+  if (action.lockKey !== "pnpm-global") return action;
+  const strict = "--config.minimum-release-age-strict=true";
+  // Only an install that keeps the age rule strictly gets the one exclusion; anything else is held.
+  if (!action.args.includes(strict)) return null;
+  const exclude = `--config.minimum-release-age-exclude[]=${name}@${version}`;
+  const args = action.args.flatMap((arg) => (arg === strict ? [arg, exclude] : [arg]));
+  const words = action.command.split(" ");
+  const command = words.includes(strict) ? words.flatMap((word) => (word === strict ? [word, exclude] : [word])).join(" ") : `${action.command} ${exclude}`;
+  return { ...action, args, command };
+}
+
+export function pinnedProviderVersion(capabilities: ProviderMaintenanceCapabilities): string | null {
+  const update = capabilities.update;
+  const name = capabilities.packageName;
+  if (update === null || !name || update.lockKey === "grok-native" || !keepsMinimumAge(update.lockKey)) return null;
+  return Object.hasOwn(BLACKSAND_PROVIDER_PINS, name) ? (BLACKSAND_PROVIDER_PINS[name] ?? null) : null;
+}
+
+/**
  * Update to latest: the vendor's own update to its newest release, skipping the
- * MIN_RELEASE_AGE_DAYS wait. That's upstream's command, and for npm and pnpm the
+ * MIN_RELEASE_AGE wait. That's upstream's command, and for npm and pnpm the
  * same install without the age flags this file adds (`<package>@latest`).
  */
 export function latestUpdate(update: UpdateAction): UpdateAction {
@@ -500,17 +458,16 @@ export function exactUpdateAction(update: UpdateAction, version: string | null):
   if (version === null) return null;
   const exact = EXACT_UPDATES.get(update.lockKey);
   if (!exact || !/^\d+\.\d+\.\d+$/.test(version)) return null;
-  if (update.args.join(" ") !== exact.args || !update.command.endsWith(` ${exact.args}`)) return null;
+  const args = update.args.join(" ");
+  if (!exact.args.includes(args) || !update.command.endsWith(` ${args}`)) return null;
   return exact.pin(update, version);
 }
 
 /**
  * `capabilities`, unless its updater can't install an exact version: then no
- * gated update, its command shown, and why. Its version check is dropped with it,
- * so what it reports comes from npm, at least MIN_RELEASE_AGE_DAYS old. An updater
- * whose version is first seen on its vendor's channel has no version until the
- * driver adds that check: never npm's or upstream's. Every updater keeps Update to
- * latest (latestUpdate).
+ * gated update, its command shown, and why. Its version check is dropped with it.
+ * An updater whose vendor's builds aren't npm's (native Grok) has no version:
+ * never npm's or upstream's. Every updater keeps Update to latest (latestUpdate).
  */
 export function onlyExactUpdates(capabilities: ProviderMaintenanceCapabilities): ProviderMaintenanceCapabilities {
   const update = capabilities.update;
@@ -520,8 +477,9 @@ export function onlyExactUpdates(capabilities: ProviderMaintenanceCapabilities):
     const { lookupLatestVersion: _lookup, latestVersionCacheKey: _key, ...rest } = capabilities;
     return { ...rest, latestVersion: null, ...latest };
   }
-  // Codex's and OpenCode's versions come from npm, dated, never from a lookup of their
-  // own; native Claude Code's channel stays, as the ceiling (provider/claude-native-updates-minimum-age).
+  // Codex's and OpenCode's lookups of their own are dropped. Native Claude Code's stays on
+  // the capabilities, as upstream made it; since the provider lane nothing calls it
+  // (provider/pinned-versions), and its version is the pin.
   if (EXACT_UPDATES.has(update.lockKey) && update.lockKey !== "claudeAgent-native") {
     const { lookupLatestVersion: _lookup, latestVersionCacheKey: _key, latestVersion: _version, ...rest } = capabilities;
     return { ...rest, ...latest };
@@ -534,8 +492,8 @@ export function onlyExactUpdates(capabilities: ProviderMaintenanceCapabilities):
     ...(capabilities.compareVersions ? { compareVersions: capabilities.compareVersions } : {}),
     manualCommand: update.command,
     manualReason:
-      `T3 Code (blacksand) doesn't run \`${update.command}\` by itself: it can't install a specific version, so it can't keep to releases at least ${MIN_RELEASE_AGE_DAYS} days old. Use Update to latest to run it now.` +
-      (capabilities.packageName ? ` To have it updated automatically, ${MIN_RELEASE_AGE_DAYS} days after each release, install it with npm or pnpm instead.` : ""),
+      `T3 Code (blacksand) doesn't run \`${update.command}\` by itself: it can't install a specific version, so it can't install the version pin.json pins. Use Update to latest to run it now.` +
+      (capabilities.packageName ? " To have it updated to the pinned version automatically, install it with npm or pnpm instead." : ""),
     ...latest,
   };
 }

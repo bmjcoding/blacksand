@@ -1,0 +1,237 @@
+/* Injected by blacksand and imported after index.css. Deliberately unlayered:
+   unlayered rules beat Tailwind's @layer utilities without !important, which
+   is how the overrides below win. */
+
+:root {
+  /* Everything orange here is the selected theme's accent, so a theme or a
+     custom copy with another accent recolours it all.
+     Ember is the accent lifted a step, for text and links on black. */
+  --t3b-accent: var(--app-theme-accent, var(--primary));
+  --t3b-ember: oklch(from var(--t3b-accent) calc(l + 0.06) c h);
+  --t3b-black: #0a0a0a;
+}
+
+/* ------------------------------------------------------------ night sky -- */
+
+/* BlacksandNightSky.tsx's desert night fades into the chrome, light or dark, like
+   upstream's art, but the fade starts under the far ridge (63% of the 80px box)
+   and eases out to the bottom, so the dunes keep their shape. Upstream's mask
+   starts at 55% and its ::after veil at 28%: they would dim the ridge in dark
+   mode, where the night already meets a black chrome. Upstream's own art keeps
+   both. */
+.sidebar-stage-backdrop:has(> [data-stage-art="blacksand"]) {
+  --t3b-sky-fade: linear-gradient(
+    to bottom,
+    black 0%,
+    black 63%,
+    rgb(0 0 0 / 86%) 69%,
+    rgb(0 0 0 / 62%) 76%,
+    rgb(0 0 0 / 36%) 83%,
+    rgb(0 0 0 / 15%) 90%,
+    rgb(0 0 0 / 4%) 96%,
+    transparent 100%
+  );
+  mask-image: var(--t3b-sky-fade);
+  -webkit-mask-image: var(--t3b-sky-fade);
+}
+
+.sidebar-stage-backdrop:has(> [data-stage-art="blacksand"])::after {
+  display: none;
+}
+
+/* ------------------------------------------------------- version stamp -- */
+
+/* The badge belongs to the window, including while a draft composer is centered.
+   Only a bottom composer that would cover the compact target needs clearance. */
+.chat-composer-lane[data-t3b-version-corner-reserve] {
+  padding-inline-end: calc(env(safe-area-inset-right) + 4rem + var(--chat-lane-inset-end, 0px));
+}
+
+.t3b-version-rail {
+  position: fixed;
+  inset-inline-end: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  z-index: 49;
+  pointer-events: auto;
+}
+
+.t3b-version-stamp {
+  --t3b-version-surface: var(--card);
+  display: inline-flex;
+  position: relative;
+  min-width: 32px;
+  height: 32px;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--t3b-version-surface);
+  box-shadow: 0 0 0 1px var(--t3b-card-edge);
+  color: var(--t3b-ember);
+  font: 700 9.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+}
+
+/* Use ComposerSurface's theme surface and Glass treatment for its neighbor. */
+.dark .t3b-version-stamp { --t3b-version-surface: var(--surface-raised); }
+html[data-theme-id] .t3b-version-stamp { --t3b-version-surface: var(--app-theme-surface-raised); }
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .t3b-version-stamp {
+    background: color-mix(in oklab, var(--t3b-version-surface) var(--glass-opacity), transparent);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+    backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  }
+}
+
+.t3b-version-stamp:focus-visible {
+  box-shadow: 0 0 0 2px var(--t3b-ember);
+}
+
+.t3b-version-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+/* Hidden text keeps its intrinsic width measurable in compact mode. */
+.t3b-version-label { white-space: nowrap; }
+.t3b-version-rail[data-compact] .t3b-version-stamp { width: 32px; gap: 0; }
+.t3b-version-rail[data-compact] .t3b-version-label {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Near-neutral greys warmed a touch toward the accent, so the card sits with
+   whatever colour the theme uses. */
+:root {
+  --t3b-card: color-mix(in oklab, var(--t3b-accent) 3%, #111111);
+  --t3b-card-edge: color-mix(in oklab, var(--t3b-accent) 6%, #1c1c1c);
+  --t3b-card-border: color-mix(in oklab, var(--t3b-accent) 6%, #262626);
+  --t3b-card-text: color-mix(in oklab, var(--t3b-accent) 6%, #d8d8d8);
+  --t3b-card-heading: color-mix(in oklab, var(--t3b-accent) 4%, #ededed);
+  --t3b-card-muted: color-mix(in oklab, var(--t3b-accent) 10%, #7c7c7c);
+}
+
+/* The shared popover handles hover travel, focus, Escape, outside press and
+   viewport collisions. Its portal avoids the chat/panel overflow clipping. */
+.t3b-version-notes {
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  max-height: min(420px, 60vh);
+  overflow: hidden;
+}
+
+.t3b-version-card {
+  width: 100%;
+  max-height: min(420px, 60vh, var(--available-height, 60vh));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--t3b-card);
+  box-shadow:
+    0 0 0 1px var(--t3b-card-border),
+    0 16px 40px rgb(0 0 0 / 55%);
+  color: var(--t3b-card-text);
+  font: 400 12px/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  letter-spacing: normal;
+  user-select: text;
+}
+
+.t3b-version-card header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--t3b-card-edge);
+}
+
+.t3b-version-card header b {
+  color: var(--t3b-ember);
+  font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.t3b-version-card header small {
+  color: var(--t3b-card-muted);
+  font-size: 11px;
+}
+
+.t3b-version-card section {
+  padding-top: 10px;
+}
+
+.t3b-version-card h4 {
+  margin: 0 0 4px;
+  color: var(--t3b-card-heading);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.t3b-version-card h4 span {
+  color: var(--t3b-card-muted);
+  font-weight: 400;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.t3b-version-card ul {
+  margin: 0;
+  padding-left: 14px;
+}
+
+.t3b-version-card li {
+  margin: 2px 0;
+}
+
+.t3b-version-card li::marker {
+  color: var(--t3b-ember);
+}
+
+.t3b-version-card p {
+  margin: 0;
+  color: var(--t3b-card-muted);
+}
+
+/* Pull request numbers and commit IDs, in ember. */
+.t3b-version-card a {
+  color: var(--t3b-ember);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.t3b-version-card a:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.t3b-version-card code {
+  color: var(--t3b-card-muted);
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.t3b-version-card .t3b-version-drift {
+  margin-top: 10px;
+  border-top: 1px solid var(--t3b-card-edge);
+}
+
+.t3b-version-drift li span {
+  color: var(--t3b-card-muted);
+}
+
+/* ------------------------------------------------------- text selection -- */
+
+/* Upstream leaves selected text to the system highlight, macOS blue on every
+   theme; it takes the theme's accent instead. Text keeps its own colour. */
+html[data-t3b-selection="on"] ::selection {
+  background-color: color-mix(in oklab, var(--t3b-accent) 38%, transparent);
+}
