@@ -1,0 +1,210 @@
+# Checks every push and pull request: the type check and the fast tests (the
+# same as the pre-push hook), the deep tests beside them, the shell scripts
+# (the SSH runner as the remote shell gets it included) and workflows, and that
+# the t3 package's strip rules still apply to its pinned upstream commit.
+# Building that happens in build.yml when the rules or build code change.
+# A pull request's commits must each carry their author's DCO sign-off (dco).
+# Every push to main, and a run by hand, has its whole history checked from
+# the genesis root by a verifier the push doesn't supply (history), as
+# independent as this reviewed workflow (a push could change the workflow
+# itself): detection
+# after the fact, since the maintainer runs the same check before pushing
+# (CONTRIBUTING.md). Read-only token, no secrets.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # By hand on main: the first run once Actions is on, and a recheck after an incident.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # TypeScript and Node's types, exactly as package-lock.json pins them (each
+      # tarball checked against its integrity hash), no install scripts. Only the
+      # type check uses them: Node runs the .ts files itself.
+      - name: Dev dependencies
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit signatures
+
+      - name: Type check
+        run: |
+          node_modules/.bin/tsc --noEmit
+          node_modules/.bin/tsc --noEmit -p tooling/blacksand-t3
+
+      - name: Tests (fast tier)
+        run: node scripts/test.ts fast
+
+      # One script per syntax check (bash -n reads only its first file), with the
+      # shell its shebang names.
+      - name: Shell scripts
+        run: |
+          scripts="blacksand .githooks/pre-push tooling/blacksand-t3/install.sh tooling/blacksand-t3/scripts/*.sh substrates/kubernetes/images/agent-tools.sh substrates/kubernetes/sandbox/steps.sh"
+          for script in $scripts; do
+            case "$(head -n 1 "$script")" in
+              *bash*) bash -n "$script" ;;
+              *) sh -n "$script" ;;
+            esac || { echo "syntax error in $script"; exit 1; }
+          done
+          # shellcheck disable=SC2086 # the list above, one word per path
+          shellcheck -S warning $scripts
+
+      # The injected runner is template-literal source; check what /bin/sh on the
+      # host runs. SC1090: it sources the account's server.env on purpose.
+      # SC3067: test -O is in both shells it meets (macOS bash as sh, dash).
+      - name: SSH runner (tooling/blacksand-t3/lib/files/ssh-runner-blacksand.sh, rendered)
+        working-directory: tooling/blacksand-t3
+        run: |
+          node ci/render-runner.mjs fragment lib/files/ssh-runner-blacksand.sh "$RUNNER_TEMP/runner.sh"
+          sh -n "$RUNNER_TEMP/runner.sh"
+          bash --posix -n "$RUNNER_TEMP/runner.sh"
+          shellcheck -s sh -S warning -e SC1090,SC3067 "$RUNNER_TEMP/runner.sh"
+
+      - name: Workflows (actionlint 1.7.12, checksum pinned)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+
+      - name: Every action is pinned to a full commit SHA
+        run: node tooling/blacksand-t3/ci/check-action-pins.mjs
+
+      - name: pin.json and lib/overrides.json are valid, and every pinned tag names its commit upstream
+        working-directory: tooling/blacksand-t3
+        run: |
+          node -e 'import("./lib/pin.mjs").then((m) => m.readPin()).then((p) => console.log(JSON.stringify(p.channels)))'
+          node -e 'import("./lib/overrides.mjs").then((m) => console.log(m.readOverrides().length, "security overrides,", m.readToolOverrides().length, "device tool overrides"))'
+          node bin/t3 pin-check
+
+      # The pinned commit itself, not its tag (a tag can move; the step above
+      # catches that). A runner is no install: it checks as itself, said so
+      # explicitly (lib/install-config.mjs buildAsYouProblem).
+      - name: Strip rules apply to the pinned commit
+        working-directory: tooling/blacksand-t3
+        env:
+          BLACKSAND_T3_UNISOLATED_BUILD: "1"
+        run: |
+          sha=$(node -p "require('./pin.json').channels.nightly.sha")
+          node bin/t3 check --ref "$sha"
+
+  # Signed git histories, installer and script runs, real timeouts and property
+  # sweeps (scripts/test.ts). Node strips the types itself; the install is only
+  # for fast-check, which the property sweeps import.
+  deep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Dev dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Tests (deep tier)
+        run: node scripts/test.ts deep
+
+  # Every commit a pull request adds, merges included, is signed off by its
+  # author (scripts/check-dco.ts). The checker is the base's copy (path base),
+  # run on the pull request's objects (path pr), so a pull request can't change
+  # what judges it. A pull request that edits this workflow is checked again
+  # when the maintainer lands it (CONTRIBUTING.md).
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Each commit has its author's Signed-off-by trailer
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node base/scripts/check-dco.ts --repo pr "$BASE" "$HEAD"
+
+  # main as pushed, from its genesis root, judged by a verifier this push
+  # doesn't supply (though it could change this workflow, so the result rests on
+  # the reviewed ci.yml): scripts/verify-history.ts as it is at BLACKSAND_VERIFIER_COMMIT (a
+  # published checkpoint), run on the event's commit. Every commit signed by a
+  # key its first parent lists, the one first commit BLACKSAND_ROOT_COMMIT
+  # names, the files that commit's, a valid pin, and the pin's tags upstream
+  # (by the verifier's own code). Both values are repository variables,
+  # outside the tree, and the job fails when either is unset. Full history,
+  # never shallow. Not ./blacksand verify, which exits 4 (no receipt) even
+  # when its checks pass. The checks job's pin-check and strip-rule steps run
+  # the pushed tree's own code, so they test that code; this job is the
+  # independent one.
+  history:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: main's history from the genesis root, by the verifier at BLACKSAND_VERIFIER_COMMIT
+        env:
+          BLACKSAND_ROOT_COMMIT: ${{ vars.BLACKSAND_ROOT_COMMIT }}
+          BLACKSAND_VERIFIER_COMMIT: ${{ vars.BLACKSAND_VERIFIER_COMMIT }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          for name in BLACKSAND_ROOT_COMMIT BLACKSAND_VERIFIER_COMMIT; do
+            if [ -z "${!name}" ]; then
+              echo "::error::the repository variable $name isn't set"
+              exit 1
+            fi
+          done
+          # The verifier commit is on this history, from the same root.
+          git merge-base --is-ancestor "$BLACKSAND_VERIFIER_COMMIT" "$EVENT_SHA"
+          test "$(git rev-list --max-parents=0 "$BLACKSAND_VERIFIER_COMMIT")" = "$BLACKSAND_ROOT_COMMIT"
+          verifier="$RUNNER_TEMP/verifier"
+          mkdir "$verifier"
+          git archive "$BLACKSAND_VERIFIER_COMMIT" package.json scripts src tooling/blacksand-t3/lib | tar -x -C "$verifier"
+          node "$verifier/scripts/verify-history.ts" --repo . --root "$BLACKSAND_ROOT_COMMIT" --expect-head "$EVENT_SHA"

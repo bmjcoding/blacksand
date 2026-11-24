@@ -1,0 +1,9 @@
+/tooling/blacksand-t3/upstream/
+/tooling/blacksand-t3/build/
+/tooling/blacksand-t3/state/
+node_modules/
+*.log
+.DS_Store
+/dist/
+# Local working notes, never tracked.
+/.council/

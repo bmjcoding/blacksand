@@ -8,10 +8,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { REGULAR, localGit, objectIds, out, type Git } from "./git.ts";
+import { REGULAR, catBatch, localGit, objectIds, out, type Git } from "./git.ts";
 import { layoutNames, layoutOf, packagePath, pinPath } from "./layout.ts";
 import { pinBasis, short, takeHistory, type TakenCommit } from "./history.ts";
 import { addedApprovals, validatePin, type Pin } from "./pin.ts";
+import { SIGNERS, listedKeys, type ListedKey } from "./signers.ts";
 import { compareWorktree, type WorkingTree } from "./worktree.ts";
 
 /** Why a tip isn't verified: "refused" for good, "held" until something ages or a clock is fixed, "skipped" until upstream or a registry answers. */
@@ -42,6 +43,8 @@ export interface PinGates {
   approvals(move: PinMove): Promise<Unverified | null>;
   /** The dependencies the releases `after` moves to add over `before`'s; `aged` when one was admitted on its age. */
   dependencies(move: PinMove): Promise<Unverified | { aged: boolean }>;
+  /** The provider CLI versions `after` moves to over `before`'s (the provider lane); `aged` when one was admitted on its age. */
+  providers(move: PinMove): Promise<Unverified | { aged: boolean }>;
   /** Whether ages measured by this machine's clock can be taken (null when they can). */
   clock(): Promise<Unverified | null>;
 }
@@ -49,7 +52,7 @@ export interface PinGates {
 const FULL_CLONE = "make a full clone (git fetch --unshallow)";
 
 /** The layout of `rev` (any revision git takes, such as sha^), or null when it has none (layout.ts). */
-function layoutAt(git: Git, rev: string) {
+export function layoutAt(git: Git, rev: string) {
   const ids = objectIds(git, layoutNames(rev));
   return layoutOf(rev, (name) => ids?.get(name)?.type ?? null);
 }
@@ -130,14 +133,16 @@ export async function checkTip(git: Git, { tip, start, gates }: { tip: string; s
     if (!base || !built) return unreadable(last);
     const dependencies = await gates.dependencies({ short: short(last), before: base, after: built, at: tip, read });
     if ("result" in dependencies) return dependencies;
-    const late = aged || dependencies.aged ? await gates.clock() : null;
+    const providers = await gates.providers({ short: short(last), before: base, after: built, at: tip, read });
+    if ("result" in providers) return providers;
+    const late = aged || dependencies.aged || providers.aged ? await gates.clock() : null;
     if (late) return late;
   }
   return { result: "verified", message: `${short(tip)} verified here${bot.length ? ` (${bot.length} evaluator commit(s) since ${short(trusted)})` : ""}`, commits: taken.commits };
 }
 
 /** Where a clone keeps the last HEAD verified in it, and when: in its git directory, so a fresh clone starts without one. */
-export const RECORD = "blacksand-t3-verified";
+export const RECORD = "blacksand-trust-v1-verified";
 
 const recordOf = (git: Git, record: string) => {
   const file = out(git, ["rev-parse", "--path-format=absolute", "--git-path", record]);
@@ -145,15 +150,21 @@ const recordOf = (git: Git, record: string) => {
 };
 
 /** The commit recorded as verified, unless the clock now reads earlier than when it was (it was ahead then, or has been set back since). */
-function verifiedHere(git: Git, record: string, now: number): string | null {
+export function verifiedHere(git: Git, record: string, now: number): string | null {
   const file = recordOf(git, record);
   if (!file) return null;
   try {
     const [sha = "", at] = fs.readFileSync(file, "utf8").trim().split(" ");
-    return /^\d+$/.test(at ?? "") && Number(at) <= now ? sha : null;
+    return /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha) && /^\d+$/.test(at ?? "") && Number.isSafeInteger(Number(at)) && Number(at) <= now ? sha : null;
   } catch {
     return null;
   }
+}
+
+/** Records only checks made by this verifier; legacy stamps are never read. */
+export function writeVerified(git: Git, record: string, head: string, now: number): void {
+  const file = recordOf(git, record);
+  if (file) fs.writeFileSync(file, `${head} ${Math.floor(now)}\n`, { mode: 0o600 });
 }
 
 /**
@@ -169,11 +180,26 @@ export async function verifyHead({ repo, gates, now, record = RECORD, git = loca
   const recorded = verifiedHere(git, record, now);
   if (recorded === head) return { result: "verified", message: `${short(head)} was verified here` };
   const verdict = await checkTip(git, { tip: head, start: recorded, gates });
-  if (verdict.result === "verified") {
-    const file = recordOf(git, record);
-    if (file) fs.writeFileSync(file, `${head} ${Math.floor(now)}\n`, { mode: 0o600 });
+  if (out(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) !== head) {
+    return { result: "refused", message: `HEAD moved while ${short(head)} was checked` };
   }
+  if (verdict.result === "verified") writeVerified(git, record, head, now);
   return { result: verdict.result, message: verdict.message };
+}
+
+/**
+ * What a person compares with the independently published values before
+ * trusting a clone: its first commits and the keys listed at the first commit
+ * and at HEAD. The clone says this about itself, so it vouches for nothing on
+ * its own; it only saves reading the same with git and ssh-keygen.
+ */
+export interface Anchor {
+  /** Every commit behind HEAD with no parent (one, in a clone of a single history). */
+  roots: string[];
+  /** The keys the first commit's own list names; null unless there's exactly one first commit with a list. */
+  rootSigners: ListedKey[] | null;
+  /** The keys HEAD's list names: who may sign the next commit. */
+  headSigners: ListedKey[] | null;
 }
 
 export interface HeadCheck {
@@ -183,6 +209,22 @@ export interface HeadCheck {
   history: Unverified | TakenHistory;
   /** The working tree, file by file, against that commit's tree (compareWorktree). */
   tree: WorkingTree;
+  /** The first commit and listed keys, for comparing with what's published (checkHead fills it in). */
+  anchor?: Anchor;
+}
+
+/** The keys `rev`'s allowed-signers list names, or null when it has none (or it isn't a regular file). */
+function signersAt(git: Git, rev: string): ListedKey[] | null {
+  const name = `${rev}:${SIGNERS}`;
+  if (objectIds(git, [name])?.get(name)?.mode !== REGULAR) return null;
+  const blob = catBatch(git, [name])?.get(name);
+  return blob?.type === "blob" ? listedKeys(blob.bytes.toString("utf8")) : null;
+}
+
+/** `head`'s first commits and the keys listed at the first one and at `head` (Anchor). */
+export function anchorOf(git: Git, head: string): Anchor {
+  const roots = (out(git, ["rev-list", "--max-parents=0", head]) ?? "").split("\n").filter(Boolean);
+  return { roots, rootSigners: roots.length === 1 ? signersAt(git, roots[0]!) : null, headSigners: signersAt(git, head) };
 }
 
 /**
@@ -203,5 +245,5 @@ export function checkHead(git: Git): HeadCheck {
   let tree = compareWorktree(git, head);
   const now = out(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
   if (now !== head) tree = { refused: `HEAD moved from ${short(head)} to ${now ? short(now) : "nothing"} while it was checked`, differs: [], outside: [] };
-  return { head, history, tree };
+  return { head, history, tree, anchor: anchorOf(git, head) };
 }
