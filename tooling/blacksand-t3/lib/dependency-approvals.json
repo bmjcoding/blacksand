@@ -55,6 +55,71 @@
       "package": "seroval@1.7.10",
       "flag": "new-publisher",
       "reason": "Moved to npm trusted publishing: built by GitHub Actions from lxsmnsyc/seroval at main, the package's own repository"
+    },
+    {
+      "package": "@cursor/sdk@1.3.1",
+      "flag": "new-publisher",
+      "reason": "Published by benson_cursor, a listed maintainer of Cursor's SDK who has published it before; Cursor's SDK has had six publishers across its versions. No install hooks"
+    },
+    {
+      "package": "@cursor/sdk-darwin-arm64@1.3.1",
+      "flag": "new-publisher",
+      "reason": "Published by benson_cursor, a listed maintainer of Cursor's SDK who has published it before; Cursor's SDK has had six publishers across its versions. No install hooks"
+    },
+    {
+      "package": "@cursor/sdk-darwin-x64@1.3.1",
+      "flag": "new-publisher",
+      "reason": "Published by benson_cursor, a listed maintainer of Cursor's SDK who has published it before; Cursor's SDK has had six publishers across its versions. No install hooks"
+    },
+    {
+      "package": "@cursor/sdk-linux-arm64@1.3.1",
+      "flag": "new-publisher",
+      "reason": "Published by benson_cursor, a listed maintainer of Cursor's SDK who has published it before; Cursor's SDK has had six publishers across its versions. No install hooks"
+    },
+    {
+      "package": "@cursor/sdk-linux-x64@1.3.1",
+      "flag": "new-publisher",
+      "reason": "Published by benson_cursor, a listed maintainer of Cursor's SDK who has published it before; Cursor's SDK has had six publishers across its versions. No install hooks"
+    },
+    {
+      "package": "@cursor/sdk-win32-x64@1.3.1",
+      "flag": "new-publisher",
+      "reason": "Published by benson_cursor, a listed maintainer of Cursor's SDK who has published it before; Cursor's SDK has had six publishers across its versions. No install hooks"
+    },
+    {
+      "package": "@noble/hashes@2.4.0",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from paulmillr/noble-hashes at tag 2.4.0, the package's own repository"
+    },
+    {
+      "package": "@pierre/highlights@0.5.1",
+      "flag": "new-publisher",
+      "reason": "Published by ije, a listed maintainer who published 12 of the package's 14 versions"
+    },
+    {
+      "package": "entities@7.0.1",
+      "flag": "provenance-dropped",
+      "reason": "An older release line (January 2026) by the publisher of 34 of its 37 versions; npm provenance only began at 8.0.0, and a newly added dependency pulls this 7.x copy"
+    },
+    {
+      "package": "graceful-fs@4.2.12",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from isaacs/node-graceful-fs at tag v4.2.12, the package's own repository; its first release since 4.2.11 in 2023"
+    },
+    {
+      "package": "@pnpm/exe@12.14.0",
+      "flag": "new-package-install-script",
+      "reason": "pnpm's own standalone build of the pnpm version upstream's packageManager pins (pnpm@12.14.0, the version install.sh installs), new to the lockfile as its packageManagerDependencies since 0.1.14-nightly.20261127.5345. Built by GitHub Actions trusted publishing from pnpm/pnpm, approved by zkochan. Its preinstall and postinstall (install.js, read in the integrity-checked tarball) only relink the bins to the platform binary from its own optional dependency, and on Windows ask npm to redo its shims; no download. It never runs in a Blacksand build: it isn't in DESKTOP_BUILD_SCRIPTS"
+    },
+    {
+      "package": "e2e@0.24.0",
+      "flag": "repository-changed",
+      "reason": "The repository moved: github.com/tester-army/e2e redirects to repository 1308631234, e2e-inc/e2e, which every release since 0.23.1-nightly (2026-11-12) names. Same maintainers (okwasniewski, szymonrybczak), built by GitHub Actions trusted publishing from e2e-inc/e2e, no install hook. Upstream's test tooling (scripts/, through @e2e-dev/web and @e2e-dev/mobile); not in the app"
+    },
+    {
+      "package": "sisteransi@2.0.0",
+      "flag": "new-publisher",
+      "reason": "Moved to npm trusted publishing: built by GitHub Actions from terkelg/sisteransi, the package's own repository, approved by terkelg, who published every earlier version; published 2026-06-25, no install hook. A terminal-escape helper of @clack/core 1.6.0, in upstream's CLI tooling"
     }
   ]
 }

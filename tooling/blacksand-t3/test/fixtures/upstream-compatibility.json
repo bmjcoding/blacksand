@@ -1,0 +1,22 @@
+{
+  "description": "Verbatim excerpts from immutable pingdotgg/t3code source at the pin; the cloud excerpt omits the unchanged recovery body.",
+  "releases": {
+    "5399": {
+      "release": "v0.1.14-nightly.20261128.5399",
+      "sha": "c48413adf9ccba9aace252012155bdc8e99b9e5a"
+    }
+  },
+  "fixtures": {
+    "5399": {
+      "serverDigest": "f300459f88e13316903600c221101fd3de5b6b02aceefc4f0f19686c1e6bf037",
+      "analytics": "Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(ManagedPolicy.layer))),",
+      "cloud": "    const layerCloudDesiredLinkReconcile = Layer.effectDiscard(\n      Effect.gen(function* () {\n        const cloudLink = yield* CloudLink.CloudLink;\n        // CloudLink unlinks on startup when the policy turns Connect off; nothing to restore.\n        if (!ManagedLimits.allowsConnect(yield* ManagedPolicy.ManagedPolicy)) {\n          yield* Deferred.succeed(cloudLinkParked, undefined).pipe(Effect.orDie);\n          return;\n        }\n        const releaseManagedTunnel = cloudLink.releaseManagedTunnelOnShutdown().pipe(\n        // unchanged recovery body omitted\n        yield* Deferred.succeed(cloudLinkParked, undefined).pipe(Effect.orDie);\n      }),\n    );\n",
+      "tailscale": "import {\n  disableTailscaleServe,\n  ensureTailscaleServe,\n  readTailscaleServeRootHolder,\n  readTailscaleServeRoutesTo,\n  readTailscaleStatus,\n} from \"@t3tools/tailscale\";\n    yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });\n",
+      "desktop": "function getAutoUpdateDisabledReason(args: {\n  policy: DesktopUpdatePolicy.UpdatePolicy;\n  isDevelopment: boolean;\n  isPackaged: boolean;\n  platform: NodeJS.Platform;\n  appImage?: string | undefined;\n  isDebPackage: boolean;\n  disabledByEnv: boolean;\n  hasUpdateFeedConfig: boolean;\n}): string | null {\n  if (args.policy.mode === \"off\") {\n    return args.policy.message ?? \"Updates are turned off on this machine.\";\n  }\n  if (!args.hasUpdateFeedConfig) {\n    return \"Automatic updates are not available because no update feed is configured.\";\n  }\n  if (args.isDevelopment || !args.isPackaged) {\n    return \"Automatic updates are only available in packaged production builds.\";\n  }\n  if (args.disabledByEnv) {\n    return \"Automatic updates are disabled by the T3CODE_DISABLE_AUTO_UPDATE setting.\";\n  }\n  if (args.platform === \"linux\" && !args.appImage && !args.isDebPackage) {\n    return \"Automatic updates on Linux require the AppImage or the .deb package.\";\n  }\n  return null;\n}\n",
+      "desktopDigest": "ee7cbe52e227f2c9fee4ecc59b369dd3052104c40951f85467cb7c37168c8120",
+      "maintenance": "export interface ProviderMaintenanceCapabilities {\n  readonly provider: ProviderDriverKind;\n  readonly packageName: string | null;\n  readonly update: ProviderMaintenanceCommandAction | null;\n  /** undefined defers to npm; null means the installer could not determine the latest version. */\n  readonly latestVersion?: string | null;\n  /**\n   * Deferred until update checks are enabled; `null` falls back to\n   * `latestVersion`, then npm.\n   */\n  readonly lookupLatestVersion?: Effect.Effect<string | null>;\n  /** Separates installer release channels that share an update command. */\n  readonly latestVersionCacheKey?: string;\n  readonly compareVersions?: (current: string, latest: string) => number;\n  /** Resolved executable path for advisories when no update command is proven. */\n  readonly installPath?: string;\n  /** Displayed for manual updates; never executed by T3 Code. */\n  readonly manualCommand?: string;\n}\n",
+      "maintenanceDigest": "09d838b6c20e7a34ccc3de37cd824df2a11919cee72e1df396552f32a7c92e1e",
+      "about": "          description={\n            telemetryOff === undefined\n              ? gt(\n                  \"How we handle your data, including the pseudonymous product usage data T3 Code collects.\",\n                )\n              : gt(\"How we handle your data. {telemetryOff}\", { telemetryOff })\n          }\n          control={\n            <Button\n              render={<a href={PRIVACY_POLICY_URL} target=\"_blank\" rel=\"noreferrer noopener\" />}\n              size=\"sm\"\n              variant=\"outline\"\n            >\n              <T>View policy</T>\n"
+    }
+  }
+}

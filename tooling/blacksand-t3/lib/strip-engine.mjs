@@ -6,6 +6,7 @@
 // and the update is aborted; it never silently ships a build with telemetry
 // back on.
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -99,20 +100,94 @@ function countMatches(source, find) {
   return [...source.matchAll(globalOf(find))].length;
 }
 
-function applyReplace(root, rule) {
+/** sha-256 of a file's text, as upstream ships it (UTF-8). */
+const digestOf = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+
+/**
+ * Remembers each file's upstream content (its sha-256) before any rule in a run
+ * writes it, for edits that name the audited upstream files they may skip
+ * (`absentIn`); `upstream(file)` reads it back, or digests the file as it is now.
+ */
+function upstreamDigests() {
+  const before = new Map();
+  return {
+    remember: (file, text) => {
+      if (!before.has(file)) before.set(file, digestOf(text));
+    },
+    upstream: (file, text) => before.get(file) ?? digestOf(text),
+  };
+}
+
+/**
+ * A rule's `missingAt`: the audited upstream releases (commit shas) that don't
+ * have its file yet. Absence is never inferred from a file being gone (a move or
+ * a rename looks the same), so a missing file at any other commit, or with no
+ * known commit, is drift. Only rules whose whole job is taking something out may
+ * name such releases: a stock-guidance replacement (an id with "/no-stock-"), a
+ * privacy-text one, which takes out upstream's usage-data claim (an id with
+ * "/privacy-text-"; for both, an `absent` rule catches any text left), an
+ * offline replacement, which takes out a network call (an id with "/offline-",
+ * whose own `absent` rule, the same id and "-none-left", comes after it and
+ * catches the call left), a replacement whose every edit deletes its anchor, a dictation stand-in (an id
+ * starting "speech/web-no-dictation-" whose every edit swaps one import for the
+ * inert "~/blacksandNoSpeech"), or a `remove`. Anything that adds or changes
+ * behaviour still has to find its file.
+ */
+const isOfflineReplacement = (rule) => /^[a-z-]+\/offline-[a-z-]+$/.test(rule.id);
+
+/** Each offline replacement naming `missingAt` has its absent rule, `<id>-none-left`, after it. */
+function checkOfflineBackstops(rules) {
+  rules.forEach((rule, index) => {
+    if (!("missingAt" in rule) || !isOfflineReplacement(rule)) return;
+    const backstop = rules.findIndex((other) => other.id === `${rule.id}-none-left`);
+    if (backstop < index || rules[backstop].kind !== "absent") {
+      throw new Error(`${rule.id}: an offline replacement that names missingAt needs its absent rule ${rule.id}-none-left after it`);
+    }
+  });
+}
+
+function checkMissingAt(rule) {
+  if (!("missingAt" in rule)) return;
+  const replace = rule.kind === undefined && Array.isArray(rule.edits);
+  const takesOut =
+    rule.kind === "remove" ||
+    (replace && /^[a-z]+\/(?:no-stock|privacy-text)-/.test(rule.id)) ||
+    (replace && isOfflineReplacement(rule)) ||
+    (replace && rule.edits.length > 0 && rule.edits.every((edit) => typeof edit.find === "string" && edit.replace === "")) ||
+    (replace &&
+      rule.id.startsWith("speech/web-no-dictation-") &&
+      rule.edits.length > 0 &&
+      rule.edits.every((edit) => typeof edit.find === "string" && /^ from "[^"\n]+";\n$/.test(edit.find) && edit.replace === ' from "~/blacksandNoSpeech";\n'));
+  if (!takesOut) throw new Error(`${rule.id}: only stock-guidance and privacy-text replacements, deletions, dictation stand-ins and removals may name releases a file is missing at (missingAt)`);
+  if (!Array.isArray(rule.missingAt) || !rule.missingAt.length || !rule.missingAt.every((sha) => /^[0-9a-f]{40}$/.test(sha))) {
+    throw new Error(`${rule.id}: missingAt lists upstream commits, as 40-character shas`);
+  }
+}
+
+/** Whether the commit being built is one `rule` was audited missing its file at. */
+const missingIsAudited = (rule, target) => typeof target === "string" && (rule.missingAt ?? []).includes(target);
+
+function applyReplace(root, rule, digests = upstreamDigests(), target = null) {
   const file = insideRoot(root, rule.file);
+  if (!exists(file) && missingIsAudited(rule, target)) return;
   if (!exists(file)) throw new RuleDrift(`${rule.id}: ${rule.file} no longer exists`, { file: rule.file });
   let source = readSafe(file);
+  digests.remember(file, source);
+  const upstream = digests.upstream(file, source);
   for (const edit of rule.edits) {
     if (typeof edit.find === "string" && typeof edit.replace !== "string") {
       // split/join would write a function's source into the file.
       throw new Error(`${rule.id}: a string anchor needs a string replacement`);
     }
     const found = countMatches(source, edit.find);
-    const expected = edit.count ?? 1;
+    // Code a later upstream release added (an edit naming `absentIn`): it matches
+    // nowhere in exactly the audited files from before it, and once everywhere else.
+    const legacy = Array.isArray(edit.absentIn) && edit.absentIn.includes(upstream);
+    const expected = legacy ? 0 : (edit.count ?? 1);
     if (found !== expected) {
       const isString = typeof edit.find === "string";
-      throw new RuleDrift(`${rule.id}: expected ${expected} match(es) of ${String(edit.find)} in ${rule.file}, found ${found}`, {
+      const audited = Array.isArray(edit.absentIn) && !legacy ? " (and this file is none of the audited upstream versions from before that code)" : "";
+      throw new RuleDrift(`${rule.id}: expected ${expected} match(es) of ${String(edit.find)} in ${rule.file}, found ${found}${audited}`, {
         file: rule.file,
         anchor: isString ? edit.find : edit.find.source,
         pattern: isString ? null : edit.find,
@@ -123,40 +198,57 @@ function applyReplace(root, rule) {
   writeSafe(file, source);
 }
 
-function applyWrite(root, rule) {
+function applyWrite(root, rule, digests = upstreamDigests()) {
   const file = insideRoot(root, rule.file);
   if (exists(file) && !rule.overwrite) {
     throw new RuleDrift(`${rule.id}: ${rule.file} already exists upstream; refusing to overwrite`, { file: rule.file });
   }
+  if (exists(file)) digests.remember(file, readSafe(file));
   mkdirInside(root, path.dirname(file));
   writeSafe(file, rule.content);
 }
 
 /**
- * Rewrites a file with `rule.transform(source)`, for edits whose targets depend
- * on upstream's content (e.g. catalog versions). The rule's own code is the
- * check; anything it can't handle should throw RuleDrift.
+ * Rewrites a file with `rule.transform(source, { read })`, for edits whose
+ * targets depend on upstream's content (e.g. catalog versions). `read(relative)`
+ * gives another file in the checkout as it is now, never through a symlink. The
+ * rule's own code is the check; anything it can't handle should throw RuleDrift.
  */
-function applyTransform(root, rule) {
+function applyTransform(root, rule, digests = upstreamDigests()) {
   const file = insideRoot(root, rule.file);
   if (!exists(file)) throw new RuleDrift(`${rule.id}: ${rule.file} no longer exists`, { file: rule.file });
-  writeSafe(file, rule.transform(readSafe(file)));
+  const source = readSafe(file);
+  digests.remember(file, source);
+  const read = (relative) => {
+    const other = insideRoot(root, relative);
+    if (!exists(other)) throw new RuleDrift(`${rule.id}: ${relative} no longer exists`, { file: relative });
+    return readSafe(other);
+  };
+  writeSafe(file, rule.transform(source, { read }));
 }
 
 /**
- * Replaces a phrase in every matching file under `roots`. For text spread over
- * hundreds of files, where per-file anchors would drift daily; `minCount` still
- * catches upstream renaming the phrase itself. Symlinks are never followed.
+ * Replaces `find` (text or a regex) with the text `replace` in every matching file under
+ * `roots`, except the checkout-relative files in `exclude`. With `shipped`, only shipped
+ * source lines, as an `absent` rule reads them: no tests, fixtures or comment-only lines.
+ * For text spread over many files, where per-file anchors would drift daily; `minCount`
+ * still catches upstream renaming the text itself. Symlinks are never followed.
  */
-function applyRebrand(root, rule) {
+function applyRewrite(root, rule, digests = upstreamDigests()) {
+  const base = fs.realpathSync(root);
+  const excluded = new Set(rule.exclude ?? []);
+  const skipDir = (name) => (rule.shipped ? TEST_DIR.test(name) : name === "node_modules" || name === "dist");
   const files = [];
   const walk = (full) => {
     const stat = fs.lstatSync(full);
     if (stat.isDirectory()) {
-      for (const entry of fs.readdirSync(full)) {
-        if (entry !== "node_modules" && entry !== "dist") walk(path.join(full, entry));
-      }
-    } else if (stat.isFile() && rule.include.test(full)) {
+      for (const entry of fs.readdirSync(full)) if (!skipDir(entry)) walk(path.join(full, entry));
+    } else if (
+      stat.isFile() &&
+      rule.include.test(full) &&
+      !excluded.has(path.relative(base, full)) &&
+      !(rule.shipped && TEST_FILE.test(path.basename(full)))
+    ) {
       files.push(full);
     }
   };
@@ -165,15 +257,20 @@ function applyRebrand(root, rule) {
     if (!exists(full)) throw new RuleDrift(`${rule.id}: ${relative} no longer exists`);
     walk(full);
   }
+  const replace = (text) => (typeof rule.find === "string" ? text.split(rule.find).join(rule.replace) : text.replace(globalOf(rule.find), () => rule.replace));
   let total = 0;
   for (const file of files) {
-    const parts = readSafe(file).split(rule.find);
-    if (parts.length === 1) continue;
-    total += parts.length - 1;
-    writeSafe(file, parts.join(rule.replace));
+    const source = readSafe(file);
+    const lines = source.split("\n");
+    const changed = lines.map((line) => (rule.shipped && COMMENT_LINE.test(line) ? line : replace(line)));
+    const found = lines.reduce((sum, line, i) => sum + (line === changed[i] ? 0 : countMatches(line, rule.find)), 0);
+    if (!found) continue;
+    digests.remember(file, source);
+    total += found;
+    writeSafe(file, changed.join("\n"));
   }
-  if (total < rule.minCount) {
-    throw new RuleDrift(`${rule.id}: expected at least ${rule.minCount} occurrences of "${rule.find}", found ${total}`);
+  if (total < (rule.minCount ?? 0)) {
+    throw new RuleDrift(`${rule.id}: expected at least ${rule.minCount} occurrences of ${String(rule.find)}, found ${total}`);
   }
 }
 
@@ -187,8 +284,17 @@ const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*)/;
  * directory there) matches any of `patterns` ({ label, pattern }), after the
  * rules before it ran. Tests, fixtures and comment-only lines are skipped; each
  * hit is listed, and any stops the build. Symlinks are never followed.
+ *
+ * A pattern with `whole: true` is matched against the whole file, with comment-only lines
+ * blanked, so it can span lines (a call and its argument on the next); `files` (a regex on the
+ * checkout-relative path) limits a pattern to the files it names.
+ *
+ * `rule.leftIn` ({ file: sha-256 }): during a port, the pinned release's audited files that
+ * still hold code the newer release removed, dead after the rules before (docs/updates/
+ * upstream-rules.md). Such a file is skipped only while its upstream content, from before any
+ * rule wrote it (`upstream(full, text)`), is exactly that one.
  */
-export function findAbsentViolations(root, rule) {
+export function findAbsentViolations(root, rule, upstream = (_full, text) => digestOf(text)) {
   const base = fs.realpathSync(root);
   const expand = (relative) =>
     relative.split("/").reduce(
@@ -203,19 +309,32 @@ export function findAbsentViolations(root, rule) {
       [base],
     );
   const hits = [];
+  // Exact checkout-relative files a rule leaves out, such as a file a blacksand rule writes whole.
+  const excluded = new Set(rule.exclude ?? []);
   const walk = (full) => {
+    if (excluded.has(path.relative(base, full))) return;
     const stat = fs.lstatSync(full);
     if (stat.isDirectory()) {
       for (const entry of fs.readdirSync(full)) if (!TEST_DIR.test(entry)) walk(path.join(full, entry));
     } else if (stat.isFile() && rule.include.test(full) && !TEST_FILE.test(path.basename(full))) {
-      readSafe(full)
-        .split("\n")
-        .forEach((line, index) => {
-          if (COMMENT_LINE.test(line)) return;
-          for (const { label, pattern } of rule.patterns) {
-            if (pattern.test(line)) hits.push(`${path.relative(base, full)}:${index + 1} (${label})`);
-          }
-        });
+      const text = readSafe(full);
+      const relative = path.relative(base, full);
+      const audited = rule.leftIn?.[relative];
+      if (audited !== undefined && audited === upstream(full, text)) return;
+      const lines = text.split("\n").map((line) => (COMMENT_LINE.test(line) ? "" : line));
+      const patterns = rule.patterns.filter(({ files }) => !files || files.test(relative));
+      lines.forEach((line, index) => {
+        for (const { label, pattern, whole } of patterns) {
+          if (!whole && pattern.test(line)) hits.push(`${relative}:${index + 1} (${label})`);
+        }
+      });
+      const code = lines.join("\n");
+      for (const { label, pattern, whole } of patterns) {
+        if (!whole) continue;
+        for (const match of code.matchAll(globalOf(pattern))) {
+          hits.push(`${relative}:${code.slice(0, match.index).split("\n").length} (${label})`);
+        }
+      }
     }
   };
   for (const relative of rule.roots) {
@@ -229,25 +348,48 @@ export function findAbsentViolations(root, rule) {
   return hits;
 }
 
-function applyAbsent(root, rule) {
-  const hits = findAbsentViolations(root, rule);
+function applyAbsent(root, rule, digests = upstreamDigests()) {
+  const hits = findAbsentViolations(root, rule, digests.upstream);
   if (hits.length) {
     throw new RuleDrift(`${rule.id}: ${hits.length} line(s) still match: ${hits.slice(0, 20).join(", ")}${hits.length > 20 ? ", ..." : ""}`);
   }
 }
 
-const APPLY = { write: applyWrite, transform: applyTransform, rebrand: applyRebrand, absent: applyAbsent };
+/**
+ * Deletes each of `rule.paths` (a file or a folder, everything in it), never
+ * following a symlink. Each must be there, unless the commit being built is an
+ * audited release from before it (`missingAt`).
+ */
+function applyRemove(root, rule, _digests, target = null) {
+  const audited = missingIsAudited(rule, target);
+  for (const relative of rule.paths) {
+    const full = insideRoot(root, relative);
+    if (!exists(full)) {
+      if (audited) continue;
+      throw new RuleDrift(`${rule.id}: ${relative} no longer exists`, { file: relative });
+    }
+    // rmSync unlinks a symlink rather than following it, and doesn't follow any inside a folder.
+    fs.rmSync(full, { recursive: true });
+  }
+}
+
+const APPLY = { write: applyWrite, transform: applyTransform, rewrite: applyRewrite, absent: applyAbsent, remove: applyRemove };
 
 /**
  * Applies every rule; collects all drift so one run shows everything that broke,
  * as { id, message, file, anchor, pattern }. Anything else (a rule bug, a
- * symlink escape) throws.
+ * symlink escape) throws. `target`: the upstream commit `root` holds, which
+ * decides whether a rule's audited missing file may be missing (missingAt);
+ * without it, none may.
  */
-export function applyRules(root, rules) {
+export function applyRules(root, rules, { target = null } = {}) {
   const failures = [];
+  const digests = upstreamDigests();
+  for (const rule of rules) checkMissingAt(rule);
+  checkOfflineBackstops(rules);
   for (const rule of rules) {
     try {
-      (APPLY[rule.kind] ?? applyReplace)(root, rule);
+      (APPLY[rule.kind] ?? applyReplace)(root, rule, digests, target);
       console.log(`  ✓ ${rule.id}`);
     } catch (error) {
       if (!(error instanceof RuleDrift)) throw error;

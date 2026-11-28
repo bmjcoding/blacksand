@@ -1,0 +1,5 @@
+{
+  "note": "SHA-256 of upstream files as the pinned release ships them, read with `git show <sha>:<file> | shasum -a 256` from a clone of pingdotgg/t3code. A rule edit that names files its anchor is absent from (absentIn), or an absent rule naming files it may skip (leftIn), names exactly these, or during a port, for an anchor the next release removed, `next`'s: test/strip-rules.test.mjs compares them. When the pin moves, the cleanup removes those edits, and this file names the new pin's files or none.",
+  "sha": "c48413adf9ccba9aace252012155bdc8e99b9e5a",
+  "files": {}
+}

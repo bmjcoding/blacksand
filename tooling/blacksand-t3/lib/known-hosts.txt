@@ -1,0 +1,161 @@
+# Hostnames upstream's app source reaches for, as URLs. Every update scans the
+# upstream checkout, after the strip rules (what it builds), and fails if it finds
+# a host not listed here: a new host can be a new phone-home that no strip rule or
+# smoke test would notice. Tests, fixtures and docs aren't scanned.
+#
+# Being listed means looked at, not allowed. For a new host, find what talks
+# to it (the failure names the file and line), then either add a strip rule
+# or add it here with a note saying why it's fine.
+#
+# Baseline: v0.1.1-nightly.20261019.3360.
+#
+# Hosts are read the way a URL parser reads them (lowercase, punycode, without
+# userinfo or a trailing dot), IP addresses included; for a host built at
+# runtime (`${region}.example.org`), the domain written after the expression.
+#
+# Never listed here: reserved names that can't resolve (.invalid, .test,
+# .localhost, .example) and loopback addresses. The scan skips them itself
+# (lib/build.mjs isReservedHost). example.com, example.net and example.org are
+# not among them: they're real domains that resolve, so each use is listed.
+
+101arrowz.github.io # the fflate compression library's homepage link in its license notice, inside device tool expo-device-hub 0.22.1's bundle; never fetched
+a.dev # example link in a code comment (packages/client-runtime/src/secretRequest.ts); never fetched
+accounts.google.com
+accounts.x.ai
+agent-plugins.org # the Agent Plugins manifest schema's URL prefix, compared with a plugin manifest's $schema to skip agy's plugin manifests when listing Antigravity skills (apps/server/src/provider/Drivers/AntigravitySkills.ts); never fetched
+agentclientprotocol.com
+antigravity-cli-auto-updater-974169037036.us-central1.run.app # Google's Antigravity CLI release manifest (version, download URL, sha512), fetched only when you click Install, Update or Reinstall in a managed Antigravity's setup; the download then comes from storage.googleapis.com, checked against that sha512. Opening the setup panel no longer looks it up in the background (rule provider/managed-install-on-demand)
+antigravity.google # Antigravity's paste-a-code Google sign-in (https://antigravity.google/oauth-callback): the server checks that the sign-in link `agy acp --login` prints sends Google back there, and your browser opens that page after you sign in, to show the code you paste back; the app never fetches it (apps/server/src/provider/antigravityAuthSupport.ts)
+api.anthropic.com # Claude's API: the Anthropic text-generator preset (your own key), and a host compared against ANTHROPIC_BASE_URL. Nothing asks its internal /api/oauth/usage: Claude's status check never reads Claude Code's login token or asks it for limit resets, on any platform (rule provider/claude-reset-credits-off), and a CLIProxyAPI hub's Claude accounts are never read (rule usage/hub-vendor-accounts-off); see docs/security/privacy.md
+api.bitbucket.org
+api.cursor.com # Cursor SDK account/model catalog (GET /v1/me, /v1/models); uses the configured Cursor key. Also Cursor Origin's REST API (/v1/origin), with the token of an `origin` CLI you signed in, only for an Origin operation: pull requests of a checkout whose remote is on Origin, publishing or creating a repository there. Discovery and the signed-in check send nothing (rules source-control/origin-discovery-offline, source-control/origin-no-warm-up)
+api.example.com # placeholder text in Settings -> ACP session management's URL field
+api.expo.dev # EAS device hosts (upstream #21843); only with your own Expo token or eas login
+api.github.com # LiteLLM pricing fallback is disabled by server/litellm-rates-off. Source control: pull requests and publishing, and one automatic request: provider discovery (the Git actions row, the command palette) sends GET /user whenever a GitHub token is available (saved in Settings, the GitHub app sign-in, or GH_TOKEN/GITHUB_TOKEN), unless github.com is turned off in Settings -> Source Control
+api.linear.app # Linear issue tracker (GraphQL), only with the personal API key you save in Settings; with none stored, nothing is sent
+api.meta.ai
+api.openai.com
+api2.cursor.sh
+app.example.com # doc comment in the generated Expo GraphQL schema (apps/server/schema)
+app.instinct.com # link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+app.invalid
+app.t3.codes
+apps.apple.com
+auth.openai.com
+auth.x.ai
+bitbucket.org
+box.example.ts.net # placeholder text in Settings -> Linked environments' URL field
+cdn.agentclientprotocol.com
+challenges.cloudflare.com
+chatgpt.com # links the app opens when you click them (ChatGPT's usage page, its plugins page) and Codex's install command, which the onboarding shows for you to run. Nothing asks ChatGPT's internal usage and reset-credit API (backend-api/wham) through a CLIProxyAPI hub (rule usage/hub-vendor-accounts-off)
+claude.ai
+claude.com # docs link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+cli-chat-proxy.grok.com # xAI's billing proxy for Grok's own CLI (packages/provider-grok/src/server/usageLimits.ts); nothing calls it: Grok's limits read no sign-in and read "unsupported" (rule provider/grok-limits-off), and a CLIProxyAPI hub's xAI accounts are never read (rule usage/hub-vendor-accounts-off)
+cli.github.com
+codeberg.org
+coss.com
+cursor.com
+dev.azure.com
+developer.apple.com # Apple's Human Interface Guidelines, a link in device tool agent-device 0.21.41's help text for agents; never fetched
+developer.mozilla.org # a docs link (CSS object-fit) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/resize.*); never fetched
+developers.openai.com
+dl.google.com
+docs.github.com
+docs.openclaw.ai # docs link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+docs.x.ai # docs link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+downloads.claude.ai # native Claude Code's channel version lookup (apps/server/src/provider/Drivers/ClaudeMaintenance.ts); unreachable since the provider lane: the version is pin.json's (rule provider/pinned-versions)
+downloads.cursor.com # text only: Cursor Origin's install hint (curl ... | sh), shown when the `origin` CLI is missing; nothing downloads or runs it
+duckduckgo.com
+en.wikipedia.org # docs links (interpolators, histogram equalization, entropy) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/operation.*, resize.*, utility.*); never fetched
+eprints.soton.ac.uk # a paper link (Nohalo interpolation) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/utility.*); never fetched
+example.com # placeholder search URL in Settings -> Integrations
+example.invalid
+gateway.example.ts.net # placeholder text in Settings -> Labs -> Simlock gateway URL field
+gemini.google.com # link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them (and upstream hides Gemini there)
+git-scm.com
+git.cafe
+gitea.com
+github.com
+github.githubassets.com
+gitlab.com
+googlechromelabs.github.io
+hermes-agent.nousresearch.com # docs link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+html.spec.whatwg.org # a spec link in a code comment on HTML character references (apps/server/src/project/ProjectFaviconResolver.ts); never fetched
+hub.example.ts.net # placeholder text in the add-usage-limit-source dialog's URL field
+id.atlassian.com # the help link for creating a Jira API token, which the Jira issue tracker's credential form opens in your browser when you click it (packages/issue-tracker-jira/src/server/JiraIssueTracker.ts); the app never fetches it. Jira itself is asked only at the site you enter, with the token you save
+incubator.callstack.com # docs link (opened in your browser) beside Settings -> Labs -> Simlock
+ingest.t3.codes # telemetry since upstream 28c32d20c3; server/analytics-defaults empties it, forbiddenInBuild
+jcgt.org # a paper citation in a graphics shader comment ("Sampling the GGX Distribution of Visible Normals"), inside device tool expo-device-hub 0.22.1's bundle; never fetched
+johncostella.com # a paper link (Magic Kernel Sharp) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/resize.*); never fetched
+json-schema.org
+jsperf.com # a benchmark link in a code comment of @img/colour 1.1.0 (color.cjs), sharp's colour parser, inside device tool expo-device-hub 0.26.1's closure; never fetched
+kagi.com
+latest.app.t3.codes
+linear.app # link to Linear's API key settings, shown beside the key field in Settings; never fetched
+login.tailscale.com # link in an error message (apps/server/src/cli/pair.ts)
+m3.material.io # Material Design's layout guidance, a link in device tool agent-device 0.21.41's help text for agents; never fetched
+machine.tailnet.ts.net # placeholder text in the link-request card's URL field
+media.invalid
+muse.ai # link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+nightly.app.t3.codes
+nodejs.org # a docs link (stream.Duplex) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/constructor.*); never fetched
+ns.adobe.com # Adobe's EPUB font obfuscation algorithm name (http://ns.adobe.com/pdf/enc#RC), matched against an EPUB's encryption.xml in the file preview (apps/web/src/components/files/epubPreview.ts); never fetched
+open-vsx.org
+opencode.ai
+opencollective.com # the funding URL in the package.json of sharp 0.35.5 and each of its 26 @img/sharp-* platform packages, inside device tool expo-device-hub 0.26.1's closure; never fetched
+openrouter.ai # preset base URL in Settings -> Text generators (none by default); reached only once you add one and give it your key
+origin.cursor.com # Cursor Origin's git host: git (clone, fetch, push) for Origin repositories you choose to work with, its clone URLs, and the signed-in host label; the app sends it no HTTP requests (its API calls go to api.cursor.com, listed above)
+platform.claude.com
+platform.openai.com
+play.google.com
+poke.com # link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+purl.oclc.org # the Strict Office Open XML PresentationML namespace, matched against a .pptx's XML when reading its text (apps/server/src/provider/documentTextWorker.ts); never fetched
+purl.org # an XML namespace (Dublin Core) in an XMP example in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/output.*); never fetched
+raw.githubusercontent.com
+registry.npmjs.org
+relay.invalid
+releases.fx.sh # fx's release channel: the fx driver's version lookup (packages/provider-fx/src/server/maintenance.ts, latest.txt). Only the provider version check would call it, and provider/pinned-versions makes that return pin.json's version, so the server never fetches it; fx's updater can't install an exact version, so Update to latest runs `fx upgrade`, which asks it itself
+releases.openai.com # Codex's native release channel: the Codex driver's version lookup for a `codex update` install. Only the provider version check would call it, and provider/pinned-versions makes that return pin.json's version, so the server never fetches it; Update to latest runs `codex update`, which asks it itself
+schemas.microsoft.com # XML namespace in the generated Windows Group Policy (ADMX) template; never fetched
+schemas.openxmlformats.org # XML namespace URIs the Word preview compares strings against; never fetched
+search.brave.com
+semver.org # spec link in a comment in blacksand-t3's own lib/files/blacksandReleaseAge.ts; never fetched
+sharp.pixelplumbing.com # sharp's docs: links in its error messages, its build-from-source script (never run: the device tools install with --ignore-scripts) and the homepage in its package.json and each @img/sharp-* platform package's, inside device tool expo-device-hub 0.26.1's closure; never fetched
+source.tanstack.com # TanStack Source (upstream 0.1.12, behind the tanstackSource feature flag), its git host and API: pull requests, issues and a pull request's live event stream for a checkout whose remote is there, with the token you saved in Settings, SRC_TOKEN or the `src` CLI's sign-in; and the CLI's install hint (curl ... | sh), text only. Discovery sends nothing, from the server or the CLI: it doesn't run `src auth status`, which asks the API about every login (rule source-control/offline-tanstack-discovery)
+spell.sh
+stackoverflow.com # a source citation in a graphics shader comment (line and triangle intersection), inside device tool expo-device-hub 0.26.1's bundle; never fetched
+storage.googleapis.com
+support.google.com # docs link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them (and upstream hides Gemini there)
+t3-page.localhost
+t3.chat
+t3.codes
+t3.invalid
+tailwindcss.com
+tavianator.com # a source citation in a graphics shader comment (ray and box intersection), inside device tool expo-device-hub 0.26.1's bundle; never fetched
+teams.cloud.microsoft # URL filter: the preview browser drops "Electron/x" from its User-Agent on Teams pages you open there (apps/desktop/src/preview/BrowserSession.ts); never fetched by the app
+teams.microsoft.com # same URL filter as teams.cloud.microsoft; never fetched by the app
+ui.shadcn.com
+us.i.posthog.com # telemetry before upstream 28c32d20c3; server/analytics-defaults empties it
+vertexaisearch.cloud.google.com # a grounding-redirect URL inside a canned Antigravity web-search result in the ACP mock agent (apps/server/scripts/acp-mock-agent.ts), a test script; never fetched
+visualstudio.com # an Azure DevOps organization URL (https://<org>.visualstudio.com), built from a legacy Azure DevOps git remote and passed to the `az` CLI for that repository's pull requests and issues, with your own az sign-in; like dev.azure.com
+www.apple.com
+www.bing.com
+www.cairographics.org # a docs link (blend operators) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/composite.*); never fetched
+www.cs.utexas.edu # a paper link (Mitchell-Netravali spline) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/resize.*); never fetched
+www.daisy.org # the EPUB 2 table of contents (NCX) XML namespace, matched in the file preview (apps/web/src/components/files/documentPreviewXml.ts); never fetched
+www.ecma-international.org # spec link in a generated schema comment
+www.ecosia.org
+www.example.com # a placeholder URL in a usage example in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/constructor.*); never fetched
+www.google.com
+www.idpf.org # EPUB OPF XML namespace, compared as a string in the document preview
+www.jsonrpc.org
+www.libvips.org # libvips API docs links in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/*); never fetched
+www.meta.com # docs link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows them
+www.nayuki.io
+www.npmjs.com # a package link (icc) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/input.*); never fetched
+www.npmjs.org # package links (color) in device tool expo-device-hub 0.26.1's dependency sharp 0.35.5's JSDoc (dist/*); never fetched
+www.reddit.com # a source citation in a graphics shader comment (ray and box intersection), inside device tool expo-device-hub 0.26.1's bundle; never fetched
+www.shadertoy.com # two source citations in graphics shader comments (triangle geometry), inside device tool expo-device-hub 0.26.1's bundle; never fetched
+www.typescriptlang.org # the homepage in the package.json of tslib 2.9.1, inside device tool expo-device-hub 0.26.1's closure; never fetched
+www.w3.org
+x.ai # the Grok Bot link the "Use T3 Code in another app" dialog opens when you click it (apps/web/src/components/mcp/mcpApps.ts); that dialog needs T3 Connect, which this build removes, so it never shows it. Grok's own updater reads its channel there; nothing in this build asks it (rule provider/grok-native-updates)

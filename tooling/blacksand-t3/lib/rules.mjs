@@ -197,6 +197,14 @@ const shapes = (...alternatives) => ({
   alternatives,
 });
 
+// What TanStack Source's discovery does instead of `src auth status` (source-control/offline-tanstack-discovery).
+const TANSTACK_OFFLINE_STATUS =
+  "    // blacksand: nothing runs `src` here; `src auth status` checks every login with the API.\n" +
+  "    const platform = yield* HostProcess.Platform;\n" +
+  "    const resolveExecutable = yield* BlacksandSpawnExecutableResolution;\n" +
+  '    const installed = (yield* Effect.promise(async () => resolveExecutable("src", platform, environment))) !== undefined;\n' +
+  "    const accounts = yield* blacksandSrcLogins(blacksandFileSystem, environment, platform);\n";
+
 // What blacksand-t3 says instead of upstream's background service, which it never
 // sets up (its install and repair download stock T3's runtime, refused here).
 const BLACKSAND_NO_SERVICE = `blacksand-t3 sets up no background service. ${BLACKSAND_OTHER_DEVICES}`;
@@ -299,8 +307,11 @@ export const makeRules = ({ updater, build }) => [
       {
         // A no-op service spelled out here: upstream removed AnalyticsService.layerTest in 0.1.4.
         find: "Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(ManagedPolicy.layer))),",
+        // record answers false, nothing queued: it says whether it sent, which agent feedback reads.
         replace:
-          "Layer.provideMerge(\n    Layer.succeed(\n      AnalyticsService.AnalyticsService,\n      AnalyticsService.AnalyticsService.of({ record: () => Effect.void, flush: Effect.void, recordOwners: () => Effect.void }),\n    ),\n  ),",
+          "Layer.provideMerge(\n    Layer.succeed(\n      AnalyticsService.AnalyticsService,\n      AnalyticsService.AnalyticsService.of({\n" +
+          "        record: () => Effect.succeed(false),\n" +
+          "        flush: Effect.void,\n        recordOwners: () => Effect.void,\n      }),\n    ),\n  ),",
       },
     ],
   },
@@ -312,10 +323,42 @@ export const makeRules = ({ updater, build }) => [
       { find: /Config\.withDefault\("phc_[A-Za-z0-9]+"\)/, replace: 'Config.withDefault("")' },
       // Upstream moved from PostHog's host to its own ingest proxy in 28c32d20c3.
       { find: /Config\.withDefault\("https:\/\/(?:us\.i\.posthog\.com|ingest\.t3\.codes)"\)/, replace: 'Config.withDefault("")' },
+      // Upstream defaults analytics on outside CI (#42630), at startup and after shell discovery.
       {
-        find: 'Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(Config.withDefault(true))',
-        replace: 'Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(Config.withDefault(false))',
+        find: "  const enabledByDefault = !isCiEnvironment(hostEnvironment);\n",
+        replace: "  const enabledByDefault = false && !isCiEnvironment(hostEnvironment);\n",
       },
+    ],
+  },
+  {
+    // Protection. server/analytics-noop-layer makes recordOwners a no-op, but startup still
+    // evaluates its argument first. Up to 0.1.12, getServerOwners read ~/.codex/auth.json and
+    // ~/.claude.json and hashed the account ids in them; since #42299 (84e4264bb) it reads only the
+    // linked T3 Connect account, which this build has none of. The call stays out, and
+    // server/analytics-owner-read-none-left stops the update if a provider sign-in read comes back.
+    id: "server/analytics-owner-read-off",
+    why: "Startup reads ~/.codex/auth.json and ~/.claude.json and hashes your Codex and Claude account ids, for analytics this build never sends",
+    file: "apps/server/src/serverRuntimeStartup.ts",
+    edits: [
+      { find: 'import { getServerOwners } from "./telemetry/Identify.ts";\n', replace: "" },
+      { find: '  yield* analytics.recordOwners(yield* getServerOwners, "server");\n', replace: "" },
+    ],
+  },
+  {
+    // Protection: upstream deleted the provider sign-in readers in #42299 (84e4264bb). Analytics
+    // code reading a provider's sign-in file again, for an owner id or anything else, or startup
+    // reading owners at all, stops the update.
+    id: "server/analytics-owner-read-none-left",
+    why: "Analytics never reads Codex's or Claude's sign-in files",
+    kind: "absent",
+    // Analytics' code and the startup that records it: a sign-in file's name in any form (a quoted
+    // part or a path template), a provider's credential reader, or the startup's owner read.
+    roots: ["apps/server/src"],
+    include: /\/apps\/server\/src\/(?:telemetry\/.*|serverRuntimeStartup)\.[cm]?[jt]sx?$/,
+    patterns: [
+      { label: "provider sign-in file", pattern: /auth\.json|\.credentials\.json|\.claude\.json|(?:^|[^\w.])\.(?:codex|claude|grok|gemini)\b/ },
+      { label: "provider sign-in reader", pattern: /\b(?:readClaude\w*|claudeAccountConfigPath|readCodex\w*|readGrok\w*|readOpenCode\w*|getServerOwnersForHome)\s*\(/ },
+      { label: "startup owner read", files: /(?:^|\/)serverRuntimeStartup\.ts$/, pattern: /\bgetServerOwners\b|\.recordOwners\(/ },
     ],
   },
   {
@@ -887,7 +930,16 @@ export const makeRules = ({ updater, build }) => [
       // With npm on PATH, every provider's latest version comes from `npm view <package>@latest`:
       // the latest tag however young, since npm view ignores --before. It's left unwired:
       // capability resolution runs on every refresh, so this edit is reached even though no lookup is.
-      { find: "}, Effect.flatMap(withConfiguredNpmVersionLookup));\n", replace: "});\n" },
+      {
+        find:
+          "  },\n" +
+          "  (effect, _resolver, options) =>\n" +
+          "    Effect.flatMap(effect, (capabilities) =>\n" +
+          "      withConfiguredNpmVersionLookup(capabilities, options?.npmCacheDir),\n" +
+          "    ),\n" +
+          ");\n",
+        replace: "  },\n);\n",
+      },
     ],
   },
   {
@@ -934,25 +986,31 @@ export const makeRules = ({ updater, build }) => [
       },
       {
         find:
-          ")(function* (\n" +
-          "  resolver: ProviderMaintenanceCapabilitiesResolver,\n" +
-          "  options?: {\n" +
-          "    readonly binaryPath?: string | null;\n" +
-          "    readonly env?: NodeJS.ProcessEnv;\n" +
-          "  },\n" +
-          ") {\n",
+          ")(\n" +
+          "  function* (\n" +
+          "    resolver: ProviderMaintenanceCapabilitiesResolver,\n" +
+          "    options?: {\n" +
+          "      readonly binaryPath?: string | null;\n" +
+          "      readonly env?: NodeJS.ProcessEnv;\n" +
+          "      /** Where configured npm lookups keep their npm cache, apart from the user's. */\n" +
+          "      readonly npmCacheDir?: string;\n" +
+          "    },\n" +
+          "  ) {\n",
         replace:
-          ")(function* (\n" +
-          "  providerResolver: ProviderMaintenanceCapabilitiesResolver,\n" +
-          "  options?: {\n" +
-          "    readonly binaryPath?: string | null;\n" +
-          "    readonly env?: NodeJS.ProcessEnv;\n" +
-          "  },\n" +
-          ") {\n" +
-          "  // blacksand: an updater that can't install an exact version gets Update to latest only.\n" +
-          "  const resolver: ProviderMaintenanceCapabilitiesResolver = {\n" +
-          "    resolve: (context) => Effect.map(providerResolver.resolve(context), onlyExactUpdates),\n" +
-          "  };\n",
+          ")(\n" +
+          "  function* (\n" +
+          "    providerResolver: ProviderMaintenanceCapabilitiesResolver,\n" +
+          "    options?: {\n" +
+          "      readonly binaryPath?: string | null;\n" +
+          "      readonly env?: NodeJS.ProcessEnv;\n" +
+          "      /** Where configured npm lookups keep their npm cache, apart from the user's. */\n" +
+          "      readonly npmCacheDir?: string;\n" +
+          "    },\n" +
+          "  ) {\n" +
+          "    // blacksand: an updater that can't install an exact version gets Update to latest only.\n" +
+          "    const resolver: ProviderMaintenanceCapabilitiesResolver = {\n" +
+          "      resolve: (context) => Effect.map(providerResolver.resolve(context), onlyExactUpdates),\n" +
+          "    };\n",
       },
     ],
   },
@@ -1166,8 +1224,12 @@ export const makeRules = ({ updater, build }) => [
         find: 'import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";\n',
         replace:
           'import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";\n' +
-          'import * as BlacksandProviderAutoUpdates from "./provider/blacksandProviderAutoUpdates.ts";\n' +
-          'import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";\n',
+          'import * as BlacksandProviderAutoUpdates from "./provider/blacksandProviderAutoUpdates.ts";\n',
+      },
+      {
+        // The routes (#27261) take the runtime's runner rather than a second one of their own.
+        find: "  Layer.provide(ProviderMaintenanceRunner.layer),\n  Layer.provide(layerCommandReadiness),\n",
+        replace: "  Layer.provide(layerCommandReadiness),\n",
       },
       {
         find: "  layerProviderInstallationRefresh,\n",
@@ -1177,9 +1239,9 @@ export const makeRules = ({ updater, build }) => [
         find: "  Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),\n).pipe(\n  Layer.provideMerge(layerOrchestrationApplication),\n",
         replace:
           "  Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),\n).pipe(\n" +
-          "  // blacksand: the server's one update runner (provider/automatic-updates).\n" +
-          "  Layer.provideMerge(ProviderMaintenanceRunner.layer),\n" +
-          "  Layer.provideMerge(layerOrchestrationApplication),\n",
+          "  // blacksand: the server's one update runner (provider/automatic-updates), with the\n" +
+          "  // orchestration application provided to it; one step, as the pipe is at its limit of 20.\n" +
+          "  Layer.provideMerge(ProviderMaintenanceRunner.layer.pipe(Layer.provideMerge(layerOrchestrationApplication))),\n",
       },
     ],
   },
@@ -1188,20 +1250,30 @@ export const makeRules = ({ updater, build }) => [
     why: "Every socket's provider updates use the server's one update runner, so they queue behind automatic ones into the same place (provider/automatic-updates)",
     file: "apps/server/src/ws.ts",
     edits: [
+      // Upstream's socket layer takes the server's runner itself since #27261 (fcdaef886): its two
+      // lines are checked as they are, so a return to a runner per socket stops the update.
       {
-        // The socket layer's services.
-        find: "    const npmRelease = yield* NpmRelease.NpmRelease;\n    const pullRequests = yield* PullRequestService.PullRequestService;\n",
-        replace:
-          "    const npmRelease = yield* NpmRelease.NpmRelease;\n" +
-          "    // blacksand: the server's one update runner (provider/one-update-runner).\n" +
+        find:
           "    const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;\n" +
-          "    const pullRequests = yield* PullRequestService.PullRequestService;\n",
+          "    const npmRelease = yield* NpmRelease.NpmRelease;\n",
+        replace:
+          "    const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;\n" +
+          "    const npmRelease = yield* NpmRelease.NpmRelease;\n",
       },
       {
-        find: "              Layer.provide(ProviderMaintenanceRunner.layer),\n",
+        find:
+          "              Layer.provide(\n" +
+          "                Layer.succeed(\n" +
+          "                  ProviderMaintenanceRunner.ProviderMaintenanceRunner,\n" +
+          "                  providerMaintenanceRunner,\n" +
+          "                ),\n" +
+          "              ),\n",
         replace:
           "              Layer.provide(\n" +
-          "                Layer.succeed(ProviderMaintenanceRunner.ProviderMaintenanceRunner, providerMaintenanceRunner),\n" +
+          "                Layer.succeed(\n" +
+          "                  ProviderMaintenanceRunner.ProviderMaintenanceRunner,\n" +
+          "                  providerMaintenanceRunner,\n" +
+          "                ),\n" +
           "              ),\n",
       },
     ],
@@ -1710,6 +1782,133 @@ export const makeRules = ({ updater, build }) => [
     ],
   },
   {
+    // Protection. Grok's limits check read Grok's subscription sign-in (GROK_AUTH, or auth.json in
+    // GROK_HOME or ~/.grok) and sent its token to xAI's CLI billing proxy
+    // (cli-chat-proxy.grok.com/v1/billing), an endpoint for Grok's own CLI. Its limits read
+    // "unsupported" now, with no read and no request; Grok's sessions and status checks are unchanged.
+    id: "provider/grok-limits-off",
+    why: "Grok's limits check reads Grok's sign-in token and sends it to xAI's CLI billing proxy, an endpoint for Grok's own CLI",
+    file: "packages/provider-grok/src/server/usageLimits.ts",
+    edits: [
+      {
+        find:
+          "  const credential = yield* Effect.option(\n" +
+          '    readGrokCredential(environment).pipe(Effect.timeout("10 seconds")),\n' +
+          "  );\n",
+        replace:
+          "  // blacksand: Grok's sign-in is never read for limits (provider/grok-limits-off).\n" +
+          "  if (BLACKSAND_GROK_SIGN_IN_LIMITS === false) {\n" +
+          '    return { email: undefined, usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }) };\n' +
+          "  }\n" +
+          "  const credential = yield* Effect.option(\n" +
+          '    readGrokCredential(environment).pipe(Effect.timeout("10 seconds")),\n' +
+          "  );\n",
+      },
+      {
+        // A switch typed boolean, so TypeScript still checks the code it turns off.
+        find: 'export const readGrokAccount = Effect.fn("readGrokAccount")(function* (\n',
+        replace:
+          "// blacksand: no sign-in token is read or sent for Grok's limits (provider/grok-limits-off).\n" +
+          "const BLACKSAND_GROK_SIGN_IN_LIMITS: boolean = false;\n\n" +
+          'export const readGrokAccount = Effect.fn("readGrokAccount")(function* (\n',
+      },
+    ],
+  },
+  {
+    // The driver waits for usage access before Grok's limits check; with the check reading
+    // nothing (provider/grok-limits-off), access denied shows "unsupported" too.
+    id: "provider/grok-limits-off-driver",
+    why: "Grok's limits read \"unsupported\" whether or not its usage access is allowed, since the check reads nothing",
+    file: "packages/provider-grok/src/server/driver.ts",
+    edits: [
+      {
+        find: "              : Effect.map(needsUsageAccessLimits, (usageLimits) => ({ ...snapshot, usageLimits })),\n",
+        replace: "              : readGrokAccount(processEnv).pipe(Effect.map(({ usageLimits }) => ({ ...snapshot, usageLimits }))),\n",
+      },
+      {
+        find: "        : Effect.map(needsUsageAccessLimits, (usageLimits) => ({ usageLimits })),\n",
+        replace: "        : readGrokAccount(processEnv).pipe(Effect.map(({ usageLimits }) => ({ usageLimits }))),\n",
+      },
+    ],
+  },
+  {
+    // Protection. Upstream's usage access (#43948) gates only the Go key's legacy read; the
+    // account allowance a v2 OpenCode server reports (GET /api/experimental/usage/limits) was read
+    // first, unasked. The whole allowance check waits for it now: denied or unset, nothing is asked
+    // and Limits asks for access. Version, model and status checks, and the readings a session
+    // publishes, are unchanged.
+    id: "provider/opencode-limits-usage-access",
+    why: "A v2 OpenCode server is asked for the account's usage limits before the instance's usage access is allowed",
+    file: "packages/provider-opencode/src/server/driver.ts",
+    edits: [
+      {
+        find: 'import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";\n',
+        replace: 'import { needsUsageAccessLimits, withUsageAccess } from "@t3tools/provider-core/server/usageLimits";\n',
+      },
+      {
+        find:
+          "    const checkUsageLimits = Effect.gen(function* () {\n" +
+          "      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;\n",
+        replace:
+          "    const checkUsageLimits = Effect.gen(function* () {\n" +
+          "      // blacksand: the account's allowance, the server's included, waits for usage access (provider/opencode-limits-usage-access).\n" +
+          "      if (!(yield* usageAccess)) return yield* needsUsageAccessLimits;\n" +
+          "      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;\n",
+      },
+    ],
+  },
+  {
+    // What allowing an agent's usage access lets T3 read, as the Usage dialog and the welcome page
+    // list it: Muse's also runs its own allowance command (provider/muse-usage-limits-*), and
+    // Grok's reads no sign-in here (provider/grok-limits-off). New in 0.1.14 (#43948).
+    id: "client/privacy-text-usage-access-label",
+    why: "The usage-access prompt lists Muse as session history only, and Grok as its sign-in, which this build doesn't read",
+    file: "packages/client-runtime/src/state/usageAccess.ts",
+    edits: [
+      {
+        find: '    case "claudeAgent":\n    case "grok":\n      return resolve(msg("Session history and sign-in"));\n',
+        replace:
+          '    case "claudeAgent":\n      return resolve(msg("Session history and sign-in"));\n' +
+          "    // blacksand: Muse's allowance command asks Meta with Muse's login (client/privacy-text-usage-access-label).\n" +
+          '    case "muse":\n      return "Session history, and Muse\'s allowance from Meta";\n',
+      },
+    ],
+  },
+  {
+    // The same, as a provider's Usage access switch in Settings describes it. Claude's no longer asks
+    // Anthropic for reset credits (provider/claude-reset-credits-off).
+    id: "usage/privacy-text-usage-access-reads",
+    why: "A provider's Usage access switch says allowing it reads Muse's session history only, Claude's sign-in to ask for reset credits, and Grok's sign-in to ask xAI",
+    file: "apps/web/src/components/usage/UsageAccessReads.tsx",
+    edits: [
+      {
+        find:
+          '    case "claudeAgent":\n' +
+          "      return (\n" +
+          "        <T>\n" +
+          "          Reads its session history, and its sign-in to match limits to your account and ask\n" +
+          "          Anthropic for your reset credits.\n" +
+          "        </T>\n" +
+          "      );\n" +
+          '    case "grok":\n' +
+          "      return <T>Reads its session history, and its sign-in to ask xAI for your credits.</T>;\n",
+        replace:
+          "    // blacksand: what this build reads (usage/privacy-text-usage-access-reads).\n" +
+          '    case "claudeAgent":\n' +
+          "      return <>Reads its session history, and its sign-in to match limits to your account.</>;\n" +
+          '    case "grok":\n' +
+          "      return <>Reads its session history.</>;\n" +
+          '    case "muse":\n' +
+          "      return (\n" +
+          "        <>\n" +
+          "          Reads its session history, and runs Muse's own allowance command, which uses Muse's login to ask\n" +
+          "          Meta for your limits.\n" +
+          "        </>\n" +
+          "      );\n",
+      },
+    ],
+  },
+  {
     // OpenCode's updater honours OPENCODE_DISABLE_AUTOUPDATE. Its automatic install is in
     // the interactive handler, not `serve`, so this guards against a future change.
     id: "provider/opencode-autoupdate-off",
@@ -1784,6 +1983,127 @@ export const makeRules = ({ updater, build }) => [
           "  };\n" +
           "  return processEnvironment;\n",
       },
+      {
+        // Since 0.1.14 a turned-off Claude returns early, before its settings are read.
+        find: "  if (!config.enabled) return environment;\n",
+        replace: '  if (!config.enabled) return { ...environment, DISABLE_AUTOUPDATER: "1" };\n',
+      },
+    ],
+  },
+  {
+    // Protection. A CLIProxyAPI hub reads each account's limits by asking the hub to call the
+    // vendor's own internal usage API with that account's sign-in token, presenting the vendor's
+    // client: Anthropic's /api/oauth/usage as claude-code, xAI's CLI billing proxy as grok-cli,
+    // ChatGPT's backend-api/wham as Codex Desktop, and (up to 0.1.12, removed upstream in #43026)
+    // Google's internal quota API as Antigravity. None of those accounts is read, and no Codex
+    // reset credit is claimed through a hub. The hub's account list still loads.
+    id: "usage/hub-vendor-accounts-off",
+    why: "A CLIProxyAPI hub would call Anthropic's, xAI's, ChatGPT's and Google's internal usage APIs with its accounts' sign-in tokens, as those vendors' own clients",
+    file: "apps/server/src/usage/cliproxyApi.ts",
+    edits: [
+      {
+        find: "      const provider = HUB_PROVIDERS.get(account.provider);\n",
+        replace:
+          "      // blacksand: no account a vendor's own client signs in is read through a hub (usage/hub-vendor-accounts-off).\n" +
+          "      const provider = BLACKSAND_HUB_SKIPPED.has(account.provider) ? undefined : HUB_PROVIDERS.get(account.provider);\n",
+      },
+      {
+        find: "// Keyed by the auth-files `provider`; accounts of any other provider are skipped.\n",
+        replace:
+          "// blacksand: the providers whose hub accounts are never read (usage/hub-vendor-accounts-off).\n" +
+          'const BLACKSAND_HUB_SKIPPED: ReadonlySet<string> = new Set(["antigravity", "claude", "codex", "xai"]);\n\n' +
+          "// Keyed by the auth-files `provider`; accounts of any other provider are skipped.\n",
+      },
+      {
+        // Refused before it lists the hub's accounts, so nothing is asked of the hub or ChatGPT.
+        find:
+          "    const operation = Effect.gen(function* () {\n" +
+          "      const account = (yield* authFiles(hub)).find((account) => account.id === accountId);\n",
+        replace:
+          "    const operation = Effect.gen(function* () {\n" +
+          '      if (BLACKSAND_HUB_SKIPPED.has("codex")) {\n' +
+          "        return yield* new UsageLimitSourceError({\n" +
+          '          detail: "T3 Code (blacksand) claims no reset credit through a usage hub: it would ask ChatGPT\'s internal API as Codex Desktop.",\n' +
+          "        });\n" +
+          "      }\n" +
+          "      const account = (yield* authFiles(hub)).find((account) => account.id === accountId);\n",
+      },
+    ],
+  },
+  {
+    // Protection: what upstream #43026 deleted stays deleted. Server code that calls Google's
+    // internal Cloud Code API (cloudcode-pa, its v1internal quota and model methods) or reads
+    // Antigravity's stored Google sign-in (its token file or its keyring entry) stops the update.
+    // Antigravity's own CLI still signs in and keeps its token; T3 only starts it.
+    id: "provider/antigravity-limits-none-left",
+    why: "Nothing in T3 reads Antigravity's Google sign-in or calls Google's internal quota API",
+    kind: "absent",
+    roots: ["apps/server/src", "packages/*/src"],
+    include: /\.[cm]?[jt]sx?$/,
+    patterns: [
+      { label: "Google internal API", pattern: /cloudcode-pa\.googleapis\.com\/|\bv1internal\b|retrieveUserQuotaSummary|fetchAvailableModels/ },
+        // Its sign-in's names: the CLI's token file and keyring entry, and the legacy token file anywhere
+      // but upstream's unused profile field (antigravityAuthSupport.ts's `tokenPath:`).
+      {
+        label: "Antigravity sign-in file",
+        pattern: /antigravity-oauth-token|gemini:antigravity|Entry\(\s*["'`]gemini["'`]|^(?!\s*tokenPath: path\.join\(acpDirectory, "acp_token\.json"\),\s*$).*acp_token\.json/,
+      },
+      // A read of a profile's token path, its argument on the next line or not; in Antigravity's own
+      // files, a read of any `tokenPath`.
+      { label: "Antigravity sign-in read", whole: true, pattern: /\b(?:readFile\w*|createReadStream|open)\s*\(\s*[\w$]+(?:\??\.[\w$]+)*\??\.tokenPath\b/ },
+      { label: "Antigravity sign-in read", whole: true, files: /antigravity/i, pattern: /\b(?:readFile\w*|createReadStream|open)\s*\(\s*tokenPath\b/ },
+    ],
+  },
+  {
+    // Protection, mirroring upstream #42545 (4da8d19d0): agy's documentation names "true", and
+    // upstream found its interactive CLI kept updating itself with "1". The variable is set after
+    // the instance's environment, which upstream strips of it first.
+    id: "provider/antigravity-autoupdate-off",
+    why: "Antigravity's CLI can update itself behind the pinned version: its documented off switch is AGY_CLI_DISABLE_AUTO_UPDATE=true, not 1",
+    file: "apps/server/src/provider/antigravityAuthSupport.ts",
+    edits: [
+      // 0.1.14 sets it itself; that line is checked as it is, so another value stops the update.
+      { find: '    AGY_CLI_DISABLE_AUTO_UPDATE: "true",\n', replace: '    AGY_CLI_DISABLE_AUTO_UPDATE: "true",\n' },
+    ],
+  },
+  {
+    // Protection: nothing else sets agy's switch to a value that leaves its self-update on.
+    id: "provider/antigravity-autoupdate-none-left",
+    why: "No Antigravity CLI that T3 starts may update itself behind the pinned version",
+    kind: "absent",
+    roots: ["apps/server/src", "packages/*/src"],
+    include: /\.[cm]?[jt]sx?$/,
+    // Any assignment, a key and its value on separate lines too, whose whole value isn't the string "true".
+    patterns: [
+      {
+        label: "agy self-update switch",
+        whole: true,
+        pattern: /AGY_CLI_DISABLE_AUTO_UPDATE["'`]?\s*\]?\s*(?::|=(?!=))(?!\s*["'`]true["'`]\s*(?:[,;})\]]|$))/m,
+      },
+    ],
+  },
+  {
+    // Protection, Blacksand's own: upstream at 5399 gates it behind usage-access consent (#43948)
+    // instead. Off macOS, each Claude status check read Claude Code's login token from
+    // .credentials.json and sent it, with Claude Code's own user agent (claude-cli/<version>), to
+    // an undocumented endpoint (api.anthropic.com/api/oauth/usage) every 5 minutes; a claim posted
+    // the token too. This one function is where both get the token: it now has none, so the check
+    // reads nothing and sends nothing, and there is nothing to claim. The rest of Claude's limits
+    // come from Claude Code itself and are unchanged.
+    id: "provider/claude-reset-credits-off",
+    why: "Off macOS, Claude's status check reads Claude Code's login token and calls an undocumented Anthropic endpoint as Claude Code, every 5 minutes",
+    file: "apps/server/src/provider/claudeResetCredits.ts",
+    edits: [
+      {
+        find:
+          '  if ((yield* HostProcess.Platform) === "darwin") return undefined;\n' +
+          "  const path = yield* Path.Path;\n" +
+          '  const credentials = yield* readJson(Credentials, path.join(configDir, ".credentials.json"));\n' +
+          "  return credentials.claudeAiOauth?.accessToken?.trim() || undefined;\n",
+        replace:
+          "  // blacksand: Claude Code's login token is never read, on any platform (provider/claude-reset-credits-off).\n" +
+          "  return undefined;\n",
+      },
     ],
   },
   {
@@ -1798,8 +2118,8 @@ export const makeRules = ({ updater, build }) => [
           'import { releaseAgeCutoff } from "@t3tools/provider-core/server/blacksandReleaseAge";\n',
       },
       {
-        find: 'yield* runCommand(managerPath, ["install", "--global", packageSpec], {',
-        replace: 'yield* runCommand(managerPath, ["install", "--global", `--before=${releaseAgeCutoff()}`, packageSpec], {',
+        find: '        ["install", "--global", packageSpec, "--prefix", packageRoot],\n',
+        replace: '        ["install", "--global", `--before=${releaseAgeCutoff()}`, packageSpec, "--prefix", packageRoot],\n',
       },
       {
         find: 'yield* runCommand(managerPath, ["tool", "install", "--force", packageSpec], {',
@@ -2285,7 +2605,7 @@ export const makeRules = ({ updater, build }) => [
     ],
   },
   {
-    // Ahead of upstream: at 0.1.11-nightly.20261117.4838 and 0.1.12-nightly.20261122.5111 (convergence run) a sparse live update (session and weekly
+    // Ahead of upstream: at 0.1.12-nightly.20261122.5111 and 0.1.14-nightly.20261128.5399 (convergence runs) a sparse live update (session and weekly
     // without `complete`, or Claude's base weekly alone) still leaves probeFailed set.
     id: "provider/usage-limits-clear-probe-failure",
     why: "Live updates kept a failed probe's flag forever, so the provider's limits stayed hidden behind 'Could not read limits' even after real numbers arrived",
@@ -2326,8 +2646,10 @@ export const makeRules = ({ updater, build }) => [
   // Codex's and Grok's) also runs `muse usage --json` on Muse 1.4.13 and later, which
   // reads the allowance from Meta without a prompt or a turn, and the newer reading wins.
   // On an older Muse, or a reading without both windows, Muse shows only what its
-  // sessions sent, and before any reading, no limits.
-  // Ahead of upstream: at 0.1.11-nightly.20261117.4838 and 0.1.12-nightly.20261122.5111 (read in its source) upstream publishes session readings itself,
+  // sessions sent, and before any reading, no limits. `muse usage` runs only once you allow
+  // the instance's usage access (upstream #43948's per-instance consent); before that, Limits
+  // asks for it, and a session's own readings still show.
+  // Ahead of upstream: at 0.1.12-nightly.20261122.5111 (read in its source) and 0.1.14-nightly.20261128.5399 (convergence run) upstream publishes session readings itself,
   // but still reads no limits without a turn (`muse usage --json`), keeps a duration the wire
   // can't carry (dropping the Session row), and leaves Session usable while Weekly is spent.
   {
@@ -2395,12 +2717,19 @@ export const makeRules = ({ updater, build }) => [
         replace: 'import { makeMuseAdapterV2 } from "./adapter.ts";\nimport { makeMuseLiveUsageLimits } from "./blacksandMuseLimits.ts";\n',
       },
       {
+        // The instance's usage access (#43948), which `muse usage` waits for, as Claude's sign-in
+        // read does; none given is not allowed, as upstream's drivers read it.
+        find: "    enabled,\n    config,\n  }) {\n",
+        replace: "    enabled,\n    usageAccess = Effect.succeed(false),\n    config,\n  }) {\n",
+      },
+      {
         find: "    const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<MuseSettings>>({\n",
         replace:
           "    const liveUsageLimits = yield* makeMuseLiveUsageLimits({\n" +
           "      binaryPath: effectiveConfig.binaryPath,\n" +
           "      environment: processEnvironment,\n" +
           "      cwd,\n" +
+          "      usageAccess,\n" +
           "    });\n" +
           "    const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<MuseSettings>>({\n",
       },
@@ -2436,7 +2765,7 @@ export const makeRules = ({ updater, build }) => [
   // models, and each start leaves a trace file Muse never deletes (hundreds a day).
   // These keep each instance's last catalog for up to 6 hours while the same Muse runs
   // with the same settings; the version check and `muse usage` still run every time.
-  // Ahead of upstream: at 0.1.11-nightly.20261117.4838 each catalog read still starts a host;
+  // Ahead of upstream: at 0.1.11-nightly.20261117.4838 and 0.1.14-nightly.20261128.5399 (convergence run) each catalog read still starts a host;
   // upstream keeps no instance cache.
   {
     id: "provider/muse-catalog-file",
@@ -2517,7 +2846,7 @@ export const makeRules = ({ updater, build }) => [
     ],
   },
   {
-    // Ahead of upstream: at 0.1.11-nightly.20261117.4838 and 0.1.12-nightly.20261122.5111 (convergence run) upstream never reads unifiedWindows,
+    // Ahead of upstream: at 0.1.12-nightly.20261122.5111 and 0.1.14-nightly.20261128.5399 (convergence runs) upstream never reads unifiedWindows,
     // so a Fable turn's event typed seven_day carries the Fable bucket only there.
     id: "provider/claude-usage-unified-windows",
     why: "Each Claude rate-limit event names one window but carries the others, the model's weekly bucket among them, in unifiedWindows; read them all, alongside the event's own reading",
@@ -2568,7 +2897,7 @@ export const makeRules = ({ updater, build }) => [
   // name it "Fable" only while the session is on Fable, as the server's label would (row
   // seven_day_fable, so a later probe that does name it targets the same row). On any other model it
   // stays unnamed and is dropped as upstream does: never a guessed row for another model.
-  // Ahead of upstream: at 0.1.11-nightly.20261117.4838 and 0.1.12-nightly.20261122.5111 (convergence run) upstream names the bucket only from the
+  // Ahead of upstream: at 0.1.12-nightly.20261122.5111 and 0.1.14-nightly.20261128.5399 (convergence runs) upstream names the bucket only from the
   // status check, which an idle CLI can't answer.
   {
     id: "provider/claude-usage-model-name",
@@ -2593,7 +2922,7 @@ export const makeRules = ({ updater, build }) => [
       },
     ],
   },
-  // Ahead of upstream: at 0.1.11-nightly.20261117.4838 and 0.1.12-nightly.20261122.5111 (convergence run) the adapter passes only the status check's name.
+  // Ahead of upstream: at 0.1.12-nightly.20261122.5111 and 0.1.14-nightly.20261128.5399 (convergence runs) the adapter passes only the status check's name.
   {
     id: "provider/claude-usage-model-name-adapter",
     why: "Each Claude rate-limit event reads the bucket's name from the session's model when the status check hasn't named it",
@@ -2619,7 +2948,7 @@ export const makeRules = ({ updater, build }) => [
   // included, counts against every Claude model when it picks a new thread's or a title's model.
   // This applies a seven_day_<model> row only to that model, as the server's windowLimitsModel does;
   // Session and the plain Weekly still limit every model.
-  // Ahead of upstream: at 0.1.11-nightly.20261117.4838 and 0.1.12-nightly.20261122.5111 (convergence run) exhaustedUsageWindow has no claudeAgent case.
+  // Ahead of upstream: at 0.1.12-nightly.20261122.5111 and 0.1.14-nightly.20261128.5399 (convergence runs) exhaustedUsageWindow has no claudeAgent case.
   {
     id: "provider/claude-usage-scoped-selector",
     why: "A spent Fable weekly row limits Fable only, not Opus or Sonnet, when T3 picks a model for a new thread or a title",
@@ -2761,31 +3090,32 @@ export const makeRules = ({ updater, build }) => [
           "    });\n" +
           "  }).pipe(Effect.orElseSucceed(() => []));\n",
       },
+      // 0.1.14 runs it only when src is on PATH (#42379); it still asks the API.
       {
         find:
-          "    const status = yield* sourceControlHost.process\n" +
-          "      .run({\n" +
-          '        operation: "source-control.discovery.auth",\n' +
-          '        command: "src",\n' +
-          '        args: ["auth", "status"],\n' +
-          "        cwd,\n" +
-          '        env: { SRC_NO_TELEMETRY: "1" },\n' +
-          "        allowNonZeroExit: true,\n" +
-          "        timeoutMs: 5_000,\n" +
-          "        maxOutputBytes: 8_000,\n" +
-          "        appendTruncationMarker: true,\n" +
-          "      })\n" +
-          "      .pipe(Effect.result);\n" +
-          "    const installed = Result.isSuccess(status) || !isMissingExecutable(status.failure);\n" +
-          "    const accounts = Result.isSuccess(status)\n" +
-          "      ? parseTanStackSourceAuthStatus(`${status.success.stdout}\\n${status.success.stderr}`)\n" +
-          "      : [];\n",
-        replace:
-          "    // blacksand: nothing runs `src` here; `src auth status` checks every login with the API.\n" +
-          "    const platform = yield* HostProcess.Platform;\n" +
-          "    const resolveExecutable = yield* BlacksandSpawnExecutableResolution;\n" +
-          '    const installed = (yield* Effect.promise(async () => resolveExecutable("src", platform, environment))) !== undefined;\n' +
-          "    const accounts = yield* blacksandSrcLogins(blacksandFileSystem, environment, platform);\n",
+          "    // An absent src is never spawned; a saved token or SRC_TOKEN still answers through the API.\n" +
+          '    const status = (yield* isExecutableOnPath("src"))\n' +
+          "      ? yield* sourceControlHost.process\n" +
+          "          .run({\n" +
+          '            operation: "source-control.discovery.auth",\n' +
+          '            command: "src",\n' +
+          '            args: ["auth", "status"],\n' +
+          "            cwd,\n" +
+          '            env: { SRC_NO_TELEMETRY: "1" },\n' +
+          "            allowNonZeroExit: true,\n" +
+          "            timeoutMs: 5_000,\n" +
+          "            maxOutputBytes: 8_000,\n" +
+          "            appendTruncationMarker: true,\n" +
+          "          })\n" +
+          "          .pipe(Effect.result)\n" +
+          "      : undefined;\n" +
+          "    const installed =\n" +
+          "      status !== undefined && (Result.isSuccess(status) || !isMissingExecutable(status.failure));\n" +
+          "    const accounts =\n" +
+          "      status !== undefined && Result.isSuccess(status)\n" +
+          "        ? parseTanStackSourceAuthStatus(`${status.success.stdout}\\n${status.success.stderr}`)\n" +
+          "        : [];\n",
+        replace: TANSTACK_OFFLINE_STATUS,
       },
       // Taken with the discovery's other services, so its probe still needs none.
       {
@@ -2839,7 +3169,7 @@ export const makeRules = ({ updater, build }) => [
         replace: "",
       },
       // No login for this host in the CLI's file: not signed in (the CLI can't have failed to answer).
-      { find: '        status: Result.isSuccess(status) ? "unauthenticated" : "unknown",\n', replace: '        status: "unauthenticated",\n' },
+      { find: '        status: status !== undefined && Result.isSuccess(status) ? "unauthenticated" : "unknown",\n', replace: '        status: "unauthenticated",\n' },
     ],
   },
   {
@@ -4223,6 +4553,20 @@ export const makeRules = ({ updater, build }) => [
     paths: ["apps/web/src/components/chat/VoiceInputSetup.browser.test.tsx", "packages/client-runtime/src/voice-input/environment.test.ts"],
   },
   {
+    // Upstream's tests of speech code the rules delete, added or changed in 0.1.14: the composer's
+    // and the model comparison's (speech/remove), the citation chip's dictation (its editor takes
+    // the stand-in), and a settings route test that navigates to the removed Voice page.
+    id: "speech/remove-0114-tests",
+    why: "Upstream's tests of the removed dictation and Voice page no longer compile",
+    kind: "remove",
+    paths: [
+      "apps/web/src/components/chat/AssistantCitationChip.browser.test.tsx",
+      "apps/web/src/components/chat/ComposerSpeechButton.test.ts",
+      "apps/web/src/components/settings/SpeechModelComparison.test.ts",
+      "apps/web/src/components/settings/useRenderedSettingsPathname.browser.test.tsx",
+    ],
+  },
+  {
     // The banner itself, whose places take the stand-in above,
     // and the Voice page's microphone order list (that page is removed: speech/remove).
     id: "speech/remove-later-voice-ui",
@@ -4262,15 +4606,14 @@ export const makeRules = ({ updater, build }) => [
     why: "Settings → Keybindings shows and offers a shortcut for dictation, which does nothing here",
     file: "apps/web/src/components/settings/KeybindingsSettings.logic.ts",
     edits: [
-      // Since 0.1.12 the rows loop numbers its bindings, and the commands sort with a resolver (i18n).
+      // Since 0.1.12 the rows loop numbers its bindings, and the commands sort with a resolver (i18n);
+      // since 0.1.14 a binding's default is resolved against the whole list.
       {
-        find:
-          "  for (const [index, binding] of keybindings.entries()) {\n" +
-          "    const defaultBinding = defaultBindingForBinding(binding);\n",
+        find: "  for (const [index, binding] of keybindings.entries()) {\n    const defaultBinding = defaultBindingForBinding(binding, keybindings);\n",
         replace:
           "  for (const [index, binding] of keybindings.entries()) {\n" +
           '    if ((binding.command as string) === "composer.dictation") continue;\n' +
-          "    const defaultBinding = defaultBindingForBinding(binding);\n",
+          "    const defaultBinding = defaultBindingForBinding(binding, keybindings);\n",
       },
       {
         find:
@@ -4558,10 +4901,19 @@ export const makeRules = ({ updater, build }) => [
     file: "apps/server/src/cli/server.ts",
     edits: [
       {
-        find: '    "Run T3 Code in this terminal without opening a browser, and print pairing details. The background service runs this. To set up access from your other devices, run `t3 up`.",\n',
+        // Since 0.1.14 (#43052) the service prints no pairing details.
+        find: '    "Run T3 Code in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with `t3 pair`. To set up access from your other devices, run `t3 up`.",\n',
         replace: `    ${JSON.stringify(`Run T3 Code in this terminal without opening a browser, and print pairing details. ${BLACKSAND_OTHER_DEVICES}`)},\n`,
       },
     ],
+  },
+  {
+    // The `t3` commands an agent's feedback report may name as its subject (#35871): not
+    // guidance, but this build refuses `t3 service install`, so no report names it.
+    id: "server/no-stock-feedback-service-install",
+    why: "Agent feedback reports may name `t3 service install`, which this build refuses",
+    file: "apps/server/src/feedback/FeedbackReport.ts",
+    edits: [{ find: '  "t3 service install",\n', replace: "" }],
   },
   {
     // `t3 service install` and `t3 service update` (lib/rules.mjs server/no-stock-service-install
@@ -4993,12 +5345,13 @@ export const makeRules = ({ updater, build }) => [
     file: "apps/web/src/components/onboarding/WelcomePage.tsx",
     // The whole notice, one link. Since 0.1.12 upstream writes it as two translated (<T>) versions,
     // with and without the managed policy's note, each with its own link.
+    // Since 0.1.14 it calls the data "pseudonymous product usage data".
     edits: [
       {
         find:
           "      {telemetryOff === undefined ? (\n" +
           "        <T>\n" +
-          '          T3 Code collects anonymous usage data to improve the app. To opt out, see the{" "}\n' +
+          '          T3 Code collects pseudonymous product usage data to improve the app. To opt out, see the{" "}\n' +
           "          <a\n" +
           '            className="underline decoration-current/40 underline-offset-2 hover:text-muted-foreground"\n' +
           "            href={PRIVACY_POLICY_URL}\n" +
@@ -5050,10 +5403,13 @@ export const makeRules = ({ updater, build }) => [
     // Since 0.1.12 upstream's text is translated (gt, <T>); ours stays English.
     edits: [
       {
+        // Since 0.1.14 it calls the data "pseudonymous product usage data".
         find:
           "description={\n" +
           "            telemetryOff === undefined\n" +
-          '              ? gt("How we handle your data, including the anonymous usage data T3 Code collects.")\n' +
+          "              ? gt(\n" +
+          '                  "How we handle your data, including the pseudonymous product usage data T3 Code collects.",\n' +
+          "                )\n" +
           '              : gt("How we handle your data. {telemetryOff}", { telemetryOff })\n' +
           "          }",
         replace: "description={`T3 Code (blacksand) collects no usage data. Blacksand's privacy notes list what this build removes and what still connects out.${telemetryOff === undefined ? \"\" : ` ${telemetryOff}`}`}",
@@ -5084,12 +5440,13 @@ export const makeRules = ({ updater, build }) => [
     // a claim or a T3 privacy-policy link left makes the build report the feature and leave
     // it out (it never stops the build).
     id: "web/privacy-text-none-left",
-    why: "Leaves the privacy-text feature out, and says so, if shipped source still says the app collects anonymous usage data or links T3's privacy policy: a new place upstream does needs a privacy-text rule above first",
+    why: "Leaves the privacy-text feature out, and says so, if shipped source still says the app collects anonymous or pseudonymous usage data or links T3's privacy policy: a new place upstream does needs a privacy-text rule above first",
     kind: "absent",
     roots: ["apps/web/src", "apps/desktop/src", "apps/server/src", "packages/*/src"],
     include: /\.(ts|tsx)$/,
     patterns: [
-      { label: "usage data claim", pattern: /collects anonymous usage data|anonymous usage data T3 Code/ },
+      // Since 0.1.14 upstream calls it "pseudonymous product usage data".
+      { label: "usage data claim", pattern: /collects (?:anonymous|pseudonymous product) usage data|(?:anonymous|pseudonymous product) usage data T3 Code/ },
       // web/privacy-text-link points the one shared constant elsewhere; a link written out anywhere else isn't.
       { label: "T3 privacy policy link", pattern: /t3\.codes\/privacy/ },
     ],
