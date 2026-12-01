@@ -25,7 +25,7 @@ A normal `git clone` also checks files out straight away, which runs this machin
 hooks and filters on files nobody has checked yet. So clone without checking anything
 out, check the history as objects with your system's own `git` and `ssh-keygen`, and
 only then check out the commit you checked, against values published outside GitHub at
-**[blacksand.run/verify](https://blacksand.run/verify)**, a site with its own account
+**[verify.blacksand.run](https://verify.blacksand.run/)**, a site with its own account
 and login (the page has this same block):
 
 - the **genesis root**: the full SHA of the repository's first commit;
@@ -47,15 +47,23 @@ authority, and newer checkpoints are only there):
 
 Don't judge a commit by its author, subject or changed files, because anyone can
 write those. First set the two SHAs from the page, and download the signers file, byte
-for byte, into a folder only you can read:
+for byte, into a folder only you can read. The download takes only a direct answer from
+the page itself, over HTTPS with its certificate checked: a redirect, to anywhere, or
+any answer but 200 leaves `BLACKSAND_SIGNERS` unset, so the next step stops.
 
+<!-- setup:begin -->
 ```sh
-export BLACKSAND_ROOT=<genesis root SHA from blacksand.run/verify>
-export BLACKSAND_CHECKPOINT=<checkpoint SHA from blacksand.run/verify>
+export BLACKSAND_ROOT=<genesis root SHA from verify.blacksand.run>
+export BLACKSAND_CHECKPOINT=<checkpoint SHA from verify.blacksand.run>
 BLACKSAND_SIGNERS_DIR=$(mktemp -d) && chmod 700 "$BLACKSAND_SIGNERS_DIR"
-curl -fsSL -o "$BLACKSAND_SIGNERS_DIR/genesis.allowed_signers" https://blacksand.run/verify/genesis.allowed_signers
-export BLACKSAND_SIGNERS="$BLACKSAND_SIGNERS_DIR/genesis.allowed_signers"
+unset BLACKSAND_SIGNERS
+if code=$(curl -q -sS --proto '=https' --max-redirs 0 -o "$BLACKSAND_SIGNERS_DIR/genesis.allowed_signers" -w '%{http_code}' https://verify.blacksand.run/genesis.allowed_signers) && [ "$code" = 200 ]; then
+  export BLACKSAND_SIGNERS="$BLACKSAND_SIGNERS_DIR/genesis.allowed_signers"
+else
+  echo "the signers file wasn't answered directly (HTTP ${code:-none}): stop here" >&2
+fi
 ```
+<!-- setup:end -->
 
 Then, from the folder the clone goes in (it makes `blacksand`, which mustn't exist yet):
 
