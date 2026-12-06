@@ -1,0 +1,34 @@
+{
+  "version": "0.1",
+  "policyId": "example-readonly",
+  "maxCallsPerRun": 24,
+  "maxLlmCallsPerRun": 12,
+  "maxOutputTokensPerCall": 16384,
+  "allowedModels": ["anthropic/claude-sonnet-5.5", "openai/gpt-6.2-sol"],
+  "tools": {
+    "search_documents": {
+      "effect": "allow",
+      "risk": "low",
+      "displayName": "Search documents",
+      "description": "Read-only search over the document store."
+    },
+    "read_document": {
+      "effect": "allow",
+      "risk": "low",
+      "displayName": "Read document",
+      "description": "Read one document by its id."
+    },
+    "plan_change": {
+      "effect": "allow",
+      "risk": "medium",
+      "displayName": "Plan a change",
+      "description": "Work out what a change would do, without making it."
+    },
+    "delete_document": {
+      "effect": "deny",
+      "risk": "critical",
+      "displayName": "Delete document",
+      "description": "Denied by name, so a run cannot be talked into destroying data."
+    }
+  }
+}

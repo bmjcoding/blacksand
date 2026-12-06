@@ -17,5 +17,5 @@
     "types": ["node"],
     "skipLibCheck": true
   },
-  "include": ["src", "scripts", "ci"]
+  "include": ["src", "scripts", "ci", "services"]
 }
