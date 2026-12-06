@@ -9,6 +9,7 @@ Issues and pull requests are welcome. Follow the private reporting process in
 |---|---|
 | `src/`, `blacksand` | The `blacksand` command and its commit trust checks (`src/trust/`) |
 | `substrates/kubernetes/` | The Kubernetes sandbox: runner, proxy, manifests and the EKS Terraform modules |
+| `services/gateway/` | The gateway: the MCP and model proxy agents call, with its policy, Kill Switch and audit |
 | `tooling/blacksand-t3/` | blacksand-t3: builds T3 Code from upstream source with its calls home removed |
 | `ci/` | Owned CI: the job table, the launcher, guests, images, the signer and the update pipeline |
 | `scripts/` | The test runner, the property-test replayer and the single-executable build |
@@ -27,7 +28,7 @@ git config core.hooksPath .githooks   # the pre-push hook below
 ## Build, lint and test
 
 ```sh
-npm run typecheck    # tsc --noEmit, for src/ and scripts/, then tooling/blacksand-t3's TypeScript tests
+npm run typecheck    # tsc --noEmit, for src/, scripts/, ci/ and services/, then tooling/blacksand-t3's TypeScript tests
 npm test             # the fast tier: a few seconds
 npm run test:deep    # signed histories, installer runs, real timeouts, property sweeps
 shellcheck -S warning path/to/script.sh

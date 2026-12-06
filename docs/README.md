@@ -30,6 +30,12 @@ Start with the README next to the component's code. It links to the component's 
 - The [Kubernetes sandbox](../substrates/kubernetes/README.md) runs one task for a coding agent.
   Blacksand removes the sandbox when the task ends.
 
+## Services
+
+- The [gateway](../services/gateway/README.md) stands between agents and the tools and models
+  they use. It holds the model provider key, enforces the caller's tool policy, and has a
+  Kill Switch and an audit.
+
 ## The repository
 
 - [SECURITY.md](../SECURITY.md) says how to report a vulnerability.
