@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-<h3 align="center">Disposable sandboxes for AI agents.</h3>
+<h3 align="center">The secure ground your AI agents run on.</h3>
 
 <p align="center">
   <picture>
