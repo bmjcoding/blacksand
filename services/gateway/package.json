@@ -1,0 +1,33 @@
+{
+  "name": "@blacksand/gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The Blacksand gateway: one service between agents and the tools and models they use, with a tool policy, a Kill Switch, an audit, and the model provider key held on the agents' behalf.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./policy": {
+      "types": "./dist/policy.d.ts",
+      "default": "./dist/policy.js"
+    },
+    "./ed25519-jwt": {
+      "types": "./dist/ed25519-jwt.d.ts",
+      "default": "./dist/ed25519-jwt.js"
+    },
+    "./policy.example.json": "./policy.example.json"
+  },
+  "files": [
+    "dist",
+    "policy.example.json"
+  ],
+  "scripts": {
+    "pack": "node scripts/pack.ts"
+  }
+}

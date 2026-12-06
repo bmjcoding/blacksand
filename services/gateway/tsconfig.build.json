@@ -1,0 +1,12 @@
+// What scripts/pack.ts compiles into the package: src/ as JavaScript with type declarations. A program that installs the package
+// loads it from node_modules, where Node does not run TypeScript, so the JavaScript's .ts imports are rewritten to .js.
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": "src"
+  },
+  "include": ["src"]
+}
