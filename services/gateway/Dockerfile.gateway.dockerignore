@@ -1,0 +1,3 @@
+# The build context for Dockerfile.gateway: the source, and nothing else in this folder.
+*
+!src

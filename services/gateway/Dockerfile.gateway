@@ -1,0 +1,29 @@
+# The Blacksand gateway (src/main.ts) as an image: the MCP and LLM proxy agents call, with its policy, Kill Switch and audit.
+# Build it with this folder as the context:
+#   docker build --platform linux/arm64 -f services/gateway/Dockerfile.gateway -t blacksand-gateway services/gateway
+# The image holds Node and the gateway's TypeScript source, which Node runs as it is. Nothing is installed: the gateway has no
+# dependencies. It holds no policy either. Mount the caller's policy at /etc/blacksand/policy.json, or build an image FROM this one
+# that copies it there, or point BLACKSAND_POLICY_FILE at another path.
+# Runs as 10001:10001 with a read-only root filesystem. One path is written: the Kill Switch journal in /var/lib/blacksand,
+# which must be a mounted volume (a durable one for kills to outlast a replaced task). Needs BLACKSAND_CONTROL_TOKEN,
+# BLACKSAND_UPSTREAM_MCP_URL, BLACKSAND_JWKS_URL and BLACKSAND_TOKEN_ISSUER or it exits at start (README.md lists every variable).
+ARG NODE_IMAGE=public.ecr.aws/docker/library/node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
+
+FROM ${NODE_IMAGE}
+ENV NODE_ENV=production \
+    PORT=4700 \
+    HOST=0.0.0.0 \
+    BLACKSAND_POLICY_FILE=/etc/blacksand/policy.json \
+    BLACKSAND_KILL_STATE_FILE=/var/lib/blacksand/kills.jsonl
+WORKDIR /app
+COPY --chown=root:root src ./src
+RUN mkdir -p /var/lib/blacksand && chown 10001:10001 /var/lib/blacksand
+# A volume mounted here takes this directory's ownership only when the image declares the path as a VOLUME; without it the
+# mount is root-owned and the gateway, which runs as 10001, cannot write its journal.
+VOLUME ["/var/lib/blacksand"]
+USER 10001:10001
+EXPOSE 4700
+# The orchestrator sends SIGTERM; Node is PID 1 and handles it (src/main.ts).
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 CMD ["node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+CMD ["node", "src/main.ts"]
