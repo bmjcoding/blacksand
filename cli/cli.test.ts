@@ -8,12 +8,12 @@ import { fileURLToPath } from "node:url";
 
 import { runCli } from "./cli.ts";
 import { T3_CLI } from "./commands/t3.ts";
-import type { Context } from "../../src/core/command.ts";
-import { fakeClock } from "../../src/core/clock.ts";
-import { parsePlan } from "../../src/core/plan.ts";
-import { applyBlockers } from "../../src/core/planner.ts";
-import { MAC, sshdConnections, sshdDump } from "../../src/platform/darwin/fixtures.ts";
-import { fakeHost, type FakeMachine } from "../../src/platform/fake-host.ts";
+import type { Context } from "../src/core/command.ts";
+import { fakeClock } from "../src/core/clock.ts";
+import { parsePlan } from "../src/core/plan.ts";
+import { applyBlockers } from "../src/core/planner.ts";
+import { MAC, sshdConnections, sshdDump } from "../src/platform/darwin/fixtures.ts";
+import { fakeHost, type FakeMachine } from "../src/platform/fake-host.ts";
 
 /** Runs a command line with fakes (a made-up Mac by default); returns the exit code, what was printed, and the commands run. */
 async function cli(...argv: string[]) {
@@ -161,7 +161,7 @@ test("blacksand t3 hands every argument to the t3 CLI, its own --json and --help
 
 // The launcher runs here with a cheap command; `status` through it, which observes the real machine, is in src/platform/native.deep.test.ts.
 test("./blacksand runs the TypeScript entry point with no build step, and decides whether it's root without running anything found on PATH", () => {
-  const launcher = fileURLToPath(new URL("../../blacksand", import.meta.url));
+  const launcher = fileURLToPath(new URL("../blacksand", import.meta.url));
   const dir = mkdtempSync(join(tmpdir(), "blacksand-path-"));
   try {
     const marker = join(dir, "ran");

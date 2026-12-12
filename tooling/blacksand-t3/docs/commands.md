@@ -21,7 +21,6 @@ This page is a reference, not a block to paste.
 | `blacksand t3 check` | dry-run the rules against the pinned release, or any release with `--ref`, without building |
 | `blacksand t3 check --build` | also build, scan and smoke-test it, without installing |
 | `blacksand t3 drift` | open what upstream changed under the features a build left out |
-| `blacksand t3 preview` | try the waiting build in a sandboxed window. With `--installed`, try the build you run |
 | `blacksand t3 review` | gather the waiting build's report and upstream commits for an agent |
 | `blacksand t3 smoke` | rerun the zero-egress smoke test on the last build |
 | `blacksand t3 launch` | open the app, first installing a waiting build if this clone's commit made it |

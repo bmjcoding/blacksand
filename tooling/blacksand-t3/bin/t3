@@ -7,7 +7,6 @@
 //                                      build and install the pinned release (or --ref)
 //   blacksand t3 check  [--ref ...] [--build]   apply strip rules (--build: build, scan, and packaged tripwire)
 //   blacksand t3 drift                   open what upstream changed under left-out features
-//   blacksand t3 preview [--installed]   try the staged build in a sandboxed window
 //   blacksand t3 review [--installed]    gather the staged build's report and upstream commits
 //   blacksand t3 poll [--offline]        is a newer upstream release available?
 //   blacksand t3 apply [--wait-pid N] [--expect-sha SHA --expect-blacksand SHA]
@@ -46,7 +45,6 @@ import { emit, enableEvents, progress, relayProgress } from "../lib/events.mjs";
 import { buildStateLine, expectedBuild, trustLine, isExpectedBuild, pollOffer, staleRulesProblem, unexpectedBuildMessage } from "../lib/expect.mjs";
 import { featureByName, features } from "../lib/features.mjs";
 import { networkCheck, packagedEgress } from "../lib/looks.mjs";
-import { preview } from "../lib/preview.mjs";
 import { selfUpdate, verifyHead } from "../lib/selfupdate.mjs";
 import { RECORD, verifiedHere } from "../../../src/trust/check.ts";
 import { localGit } from "../../../src/trust/git.ts";
@@ -797,18 +795,6 @@ function cmdDrift() {
   spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [latest], { stdio: "ignore" });
 }
 
-async function cmdPreview(opts) {
-  const pending = opts.installed ? null : readPending();
-  if (!pending && !opts.installed) throw new Error("no update is staged; `blacksand t3 preview --installed` opens the installed build");
-  const appPath = pending ? platform.pendingPath : platform.installedPath;
-  const app = fs.existsSync(appPath) ? platform.serverOf(appPath) : null;
-  if (!app) throw new Error(`no app at ${appPath}`);
-  const version = pending?.version ?? readJson(CURRENT, {}).version ?? "the installed build";
-  const stop = new AbortController();
-  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => stop.abort());
-  await preview({ app, version, userdata: path.join(T3B_HOME, "userdata"), sandbox: platform.sandbox, signal: stop.signal });
-}
-
 const AREAS = [
   ["tests", /(^|\/)(__tests__|test|tests|e2e)\/|\.(test|spec|browser\.test)\.[cm]?[jt]sx?$/],
   ["mobile", /^apps\/mobile\//],
@@ -841,7 +827,6 @@ function cmdReview(opts) {
     upstream: upstreamWebUrl(),
     mirror: MIRROR,
     report: { html: fs.existsSync(html) ? html : null, data: fs.existsSync(data) ? data : null },
-    preview: pending ? `${CLI_SHIM} preview` : null,
     blacksand: { repo: ROOT, rules: path.join(ROOT, "lib", "rules.mjs"), features: path.join(ROOT, "lib", "features.mjs"), cli: CLI_SHIM },
     counts: { commits: commits.length, visible: commits.filter((commit) => commit.visible).length },
     commits,
@@ -1026,7 +1011,6 @@ const commands = IS_BUILDER
       update: cmdUpdate,
       check: cmdCheck,
       drift: cmdDrift,
-      preview: cmdPreview,
       review: cmdReview,
       poll: cmdPoll,
       apply: cmdApply,

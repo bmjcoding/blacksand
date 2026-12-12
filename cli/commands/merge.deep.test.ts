@@ -7,10 +7,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { after, test } from "node:test";
 
-import { cleanup, key, scratch, signersLine, type Key } from "../../../ci/test/fixtures.ts";
-import { remoteRefs } from "../../../scripts/push-main.ts";
-import { fakeClock } from "../../../src/core/clock.ts";
-import type { Context } from "../../../src/core/command.ts";
+import { cleanup, key, scratch, signersLine, type Key } from "../../ci/test/fixtures.ts";
+import { remoteRefs } from "../../scripts/push-main.ts";
+import { fakeClock } from "../../src/core/clock.ts";
+import type { Context } from "../../src/core/command.ts";
 import { runCli } from "../cli.ts";
 import { cleanupMergedBranch } from "./merge.ts";
 
@@ -172,4 +172,32 @@ test("cleanupMergedBranch refuses to delete a remote branch that moved past prHe
   const cross = cleanupMergedBranch({ repo: w.repo, url: w.remote, prHead: newerHead, branchName: "feat/raced", isCrossRepository: true });
   assert.deepEqual(cross, { remoteDeleted: false, localDeleted: false, warnings: [] });
   assert.equal(remoteRefs(w.repo, w.remote).get("refs/heads/feat/raced"), newerHead);
+});
+
+test("cleanupMergedBranch prunes origin tracking ref and deletes local branch cleanly when remote was already deleted", async () => {
+  const w = world();
+  gitIn(w.repo, ["checkout", "-q", "-b", "feat/already-deleted"]);
+  const prHead = w.commit({ "already.txt": "ok\n" }, w.onepw, "Already deleted remotely");
+  gitIn(w.repo, ["push", "-q", "-u", "origin", "feat/already-deleted"]);
+
+  // Land with --keep-branch first, then simulate GitHub's delete_branch_on_merge deleting remote directly.
+  const res = await runMerge(
+    "feat/already-deleted",
+    "--keep-branch",
+    "--repo", w.repo,
+    "--url", w.remote,
+    "--root", w.root,
+    "--signing-key", w.yubikey.private,
+    "--ssh-program", "ssh-keygen",
+    "--no-pin-check",
+    "--json",
+  );
+  assert.equal(res.exit, 0, `${res.out}\n${res.err}`);
+  gitIn(w.remote, ["update-ref", "-d", "refs/heads/feat/already-deleted"]);
+
+  const cleaned = cleanupMergedBranch({ repo: w.repo, url: w.remote, prHead, branchName: "feat/already-deleted" });
+  assert.deepEqual(cleaned.warnings, []);
+  assert.equal(cleaned.localDeleted, true);
+  const tracking = gitIn(w.repo, ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]).split("\n");
+  assert.ok(!tracking.includes("origin/feat/already-deleted"), `stale tracking ref left behind: ${tracking.join(", ")}`);
 });

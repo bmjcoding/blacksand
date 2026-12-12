@@ -7,7 +7,7 @@ Issues and pull requests are welcome. Follow the private reporting process in
 
 | Path | What it is |
 |---|---|
-| `tools/cli/`, `blacksand` | The `blacksand` (and `bs`) CLI commands (`status`, `plan`, `verify`, `t3`, `merge`, `push`, `k8s`) |
+| `cli/`, `blacksand` | The `blacksand` (and `bs`) CLI commands (`status`, `plan`, `verify`, `t3`, `merge`, `push`, `k8s`) |
 | `src/` | Shared core runtime, platform discovery, and commit trust checks (`src/trust/`) |
 | `substrates/kubernetes/` | The Kubernetes sandbox: runner, proxy, manifests and the EKS Terraform modules |
 | `services/gateway/` | The gateway: the MCP and model proxy agents call, with its policy, Kill Switch and audit |
@@ -29,7 +29,7 @@ git config core.hooksPath .githooks   # typecheck, fast tests, ShellCheck, and t
 ## Build, lint and test
 
 ```sh
-npm run typecheck    # tsc --noEmit, for src/, tools/, scripts/, ci/ and services/, then tooling/blacksand-t3's TypeScript tests
+npm run typecheck    # tsc --noEmit, for src/, cli/, scripts/, ci/ and services/, then tooling/blacksand-t3's TypeScript tests
 npm test             # the fast tier: a few seconds
 npm run test:deep    # signed histories, installer runs, real timeouts, property sweeps
 shellcheck -S warning path/to/script.sh

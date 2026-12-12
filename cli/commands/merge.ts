@@ -12,11 +12,11 @@ import * as path from "node:path";
 import { isSea } from "node:sea";
 import { parseArgs } from "node:util";
 
-import { landPr } from "../../../scripts/land-pr.ts";
-import { remoteRefs } from "../../../scripts/push-main.ts";
-import { usageError, type Command } from "../../../src/core/command.ts";
-import { EXIT } from "../../../src/core/envelope.ts";
-import { localGit, out } from "../../../src/trust/git.ts";
+import { landPr } from "../../scripts/land-pr.ts";
+import { remoteRefs } from "../../scripts/push-main.ts";
+import { usageError, type Command } from "../../src/core/command.ts";
+import { EXIT } from "../../src/core/envelope.ts";
+import { localGit, out } from "../../src/trust/git.ts";
 import {
   defaultGenesisRoot,
   defaultPushKey,
@@ -181,7 +181,22 @@ export function cleanupMergedBranch({
             gitPlain(repo, ["update-ref", "-d", `refs/remotes/origin/${safeName}`]);
           }
         } else {
-          warnings.push(`couldn't delete remote branch ${safeName}: ${deleted.stderr.trim() || deleted.stdout.trim()}`);
+          // GitHub's delete_branch_on_merge can delete the branch between our check and push.
+          let gone = false;
+          try {
+            gone = !remoteRefs(repo, url, [remoteRef]).has(remoteRef);
+          } catch {
+            gone = false;
+          }
+          if (gone) {
+            remoteDeleted = true;
+            report(`remote branch ${safeName} already deleted`);
+            if (out(localGit(repo), ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${safeName}^{commit}`])) {
+              gitPlain(repo, ["update-ref", "-d", `refs/remotes/origin/${safeName}`]);
+            }
+          } else {
+            warnings.push(`couldn't delete remote branch ${safeName}: ${deleted.stderr.trim() || deleted.stdout.trim()}`);
+          }
         }
       }
     }

@@ -70,9 +70,6 @@ export default {
     return fs.existsSync(exec) && fs.existsSync(path.join(appDir, "resources", "app.asar")) ? { exec, entry, electron: true } : null;
   },
 
-  /** No preview sandbox yet (bwrap can't share localhost without sharing the network); see lib/preview.mjs. */
-  sandbox: () => null,
-
   /** Whether the desktop app runs from the installed copy (servers don't count: lib/platform/app.mjs). */
   isRunning() {
     for (const pid of fs.readdirSync("/proc")) {

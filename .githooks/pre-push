@@ -14,7 +14,8 @@ cd "$(git rev-parse --show-toplevel)"
 zero=0000000000000000000000000000000000000000
 changed=$(mktemp)
 signers=$(mktemp)
-trap 'rm -f "$changed" "$signers"' EXIT
+test_log=$(mktemp)
+trap 'rm -f "$changed" "$signers" "$test_log"' EXIT
 
 has_signers=0
 if git cat-file -e HEAD:.allowed_signers 2>/dev/null; then
@@ -89,4 +90,9 @@ for name in $(git rev-parse --local-env-vars); do unset "$name"; done
 [ -x node_modules/.bin/tsc ] || { echo "pre-push: run npm ci first (the type check needs TypeScript)" >&2; exit 1; }
 node_modules/.bin/tsc --noEmit
 node_modules/.bin/tsc --noEmit -p tooling/blacksand-t3
-node scripts/test.ts fast
+if ! node scripts/test.ts fast >"$test_log" 2>&1; then
+  cat "$test_log" >&2
+  exit 1
+fi
+summary=$(grep -E '^fast tier:' "$test_log" | tail -n 1 || true)
+echo "pre-push: typecheck + ${summary:-fast tests} passed" >&2

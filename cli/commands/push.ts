@@ -7,9 +7,9 @@ import * as path from "node:path";
 import { isSea } from "node:sea";
 import { parseArgs } from "node:util";
 
-import { destination, pushMain } from "../../../scripts/push-main.ts";
-import { usageError, type Command } from "../../../src/core/command.ts";
-import { EXIT } from "../../../src/core/envelope.ts";
+import { destination, pushMain } from "../../scripts/push-main.ts";
+import { usageError, type Command } from "../../src/core/command.ts";
+import { EXIT } from "../../src/core/envelope.ts";
 import {
   defaultGenesisRoot,
   defaultPushKey,

@@ -4,14 +4,14 @@
 // (drift) when there are steps or checked differences, 4 when there's no
 // config to compare against or it can't be read.
 
-import { emit, usageError, type Command } from "../../../src/core/command.ts";
-import { EXIT, SCHEMA, blacksandInfo, errorEnvelope } from "../../../src/core/envelope.ts";
-import { ConfigError, parseMachineConfig } from "../../../src/core/machine.ts";
-import type { Plan } from "../../../src/core/plan.ts";
-import { observedDigest, planSteps, sha256, wantedOf } from "../../../src/core/planner.ts";
-import { resourcesOf } from "../../../src/core/resource.ts";
-import { systemHost } from "../../../src/platform/host.ts";
-import { observe } from "../../../src/platform/index.ts";
+import { emit, usageError, type Command } from "../../src/core/command.ts";
+import { EXIT, SCHEMA, blacksandInfo, errorEnvelope } from "../../src/core/envelope.ts";
+import { ConfigError, parseMachineConfig } from "../../src/core/machine.ts";
+import type { Plan } from "../../src/core/plan.ts";
+import { observedDigest, planSteps, sha256, wantedOf } from "../../src/core/planner.ts";
+import { resourcesOf } from "../../src/core/resource.ts";
+import { systemHost } from "../../src/platform/host.ts";
+import { observe } from "../../src/platform/index.ts";
 
 export const configPath = (home: string) => `${home}/.config/blacksand/machine.json`;
 

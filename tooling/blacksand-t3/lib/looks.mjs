@@ -4,10 +4,10 @@
 // once it has stopped. An outbound attempt fails the update (packagedEgress, in
 // bin/t3), even when Chrome couldn't open a screen; so does a check that couldn't
 // run, short of a machine with no Chrome at all. Chrome is driven over the
-// DevTools protocol, so nothing needs installing; lib/preview.mjs shares the
-// server and browser helpers. Every DevTools request has a deadline and fails
-// the moment Chrome goes away, and the server and browser are stopped within
-// bounded time, so a hung Chrome can't hold an update (and its lock) open.
+// DevTools protocol, so nothing needs installing. Every DevTools request has a
+// deadline and fails the moment Chrome goes away, and the server and browser
+// are stopped within bounded time, so a hung Chrome can't hold an update (and
+// its lock) open.
 
 import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
@@ -70,7 +70,7 @@ export const SCREENS = [
   { path: "/settings/general" },
 ];
 
-/** The browser the network check and the preview use, or null. */
+/** The browser the network check uses, or null. */
 export function findChrome() {
   const candidates =
     process.platform === "darwin"
@@ -96,8 +96,8 @@ export function findChrome() {
  * pairing URL. By default it gets an empty profile and opens an empty folder
  * named "project". `baseDir`: a profile to use instead (then no folder opens).
  * `env`: added to the environment. `preload`: more modules to --require.
- * `wrap(command, args)`: runs it inside something, returning [command, args]
- * (the preview's sandbox). `startMs`: how long it may take to print the URL.
+ * `wrap(command, args)`: runs it inside a wrapper, returning [command, args].
+ * `startMs`: how long it may take to print the URL.
  */
 export async function bootServer({ exec, entry, electron }, home, { baseDir = null, env = {}, preload = [], wrap = null, startMs = SERVER_START_MS } = {}) {
   const port = await freePort();
@@ -339,20 +339,6 @@ async function openTab(chrome) {
     close: () => chrome.send("Target.closeTarget", { targetId }),
   };
 }
-
-/**
- * The theme the preview uses, set before the app reads it:
- * the default theme (Ink) in dark, picked explicitly so it doesn't follow the
- * system. Upstream accepts only light, dark, system or a defined theme's id
- * (apps/web/src/hooks/useTheme.ts); anything else falls back to its default.
- */
-export const PREFERENCES = `(() => {
-  localStorage.setItem("t3code:theme", "dark");
-  localStorage.setItem("t3code:theme-follow-system", "false");
-  localStorage.setItem("t3code:theme-appearance-mode", "dark");
-  localStorage.removeItem("t3code:theme-halves:v1");
-  return true;
-})()`;
 
 /** Pairs with the server and opens every screen, hovering where asked; throws unless each did. */
 async function openScreens(chrome, server, waits) {

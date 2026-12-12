@@ -1,7 +1,7 @@
 // Builds blacksand as one executable for this machine (a Node single executable
 // application): node scripts/build-sea.ts [--node PATH]
 //
-// 1. esbuild bundles tools/cli/main.ts into one ESM file, dist/blacksand.mjs. Only
+// 1. esbuild bundles cli/main.ts into one ESM file, dist/blacksand.mjs. Only
 //    this repository's code goes in: a bundle that would include anything from
 //    node_modules is refused, so the build-only bundler adds no runtime code.
 // 2. `node --build-sea` copies the Node it runs as and embeds the bundle, with
@@ -89,7 +89,7 @@ fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(DIST);
 const bundle = path.join(DIST, "blacksand.mjs");
 const { build } = await import("esbuild");
-const bundled = await build({ absWorkingDir: ROOT, entryPoints: [path.join(ROOT, "tools", "cli", "main.ts")], outfile: bundle, bundle: true, platform: "node", format: "esm", target: "node26", metafile: true, logLevel: "warning" });
+const bundled = await build({ absWorkingDir: ROOT, entryPoints: [path.join(ROOT, "cli", "main.ts")], outfile: bundle, bundle: true, platform: "node", format: "esm", target: "node26", metafile: true, logLevel: "warning" });
 const outside = Object.keys(bundled.metafile.inputs).filter((file) => file.includes("node_modules"));
 if (outside.length) fail(`the bundle would include code from node_modules: ${outside.join(", ")}`);
 
