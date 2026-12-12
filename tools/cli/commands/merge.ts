@@ -3,8 +3,9 @@
 //
 // Run with no arguments from a feature branch to auto-detect its open PR (or
 // land the branch directly), switch to main, fast-forward main if behind
-// origin, create the YubiKey-signed --no-ff merge commit, verify history, and
-// push via the write deploy key.
+// origin, create the YubiKey-signed --no-ff merge commit, verify history, push
+// via the write deploy key, and delete the merged remote and local branch
+// (pass --keep-branch to keep it).
 
 import { spawnSync } from "node:child_process";
 import * as path from "node:path";
@@ -12,6 +13,7 @@ import { isSea } from "node:sea";
 import { parseArgs } from "node:util";
 
 import { landPr } from "../../../scripts/land-pr.ts";
+import { remoteRefs } from "../../../scripts/push-main.ts";
 import { usageError, type Command } from "../../../src/core/command.ts";
 import { EXIT } from "../../../src/core/envelope.ts";
 import { localGit, out } from "../../../src/trust/git.ts";
@@ -41,25 +43,46 @@ export function parseTarget(raw: string): MergeTarget {
   return { pr: null, branch: raw.trim() };
 }
 
-interface OpenPrInfo {
-  number: number;
-  headRefOid: string | null;
+/** Extracts a deletable same-repo branch name from a user-supplied branch ref, or null for SHAs / main. */
+export function deletableBranchName(ref: string | null): string | null {
+  if (!ref) return null;
+  const trimmed = ref.trim().replace(/^refs\/heads\//, "");
+  const normalized = trimmed.startsWith("origin/") ? trimmed.slice("origin/".length) : trimmed;
+  if (!normalized || normalized === "main" || normalized === "HEAD" || SHA.test(normalized)) return null;
+  return normalized;
 }
 
-/** Asks `gh` for an open PR whose head branch is `branch`; returns null if unavailable or none is open. */
-function detectOpenPr(repo: string, branch: string): OpenPrInfo | null {
-  const result = spawnSync("gh", ["pr", "view", branch, "--json", "number,state,headRefOid"], {
+interface PrInfo {
+  number: number;
+  state: string;
+  headRefName: string | null;
+  headRefOid: string | null;
+  isCrossRepository: boolean;
+}
+
+/** Queries `gh pr view <selector>` for PR metadata; returns null if unavailable or not found. */
+function inspectPr(repo: string, selector: string): PrInfo | null {
+  const result = spawnSync("gh", ["pr", "view", selector, "--json", "number,state,headRefName,headRefOid,isCrossRepository"], {
     cwd: repo,
     encoding: "utf8",
     timeout: 15_000,
   });
   if (result.status !== 0) return null;
   try {
-    const parsed = JSON.parse(result.stdout) as { number?: unknown; state?: unknown; headRefOid?: unknown };
-    if (parsed.state !== "OPEN" || typeof parsed.number !== "number") return null;
+    const parsed = JSON.parse(result.stdout) as {
+      number?: unknown;
+      state?: unknown;
+      headRefName?: unknown;
+      headRefOid?: unknown;
+      isCrossRepository?: unknown;
+    };
+    if (typeof parsed.number !== "number" || typeof parsed.state !== "string") return null;
     return {
       number: parsed.number,
+      state: parsed.state,
+      headRefName: typeof parsed.headRefName === "string" && parsed.headRefName ? parsed.headRefName : null,
       headRefOid: typeof parsed.headRefOid === "string" && SHA.test(parsed.headRefOid) ? parsed.headRefOid : null,
+      isCrossRepository: parsed.isCrossRepository === true,
     };
   } catch {
     return null;
@@ -87,12 +110,102 @@ function fastForwardMainIfBehind(repo: string, url: string, report: (line: strin
   return null;
 }
 
+export interface CleanupOptions {
+  repo: string;
+  url: string | null;
+  /** Exact PR/branch head SHA that was merged into main. */
+  prHead: string;
+  /** Same-repo branch name to delete on remote and locally (never "main"). */
+  branchName: string | null;
+  /** True when the PR originated from a fork (never delete a same-named branch in this repo). */
+  isCrossRepository?: boolean;
+  report?: (line: string) => void;
+}
+
+export interface CleanupResult {
+  remoteDeleted: boolean;
+  localDeleted: boolean;
+  warnings: string[];
+}
+
+/**
+ * Deletes a merged feature branch on the remote (guarded by `--force-with-lease`
+ * against `prHead` so newer commits pushed concurrently are never lost) and
+ * locally (with safe `git branch -d`, which refuses unmerged or worktree-checked-out
+ * branches). Failures become non-fatal warnings since `main` already landed.
+ */
+export function cleanupMergedBranch({
+  repo,
+  url,
+  prHead,
+  branchName,
+  isCrossRepository = false,
+  report = () => {},
+}: CleanupOptions): CleanupResult {
+  const warnings: string[] = [];
+  let remoteDeleted = false;
+  let localDeleted = false;
+  const safeName = deletableBranchName(branchName);
+  if (!safeName || isCrossRepository) return { remoteDeleted, localDeleted, warnings };
+
+  const remoteRef = `refs/heads/${safeName}`;
+  if (url) {
+    let remoteSha: string | null | undefined;
+    try {
+      remoteSha = remoteRefs(repo, url, [remoteRef]).get(remoteRef) ?? null;
+    } catch (error) {
+      warnings.push(`couldn't check remote branch ${safeName}: ${error instanceof Error ? error.message : String(error)}`);
+      remoteSha = undefined;
+    }
+
+    if (remoteSha === null) {
+      // Already deleted remotely (e.g. by GitHub's delete_branch_on_merge) or local-only.
+      if (out(localGit(repo), ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${safeName}^{commit}`])) {
+        gitPlain(repo, ["update-ref", "-d", `refs/remotes/origin/${safeName}`]);
+      }
+    } else if (typeof remoteSha === "string") {
+      if (remoteSha !== prHead) {
+        warnings.push(`kept remote branch ${safeName}: moved to ${short(remoteSha)} (merged ${short(prHead)})`);
+      } else {
+        const deleted = gitPlain(repo, [
+          "-c", "push.followTags=false",
+          "push", "--no-follow-tags", "--no-recurse-submodules",
+          `--force-with-lease=${remoteRef}:${prHead}`,
+          url,
+          `:${remoteRef}`,
+        ]);
+        if (deleted.status === 0) {
+          remoteDeleted = true;
+          report(`deleted remote branch ${safeName}`);
+          if (out(localGit(repo), ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${safeName}^{commit}`])) {
+            gitPlain(repo, ["update-ref", "-d", `refs/remotes/origin/${safeName}`]);
+          }
+        } else {
+          warnings.push(`couldn't delete remote branch ${safeName}: ${deleted.stderr.trim() || deleted.stdout.trim()}`);
+        }
+      }
+    }
+  }
+
+  if (out(localGit(repo), ["rev-parse", "--verify", "--quiet", `${remoteRef}^{commit}`])) {
+    const deleted = gitPlain(repo, ["branch", "-d", safeName]);
+    if (deleted.status === 0) {
+      localDeleted = true;
+      report(`deleted local branch ${safeName}`);
+    } else {
+      warnings.push(`couldn't delete local branch ${safeName}: ${deleted.stderr.trim() || deleted.stdout.trim()}`);
+    }
+  }
+
+  return { remoteDeleted, localDeleted, warnings };
+}
+
 const USAGE =
-  "blacksand merge [PR|BRANCH] [--pr N] [--branch REF] [-m|--message TEXT] [--no-push] [--no-pin-check] [--signing-key KEY] [--ssh-program BIN] [--push-key FILE] [--url URL] [--root SHA] [--repo DIR]";
+  "blacksand merge [PR|BRANCH] [--pr N] [--branch REF] [-m|--message TEXT] [--keep-branch] [--no-push] [--no-pin-check] [--signing-key KEY] [--ssh-program BIN] [--push-key FILE] [--url URL] [--root SHA] [--repo DIR]";
 
 export const merge: Command = {
   name: "merge",
-  summary: "land a signed PR or branch onto main with your YubiKey (--no-ff, verify, push)",
+  summary: "land a signed PR or branch onto main with your YubiKey (--no-ff, verify, push, delete branch)",
   usage: USAGE,
   async run(args, ctx) {
     if (isSea()) {
@@ -110,6 +223,7 @@ export const merge: Command = {
           pr: { type: "string" },
           branch: { type: "string" },
           message: { type: "string", short: "m" },
+          "keep-branch": { type: "boolean", default: false },
           "no-push": { type: "boolean", default: false },
           "no-pin-check": { type: "boolean", default: false },
           "signing-key": { type: "string" },
@@ -140,6 +254,7 @@ export const merge: Command = {
 
     const repo = values.repo ? path.resolve(expandHome(values.repo)) : findRepoRoot();
     const noPush = values["no-push"];
+    const keepBranch = values["keep-branch"];
     const url = values.url ?? defaultPushUrl(repo);
     const root = values.root ?? defaultGenesisRoot(repo);
     const signingKey = values["signing-key"] ? expandHome(values["signing-key"]) : defaultSigningKey();
@@ -164,27 +279,40 @@ export const merge: Command = {
     }
 
     const currentBranch = out(localGit(repo), ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let cleanupBranchName: string | null = null;
+    let isCrossRepository = false;
 
     // No explicit target -> auto-detect from the current feature branch.
     if (pr === null && branch === null) {
       if (!currentBranch || currentBranch === "main") {
         return usageError(ctx, `specify a PR number or branch (or run from a feature branch)\nusage: ${USAGE}`);
       }
-      const openPr = url ? detectOpenPr(repo, currentBranch) : null;
-      if (openPr) {
+      const prInfo = url ? inspectPr(repo, currentBranch) : null;
+      if (prInfo && prInfo.state === "OPEN") {
         const localHead = out(localGit(repo), ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-        if (localHead && openPr.headRefOid && localHead !== openPr.headRefOid) {
-          const msg = `local branch ${currentBranch} (${short(localHead)}) differs from open PR #${openPr.number} (${short(openPr.headRefOid)}); push your branch first or pass --branch ${currentBranch}`;
+        if (localHead && prInfo.headRefOid && localHead !== prInfo.headRefOid) {
+          const msg = `local branch ${currentBranch} (${short(localHead)}) differs from open PR #${prInfo.number} (${short(prInfo.headRefOid)}); push your branch first or pass --branch ${currentBranch}`;
           if (ctx.json) ctx.io.out(`${JSON.stringify({ ok: false, problem: msg, log }, null, 2)}\n`);
           else ctx.io.err(`blacksand merge: ${msg}\n`);
           return EXIT.drift;
         }
-        pr = openPr.number;
+        pr = prInfo.number;
+        cleanupBranchName = prInfo.headRefName ?? currentBranch;
+        isCrossRepository = prInfo.isCrossRepository;
         report(`detected open PR #${pr} for ${currentBranch}`);
       } else {
         branch = currentBranch;
+        cleanupBranchName = currentBranch;
         report(`no open PR found for ${currentBranch}; landing branch directly`);
       }
+    } else if (pr !== null) {
+      const prInfo = url ? inspectPr(repo, String(pr)) : null;
+      if (prInfo) {
+        cleanupBranchName = prInfo.headRefName;
+        isCrossRepository = prInfo.isCrossRepository;
+      }
+    } else {
+      cleanupBranchName = deletableBranchName(branch);
     }
 
     if (pr !== null && !url) return usageError(ctx, "--pr requires a push URL (set origin or pass --url)");
@@ -205,6 +333,7 @@ export const merge: Command = {
       if (previousBranch) gitPlain(repo, ["checkout", "--quiet", previousBranch]);
     };
 
+    let cleanup: CleanupResult = { remoteDeleted: false, localDeleted: false, warnings: [] };
     const result = await withPushKeyEnv(pushKey, async () => {
       if (url) {
         const ffProblem = fastForwardMainIfBehind(repo, url, report);
@@ -212,7 +341,7 @@ export const merge: Command = {
           return { landed: false, pushed: false, base: null, prHead: null, mergeCommit: null, problem: ffProblem };
         }
       }
-      return landPr({
+      const landed = await landPr({
         repo,
         url,
         root,
@@ -225,14 +354,27 @@ export const merge: Command = {
         ...(values["no-pin-check"] ? { pinCheck: null } : {}),
         report,
       });
+      if (landed.landed && landed.pushed && !landed.problem && !keepBranch && landed.prHead) {
+        cleanup = cleanupMergedBranch({
+          repo,
+          url,
+          prHead: landed.prHead,
+          branchName: cleanupBranchName,
+          isCrossRepository,
+          report,
+        });
+      }
+      return landed;
     });
 
     if (!result.landed) restoreBranch();
 
     if (ctx.json) {
-      ctx.io.out(`${JSON.stringify({ ok: !result.problem, ...result, log }, null, 2)}\n`);
+      ctx.io.out(`${JSON.stringify({ ok: !result.problem, ...result, cleanup, log }, null, 2)}\n`);
       return result.problem ? EXIT.drift : EXIT.ok;
     }
+
+    for (const warning of cleanup.warnings) ctx.io.err(`blacksand merge: warning: ${warning}\n`);
 
     if (result.problem) {
       ctx.io.err(`blacksand merge: ${result.problem}\n`);
