@@ -53,6 +53,8 @@ export interface LandPrOptions {
   message?: string | null;
   /** Create and verify the local signed merge commit on main, without pushing. */
   noPush?: boolean;
+  /** Inherit stdio during `git commit -S` so hardware YubiKey PIN/touch prompts appear interactively. */
+  interactive?: boolean;
   pinCheck?: PinCheck | null;
   report?: (line: string) => void;
 }
@@ -69,6 +71,14 @@ export interface LandPrResult {
 function gitRun(repo: string, args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}) {
   return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", repo, ...args], {
     encoding: "utf8",
+    timeout: 600_000,
+    env: { ...process.env, ...extraEnv },
+  });
+}
+
+function gitRunInherit(repo: string, args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}) {
+  return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", repo, ...args], {
+    stdio: "inherit",
     timeout: 600_000,
     env: { ...process.env, ...extraEnv },
   });
@@ -141,6 +151,7 @@ export async function landPr({
   sshProgram = "ssh-keygen",
   message = null,
   noPush = false,
+  interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY),
   pinCheck = trustedPinCheck(),
   report = () => {},
 }: LandPrOptions): Promise<LandPrResult> {
@@ -236,10 +247,13 @@ export async function landPr({
     "commit", "-S", "-m", commitMessage,
   ];
   report(`signing merge commit on main (${signingKey ? `key: ${signingKey}` : "configured git signing key"})`);
-  const committed = gitRun(repo, signArgs);
+  const committed = interactive ? gitRunInherit(repo, signArgs) : gitRun(repo, signArgs);
   if (committed.status !== 0) {
     gitRun(repo, ["merge", "--abort"]);
-    return fail(`signing merge commit failed: ${committed.stderr.trim() || committed.stdout.trim()}`, { base, prHead });
+    const detail = (typeof committed.stderr === "string" ? committed.stderr.trim() : "")
+      || (typeof committed.stdout === "string" ? committed.stdout.trim() : "")
+      || `git exited ${committed.status ?? "with signal"}`;
+    return fail(`signing merge commit failed: ${detail}`, { base, prHead });
   }
 
   const mergeCommit = out(localGit(repo), ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
@@ -327,4 +341,4 @@ export async function main(
   return 0;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
+if (import.meta.url.startsWith("file:") && process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));

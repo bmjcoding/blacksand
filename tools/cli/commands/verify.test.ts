@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { Context } from "../core/command.ts";
-import { fakeClock } from "../core/clock.ts";
-import type { HeadCheck } from "../trust/check.ts";
+import type { Context } from "../../../src/core/command.ts";
+import { fakeClock } from "../../../src/core/clock.ts";
+import type { HeadCheck } from "../../../src/trust/check.ts";
 import { ANCHOR_NOTE, anchorLines, trustChecks, verify } from "./verify.ts";
 
 const HEAD = "1234567890".repeat(4);

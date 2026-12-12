@@ -1,5 +1,5 @@
 #!/bin/sh
-# blacksand: runs src/main.ts with Node, which strips the types (no build step).
+# blacksand: runs tools/cli/main.ts with Node, which strips the types (no build step).
 # Until apply installs the pinned, root-owned Node, this is whichever node is on
 # PATH, so it refuses root: root must never run an interpreter its user can
 # replace.
@@ -11,4 +11,4 @@ if [ "$uid" = 0 ]; then
   exit 4
 fi
 here=$(dirname -- "$(realpath -- "$0")")
-exec node "$here/src/main.ts" "$@"
+exec node "$here/tools/cli/main.ts" "$@"

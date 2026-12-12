@@ -19,7 +19,7 @@ import { present, type Machine } from "../core/resource.ts";
 import { systemHost, type Host } from "./host.ts";
 import { observe } from "./index.ts";
 import { SSHD, SSHD_CONFIG, sshdOf } from "./shared.ts";
-import { plan } from "../commands/plan.ts";
+import { plan } from "../../tools/cli/commands/plan.ts";
 import { fakeClock } from "../core/clock.ts";
 import { MAC } from "./darwin/fixtures.ts";
 import { fakeHost } from "./fake-host.ts";

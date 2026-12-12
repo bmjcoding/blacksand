@@ -7,7 +7,8 @@ Issues and pull requests are welcome. Follow the private reporting process in
 
 | Path | What it is |
 |---|---|
-| `src/`, `blacksand` | The `blacksand` command and its commit trust checks (`src/trust/`) |
+| `tools/cli/`, `blacksand` | The `blacksand` (and `bs`) CLI commands (`status`, `plan`, `verify`, `t3`, `merge`, `push`, `k8s`) |
+| `src/` | Shared core runtime, platform discovery, and commit trust checks (`src/trust/`) |
 | `substrates/kubernetes/` | The Kubernetes sandbox: runner, proxy, manifests and the EKS Terraform modules |
 | `services/gateway/` | The gateway: the MCP and model proxy agents call, with its policy, Kill Switch and audit |
 | `tooling/blacksand-t3/` | blacksand-t3: builds T3 Code from upstream source with its calls home removed |
@@ -28,7 +29,7 @@ git config core.hooksPath .githooks   # typecheck, fast tests, ShellCheck, and t
 ## Build, lint and test
 
 ```sh
-npm run typecheck    # tsc --noEmit, for src/, scripts/, ci/ and services/, then tooling/blacksand-t3's TypeScript tests
+npm run typecheck    # tsc --noEmit, for src/, tools/, scripts/, ci/ and services/, then tooling/blacksand-t3's TypeScript tests
 npm test             # the fast tier: a few seconds
 npm run test:deep    # signed histories, installer runs, real timeouts, property sweeps
 shellcheck -S warning path/to/script.sh
@@ -85,9 +86,9 @@ in `.allowed_signers` and the repository has only the single genesis root.
 - **Open pull requests from a feature branch or a fork.** GitHub's `signed commits` ruleset
   requires signed commits on all branches (`~ALL`). Feature branches are signed with your
   day-to-day signing key (not listed in `.allowed_signers`).
-- **Pull requests are landed locally with `scripts/land-pr.ts`.** The maintainer checks out
+- **Pull requests are landed locally with `blacksand merge` (`bs merge`) / `scripts/land-pr.ts`.** The maintainer checks out
   the exact tested base and PR head (both recorded as SHAs, never a branch that can move)
-  and runs `node scripts/land-pr.ts --pr <n> --url git@github.com:<owner>/<repo>.git` (or
+  and runs `blacksand merge [PR|BRANCH]` (or `node scripts/land-pr.ts --pr <n> --url git@github.com:<owner>/<repo>.git`, or
   `--branch <ref>`, with `--repo <clone>` when the pull request's objects are in another
   clone). The script:
   - checks that every commit in `<base>..<head>` has a signature header, passes

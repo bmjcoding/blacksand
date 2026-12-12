@@ -257,6 +257,41 @@ function leaveOutUncompiled(blamed, owners, skipped) {
 }
 
 /**
+ * macOS: when Xcode 26+ actool is present and the app-icon feature added our
+ * backdrop layers, pass the Icon Composer bundle for Liquid Glass rendering;
+ * otherwise electron-builder uses the flat icns from the custom fallback PNG.
+ */
+let liquidGlassIcon;
+function liquidGlassIconEnv() {
+  liquidGlassIcon ??= findLiquidGlassIcon();
+  return liquidGlassIcon;
+}
+
+function findLiquidGlassIcon() {
+  if (process.platform !== "darwin") return {};
+  const icon = path.join(WORK, "assets", "prod", "app-icon.icon");
+  if (!fs.existsSync(path.join(icon, "Assets", "blacksand-mark.svg"))) return {};
+  const actoolMajor = (developerDir) => {
+    const env = { ...process.env };
+    if (developerDir) env.DEVELOPER_DIR = developerDir;
+    const result = spawnSync("actool", ["--version"], { env, encoding: "utf8" });
+    const version = /<key>short-bundle-version<\/key>\s*<string>(\d+)/.exec(result.stdout ?? "");
+    return result.status === 0 && version ? Number(version[1]) : 0;
+  };
+  const xcodes = fs.existsSync("/Applications")
+    ? fs.readdirSync("/Applications").filter((name) => /^Xcode.*\.app$/.test(name)).sort().reverse()
+    : [];
+  const candidates = [process.env.DEVELOPER_DIR, null, ...xcodes.map((name) => `/Applications/${name}/Contents/Developer`)];
+  for (const developerDir of candidates) {
+    if (developerDir === undefined || actoolMajor(developerDir) < 26) continue;
+    log(`app icon: Liquid Glass, compiled with ${developerDir ?? "the selected Xcode"}`);
+    return { BLACKSAND_T3_MAC_ICON: icon, ...(developerDir ? { DEVELOPER_DIR: developerDir } : {}) };
+  }
+  log("app icon: no Xcode 26+ found, so it stays flat (no Liquid Glass)");
+  return {};
+}
+
+/**
  * Runs upstream's packager in the build's private TMPDIR with lib/stage-install.mjs
  * shims and guard active.
  */
@@ -265,7 +300,7 @@ async function packageApp(version, platform, opts, stages) {
   const verifiedLock = path.join(stages.tmpdir, "verified-lock.yaml");
   fs.copyFileSync(path.join(WORK, "pnpm-lock.yaml"), verifiedLock);
   const record = path.join(stages.tmpdir, "stage-installs.jsonl");
-  const env = shimEnv({ dir: path.join(stages.tmpdir, "shims"), env: { ...opts.env, TMPDIR: stages.tmpdir }, stageRoot: stages.tmpdir, verifiedLock, record, real: { pnpm: verifiedPnpm() } });
+  const env = shimEnv({ dir: path.join(stages.tmpdir, "shims"), env: { ...opts.env, ...liquidGlassIconEnv(), TMPDIR: stages.tmpdir }, stageRoot: stages.tmpdir, verifiedLock, record, real: { pnpm: verifiedPnpm() } });
   if (!env.BLACKSAND_T3_REAL_VP.startsWith(path.join(WORK, "node_modules"))) {
     throw new Error(`upstream's vite-plus isn't at node_modules/.bin/vp anymore (found ${env.BLACKSAND_T3_REAL_VP || "none"}); update lib/build.mjs`);
   }

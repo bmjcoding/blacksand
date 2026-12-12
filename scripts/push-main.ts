@@ -275,4 +275,4 @@ export async function main(argv: readonly string[], io = { out: (text: string) =
   return result.pushed && !result.problem ? 0 : 1;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
+if (import.meta.url.startsWith("file:") && process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));

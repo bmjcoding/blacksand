@@ -8,12 +8,12 @@ import { fileURLToPath } from "node:url";
 
 import { runCli } from "./cli.ts";
 import { T3_CLI } from "./commands/t3.ts";
-import type { Context } from "./core/command.ts";
-import { fakeClock } from "./core/clock.ts";
-import { parsePlan } from "./core/plan.ts";
-import { applyBlockers } from "./core/planner.ts";
-import { MAC, sshdConnections, sshdDump } from "./platform/darwin/fixtures.ts";
-import { fakeHost, type FakeMachine } from "./platform/fake-host.ts";
+import type { Context } from "../../src/core/command.ts";
+import { fakeClock } from "../../src/core/clock.ts";
+import { parsePlan } from "../../src/core/plan.ts";
+import { applyBlockers } from "../../src/core/planner.ts";
+import { MAC, sshdConnections, sshdDump } from "../../src/platform/darwin/fixtures.ts";
+import { fakeHost, type FakeMachine } from "../../src/platform/fake-host.ts";
 
 /** Runs a command line with fakes (a made-up Mac by default); returns the exit code, what was printed, and the commands run. */
 async function cli(...argv: string[]) {
@@ -146,9 +146,11 @@ test("usage errors exit 2 and say what was wrong", async () => {
 
 test("help lists every command, and one command's usage when named", async () => {
   const all = await cli("--help");
-  for (const name of ["status", "plan", "verify", "t3"]) assert.match(all.out, new RegExp(`^  ${name} `, "m"));
+  for (const name of ["status", "plan", "verify", "t3", "merge", "push", "k8s"]) assert.match(all.out, new RegExp(`^  ${name} `, "m"));
   assert.match((await cli("help", "verify")).out, /^usage: blacksand verify \[--json\]/);
   assert.match((await cli("plan", "--help")).out, /^usage: blacksand plan/);
+  assert.match((await cli("merge", "--help")).out, /^usage: blacksand merge/);
+  assert.match((await cli("push", "--help")).out, /^usage: blacksand push/);
 });
 
 test("blacksand t3 hands every argument to the t3 CLI, its own --json and --help included, and returns its exit code", async () => {
@@ -159,7 +161,7 @@ test("blacksand t3 hands every argument to the t3 CLI, its own --json and --help
 
 // The launcher runs here with a cheap command; `status` through it, which observes the real machine, is in src/platform/native.deep.test.ts.
 test("./blacksand runs the TypeScript entry point with no build step, and decides whether it's root without running anything found on PATH", () => {
-  const launcher = fileURLToPath(new URL("../blacksand", import.meta.url));
+  const launcher = fileURLToPath(new URL("../../blacksand", import.meta.url));
   const dir = mkdtempSync(join(tmpdir(), "blacksand-path-"));
   try {
     const marker = join(dir, "ran");

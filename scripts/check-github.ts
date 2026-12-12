@@ -18,6 +18,8 @@ import * as fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
+import rulesets from "../.github/rulesets.json" with { type: "json" };
+
 export interface Ruleset {
   name: string;
   target: string;
@@ -27,7 +29,7 @@ export interface Ruleset {
   bypass_actors?: { actor_type: string; actor_id?: number | null; bypass_mode: string }[];
 }
 
-export const EXPECTED: Ruleset[] = JSON.parse(fs.readFileSync(new URL("../.github/rulesets.json", import.meta.url), "utf8"));
+export const EXPECTED: Ruleset[] = rulesets as Ruleset[];
 
 const sorted = (values: readonly string[] = []) => [...values].sort();
 const same = (a: readonly string[] = [], b: readonly string[] = []) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
@@ -150,4 +152,4 @@ export function main(argv: readonly string[]): number {
   return problems.length ? 1 : 0;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2));
+if (import.meta.url.startsWith("file:") && process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2));

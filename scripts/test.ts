@@ -1,6 +1,6 @@
 // Runs a test tier: node scripts/test.ts fast|deep|all [node --test options]
 //
-// Test files are *.test.ts beside the code (src/, scripts/, ci/) and *.test.mjs or
+// Test files are *.test.ts beside the code (src/, tools/, scripts/, ci/) and *.test.mjs or
 // *.test.ts in a component's test/ folder (tooling/*/test/, substrates/*/test/, services/*/test/). A file named *.deep.test.* is deep;
 // every other one is fast.
 // - fast (npm test, the pre-push hook): under 10 s on a recent Mac. Nothing
@@ -54,7 +54,7 @@ function componentTests(area: string, component: string): string[] {
 
 export function testFiles(tier: Tier): string[] {
   const components = COMPONENT_AREAS.flatMap((area) => fs.readdirSync(path.join(ROOT, area)).map((component) => componentTests(area, component)).flat());
-  const all = [...walk(path.join(ROOT, "src")), ...walk(path.join(ROOT, "scripts")), ...walk(path.join(ROOT, "ci")), ...components];
+  const all = [...walk(path.join(ROOT, "src")), ...walk(path.join(ROOT, "tools")), ...walk(path.join(ROOT, "scripts")), ...walk(path.join(ROOT, "ci")), ...components];
   return all.filter((file) => tier === "all" || isDeep(file) === (tier === "deep")).sort();
 }
 

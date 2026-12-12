@@ -8,6 +8,31 @@
 
 export const features = [
   {
+    name: "styles",
+    label: "Blacksand styles",
+    description: "blacksand.css for the desert night fade behind the sidebar header",
+    rules: ["web/blacksand-css", "web/blacksand-css-import"],
+  },
+  {
+    name: "wordmark",
+    label: "blacksand in the sidebar logo",
+    description: "A muted blacksand centred under upstream's T3 Code at the top of the sidebar",
+    rules: ["web/blacksand-sidebar-name"],
+  },
+  {
+    name: "night-sky",
+    label: "Desert night sky",
+    description: "On nightly builds, a monochrome desert night with the blacksand mark behind the sidebar header and in the send button, called Blacksand artwork in Settings → Appearance",
+    rules: ["web/blacksand-night-sky-file", "web/blacksand-night-sky-mark", "web/blacksand-night-sky", "web/blacksand-artwork-label"],
+    requires: ["styles"],
+  },
+  {
+    name: "app-icon",
+    label: "blacksand backdrop on the app icon",
+    description: "Upstream's T3 with a night sky, a silver dune and the glowing blacksand mark behind it, in the Dock, Finder, launcher and splash, layered for Liquid Glass",
+    rules: ["desktop/app-icon-*"],
+  },
+  {
     name: "stage-pins",
     label: "Pinned patched dependencies",
     description: "Builds the app when a dependency upstream patches has published a newer version than its patch",
