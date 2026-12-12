@@ -13,7 +13,7 @@ import {
   shellQuote,
   withPushKeyEnv,
 } from "./git-defaults.ts";
-import { parseTarget } from "./merge.ts";
+import { deletableBranchName, parseTarget } from "./merge.ts";
 
 async function run(...argv: string[]) {
   const out: string[] = [];
@@ -34,6 +34,18 @@ test("parseTarget treats digits or #digits as a PR number and anything else as a
   assert.deepEqual(parseTarget(" 7 "), { pr: 7, branch: null });
   assert.deepEqual(parseTarget("feat/branding-and-cli"), { pr: null, branch: "feat/branding-and-cli" });
   assert.deepEqual(parseTarget("pr-42"), { pr: null, branch: "pr-42" });
+});
+
+test("deletableBranchName strips refs/heads and origin/ prefixes and refuses main, HEAD, and raw SHAs", () => {
+  assert.equal(deletableBranchName("feat/branding-and-cli"), "feat/branding-and-cli");
+  assert.equal(deletableBranchName("origin/feat/branding-and-cli"), "feat/branding-and-cli");
+  assert.equal(deletableBranchName("refs/heads/feat/foo"), "feat/foo");
+  assert.equal(deletableBranchName("main"), null);
+  assert.equal(deletableBranchName("origin/main"), null);
+  assert.equal(deletableBranchName("refs/heads/main"), null);
+  assert.equal(deletableBranchName("HEAD"), null);
+  assert.equal(deletableBranchName("a".repeat(40)), null);
+  assert.equal(deletableBranchName(null), null);
 });
 
 test("normalizePushUrl converts GitHub HTTPS and SSH URLs to canonical git@github.com SSH URLs and preserves absolute mirrors", () => {
