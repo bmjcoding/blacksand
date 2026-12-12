@@ -59,7 +59,7 @@ export function pullCommits(repo: string, base: string, head: string): PullCommi
   });
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.url.startsWith("file:") && process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const repo = args[0] === "--repo" ? path.resolve(args[1] ?? ".") : process.cwd();
   const [base, head] = args[0] === "--repo" ? args.slice(2) : args;

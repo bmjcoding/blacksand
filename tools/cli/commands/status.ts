@@ -1,12 +1,12 @@
 // blacksand status: what this machine runs, and what discovery sees on it.
 // Read-only, unprivileged.
 
-import { emit, usageError, type Command } from "../core/command.ts";
-import { EXIT, SCHEMA, blacksandInfo, type StatusEnvelope } from "../core/envelope.ts";
-import type { Json } from "../core/plan.ts";
-import { resourcesOf, type Machine, type Resource } from "../core/resource.ts";
-import { systemHost } from "../platform/host.ts";
-import { observe } from "../platform/index.ts";
+import { emit, usageError, type Command } from "../../../src/core/command.ts";
+import { EXIT, SCHEMA, blacksandInfo, type StatusEnvelope } from "../../../src/core/envelope.ts";
+import type { Json } from "../../../src/core/plan.ts";
+import { resourcesOf, type Machine, type Resource } from "../../../src/core/resource.ts";
+import { systemHost } from "../../../src/platform/host.ts";
+import { observe } from "../../../src/platform/index.ts";
 
 /** Groups that decide who may log in or administer, by name. */
 const ACCESS_GROUPS = new Set(["admin", "wheel", "sudo", "com.apple.access_ssh", "com.apple.access_ssh-disabled", "com.apple.access_screensharing"]);

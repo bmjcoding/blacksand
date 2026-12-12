@@ -4,8 +4,8 @@
 // (`blacksand t3 …`), which gets everything after its name untouched.
 
 import { COMMANDS } from "./commands/index.ts";
-import { processContext, usageError, type Command, type Context } from "./core/command.ts";
-import { EXIT, SCHEMA, blacksandInfo, type HelpEnvelope } from "./core/envelope.ts";
+import { processContext, usageError, type Command, type Context } from "../../src/core/command.ts";
+import { EXIT, SCHEMA, blacksandInfo, type HelpEnvelope } from "../../src/core/envelope.ts";
 
 const GLOBAL = new Set(["--json", "--help", "-h"]);
 

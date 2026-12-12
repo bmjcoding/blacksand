@@ -1,4 +1,4 @@
-// The entry point as a process: src/main.ts under a preload that refuses and
+// The entry point as a process: tools/cli/main.ts under a preload that refuses and
 // records every filesystem change and child process, and lists the modules
 // that load. It can also make the process look like root (PROBE_UID0) or like
 // a single binary (PROBE_SEA: node:sea becomes a module whose isSea() says yes), neither of which a
@@ -12,8 +12,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const MAIN = join(ROOT, "src", "main.ts");
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const MAIN = join(ROOT, "tools", "cli", "main.ts");
 
 const PRELOAD = `
 import fs from "node:fs";
@@ -36,7 +36,7 @@ syncBuiltinESMExports();
 process.on("exit", () => fs.writeSync(2, "\\nPROBE " + JSON.stringify({ tried, loaded }) + "\\n"));
 `;
 
-/** Runs src/main.ts with `args` under the preload, from an empty folder; returns its exit code, output, what it tried and what loaded (paths in this repository). */
+/** Runs tools/cli/main.ts with `args` under the preload, from an empty folder; returns its exit code, output, what it tried and what loaded (paths in this repository). */
 function probe(args: string[], env: Record<string, string> = {}) {
   const away = mkdtempSync(join(tmpdir(), "blacksand-entry-"));
   try {
@@ -57,17 +57,17 @@ test("help changes nothing on disk and starts nothing, wherever a leftover build
 });
 
 test("root is refused before any command's module loads", () => {
-  for (const args of [["--json", "help"], ["verify"], ["t3", "status"]]) {
+  for (const args of [["--json", "help"], ["verify"], ["t3", "status"], ["merge", "1"]]) {
     const root = probe(args, { PROBE_UID0: "1", BLACKSAND_T3_ROLE: "builder" });
     assert.equal(root.exit, 4, args.join(" "));
     assert.deepEqual(root.tried, []);
-    assert.deepEqual(root.loaded.sort(), ["package.json", "src/core/envelope.ts", "src/main.ts"]);
+    assert.deepEqual(root.loaded.sort(), ["package.json", "src/core/envelope.ts", "tools/cli/main.ts"]);
   }
   assert.match(probe(["help"], { PROBE_UID0: "1" }).err, /^blacksand: refusing to run as root/);
   assert.equal(JSON.parse(probe(["--json", "help"], { PROBE_UID0: "1" }).out).error.code, "root");
 });
 
-test("a single binary's verify refuses for want of a trust anchor, before it runs git or reads a history", () => {
+test("a single binary's verify, merge, and push refuse before running git or reading a history", () => {
   // From source, this clone (a repository with its own signed history) is what verify would read: the binary reads none.
   const sea = probe(["--json", "verify"], { PROBE_SEA: "1" });
   assert.equal(sea.exit, 4);
@@ -78,4 +78,11 @@ test("a single binary's verify refuses for want of a trust anchor, before it run
   // The flag that once named another clone is gone: a usage error, still before git.
   const named = probe(["--json", "verify", "--repo", ROOT], { PROBE_SEA: "1" });
   assert.deepEqual([named.exit, JSON.parse(named.out).error.code, named.tried], [2, "usage", []]);
+
+  for (const args of [["merge", "1"], ["push"]]) {
+    const res = probe(args, { PROBE_SEA: "1" });
+    assert.equal(res.exit, 4, args.join(" "));
+    assert.deepEqual(res.tried, [], args.join(" "));
+    assert.match(res.err, /runs from a clone of the repository/);
+  }
 });

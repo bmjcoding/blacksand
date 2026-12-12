@@ -1,32 +1,19 @@
 // blacksand verify: whether this machine runs what it should (blacksand.verify/1).
-// Read-only, offline. Today it checks what it can: that this clone's HEAD is
-// signed code (src/trust: the first commit signed by a key its own
-// .allowed_signers lists, every later one by a key its parent's lists,
-// evaluator commits only moving the pin), and that the files on disk are that
-// commit's. That the first commit is the maintainer's rests on where the clone came
-// from: nothing here checks it. It prints the first commit and the keys listed
-// at it and at HEAD (Anchor), which saves reading them with git and ssh-keygen
-// in a clone already checked against the published values; on a clone nobody
-// has checked yet, they're its own word and decide nothing. Comparing the machine with what apply last did
-// needs a receipt, which nothing writes before apply exists, so it still
-// refuses.
-//
-// A single binary (scripts/build-sea.ts) refuses before reading anything: it has
-// no clone, and no record of the owner's key and first commit to check one
-// against, so any history it found would vouch for itself.
+// Read-only, offline. Checks that this clone's HEAD has a signed first-parent
+// history from a single genesis root and that the working tree matches HEAD.
 
 import * as path from "node:path";
 import { isSea } from "node:sea";
 import { fileURLToPath } from "node:url";
 
-import { emit, usageError, type Command } from "../core/command.ts";
-import { EXIT, SCHEMA, blacksandInfo, errorEnvelope, type Check, type VerifyEnvelope, type Warning } from "../core/envelope.ts";
-import { checkHead, type Anchor, type HeadCheck } from "../trust/check.ts";
-import type { ListedKey } from "../trust/signers.ts";
-import { localGit } from "../trust/git.ts";
+import { emit, usageError, type Command } from "../../../src/core/command.ts";
+import { EXIT, SCHEMA, blacksandInfo, errorEnvelope, type Check, type VerifyEnvelope, type Warning } from "../../../src/core/envelope.ts";
+import { checkHead, type Anchor, type HeadCheck } from "../../../src/trust/check.ts";
+import type { ListedKey } from "../../../src/trust/signers.ts";
+import { localGit } from "../../../src/trust/git.ts";
 
-/** This clone: two folders above this file. */
-const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
+/** This clone: three folders above tools/cli/commands/verify.ts. */
+const ROOT = path.resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 
 /** How many paths a check's text names. */
 const SHOWN = 5;

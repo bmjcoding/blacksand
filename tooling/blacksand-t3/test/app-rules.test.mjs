@@ -31,7 +31,7 @@ test("privacy, execution-barrier, and supply-chain rules are strict", () => {
   }
 });
 
-test("optional features are strictly functional: stage-pins, host-update-requests, pdf-preview, linux-local-glibc", () => {
+test("optional features fail open: functional features plus restored visual branding (styles, wordmark, night-sky, app-icon)", () => {
   const hosts = rules.filter((rule) => index.get(rule.id) === "host-update-requests").map((rule) => rule.id).sort();
   assert.deepEqual(hosts, [
     "client/self-update-blacksand-host-queued",
@@ -44,9 +44,11 @@ test("optional features are strictly functional: stage-pins, host-update-request
   assert.equal(index.get("web/preview-pdf-viewer"), "pdf-preview");
   assert.equal(index.get("desktop/stage-pin-patched"), "stage-pins");
   assert.equal(index.get("build/linux-glibc-local"), "linux-local-glibc");
-  assert.equal(featureByName("night-sky"), undefined, "cosmetics dropped");
-  assert.equal(featureByName("app-icon"), undefined, "cosmetics dropped");
-  assert.equal(featureByName("version-stamp"), undefined, "cosmetics dropped");
+  assert.equal(index.get("web/blacksand-css"), "styles");
+  assert.equal(index.get("web/blacksand-sidebar-name"), "wordmark");
+  assert.equal(index.get("web/blacksand-night-sky"), "night-sky");
+  assert.equal(index.get("desktop/app-icon-liquid-glass"), "app-icon");
+  assert.equal(featureByName("version-stamp"), undefined, "version-stamp stays dropped");
 });
 
 test("one CSP: the page, the server's static files and the desktop protocol share it", () => {
