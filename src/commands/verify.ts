@@ -37,10 +37,9 @@ const listed = (paths: readonly string[]) => `${paths.slice(0, SHOWN).join(", ")
 export function trustChecks({ head, history, tree }: HeadCheck): { checks: Check[]; commit: string | null } {
   const taken = "commits" in history;
   const at = head ? head.slice(0, 10) : "";
-  const gated = taken && history.bot.length ? `; ${history.bot.length} evaluator pin commit(s) since ${history.trusted.slice(0, 10)}, which blacksand t3 update gates before it builds` : "";
   const ignored = tree.outside.length ? ` (ignored, so outside the comparison: ${listed(tree.outside)})` : "";
   const checks: Check[] = [
-    { id: "trust/history", ok: taken, text: taken ? `${at}: the first commit is signed by a key it lists itself, every later one by a key its parent lists, evaluator commits only move the pin${gated}` : history.message },
+    { id: "trust/history", ok: taken, text: taken ? `${at}: the first commit is signed by a key it lists itself, and every later first-parent commit by a key its first parent lists` : history.message },
     {
       id: "trust/working-tree",
       ok: head !== null && tree.refused === null && !tree.differs.length,

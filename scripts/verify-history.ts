@@ -9,8 +9,9 @@
 //   - with --expect-head, HEAD is exactly that commit (what a push will send);
 //   - HEAD's history has exactly one first commit, the one given (--root), so a
 //     signed history from somewhere else isn't taken for this one;
-//   - every commit is signed by a key its first parent's .allowed_signers lists,
-//     and evaluator commits only move the pin (src/trust checkHistory);
+//   - every first-parent commit on main is signed by a key its first parent's
+//     .allowed_signers lists (src/trust checkHistory), allowing PR branches
+//     signed with day-to-day keys to merge via a YubiKey-signed merge commit;
 //   - the working tree is HEAD's, file by file (compareWorktree);
 //   - HEAD's pin.json is a regular file holding a valid pin (validatePin);
 //   - with --since (what main was before), HEAD fast-forwards it;
@@ -19,18 +20,15 @@
 //     --since, only when the pin changed since then; never with --no-pin-check;
 //   - HEAD is still that commit at the end.
 // Exit 0 when every check passes, 1 when one fails, 2 on a usage error.
-// `./blacksand verify` isn't this: it always exits 4 (verify/no-receipt), so its
-// exit code can't gate anything.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { checkHistory, layoutAt } from "../src/trust/check.ts";
+import { checkHistory } from "../src/trust/check.ts";
 import { REGULAR, catBatch, localGit, objectIds, out, type Git } from "../src/trust/git.ts";
-import { pinPath } from "../src/trust/layout.ts";
-import { validatePin, type Pin } from "../src/trust/pin.ts";
+import { PIN_FILE, validatePin, type Pin } from "../src/trust/pin.ts";
 import { compareWorktree } from "../src/trust/worktree.ts";
 
 export const SCHEMA = "blacksand.verify-history/1" as const;
@@ -51,11 +49,9 @@ export interface HistoryReport {
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const short = (sha: string) => sha.slice(0, 10);
 
-/** `rev`'s pin, read from its blob in `rev`'s own layout: the pin, or why it isn't a regular file holding a valid one. */
+/** `rev`'s pin, read from its blob at PIN_FILE: the pin, or why it isn't a regular file holding a valid one. */
 export function pinBlob(git: Git, rev: string): { pin: Pin; file: string } | { problem: string } {
-  const layout = layoutAt(git, rev);
-  if (layout === null) return { problem: `${short(rev)} has more than one package folder, so where its pin is can't be told` };
-  const file = pinPath(layout);
+  const file = PIN_FILE;
   const name = `${rev}:${file}`;
   const id = objectIds(git, [name])?.get(name);
   if (!id) return { problem: `${short(rev)} has no ${file}` };
@@ -128,7 +124,7 @@ export async function verifyHistory({ repo, root, expectHead = null, since = nul
   );
 
   const history = checkHistory(git, { tip: head, start: null });
-  add("history/signatures", "commits" in history ? null : history.message, `every one of ${"commits" in history ? history.commits.length : 0} commit(s) is signed by a key its first parent lists (the first commit by its own list), and evaluator commits only move the pin`);
+  add("history/signatures", "commits" in history ? null : history.message, `every one of ${"commits" in history ? history.commits.length : 0} first-parent commit(s) on main is signed by a key its first parent lists (the first commit by its own list)`);
 
   let tree;
   try {

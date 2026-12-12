@@ -105,6 +105,7 @@ function runPoll({ pending, target, rules }) {
     chooseTarget: async () => ({ ...target, held: [], verdict: null }),
     pollOffer,
     blacksandCommit: () => rules,
+    blacksandDigest: () => rules,
     versionOf: (ref) => ref.replace(/^v/, ""),
     notesFor: () => [],
     heldLine: () => "held",
@@ -133,9 +134,9 @@ test("status says when the installed build isn't this clone's, and whether a bui
   assert.equal(buildStateLine({ current, pending: { sha: B, blacksand: RULES }, head: RULES }), "this clone: at 2222222222, but the installed build is from blacksand 1111111111: a build from it is staged and installs when the app restarts");
   assert.equal(buildStateLine({ current, pending: { sha: B, blacksand: OTHER_RULES }, head: RULES }), "this clone: at 2222222222, but the installed build is from blacksand 1111111111: it isn't built yet; blacksand t3 update builds it");
   assert.match(buildStateLine({ current: { sha: A }, pending: null, head: RULES }), /from an unrecorded blacksand commit/);
-  // bin/t3's status prints it, from this clone's HEAD.
+  // bin/t3's status prints it, keyed by blacksandDigest() (content digest of bin/ + lib/).
   const source = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
-  assert.match(source.slice(source.indexOf("function cmdStatus()")), /^ {2}const behind = buildStateLine\(\{ current, pending, head: blacksandCommit\(\) \}\);$/m);
+  assert.match(source.slice(source.indexOf("function cmdStatus()")), /const digest = blacksandDigest\(\);[\s\S]*buildStateLine\(\{ current, pending, head: digest \}\)/);
 });
 
 test("status says whether HEAD is recorded as verified here, and never implies it when it isn't", async () => {
@@ -145,5 +146,5 @@ test("status says whether HEAD is recorded as verified here, and never implies i
   assert.match(trustLine({ head: RULES, recorded: OLD_RULES }), /isn't recorded as verified here \(the record names 1111111111\)/);
   assert.equal(trustLine({ head: null, recorded: null }), "trust:     this clone has no commit");
   const source = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
-  assert.match(source.slice(source.indexOf("function cmdStatus()")), /console\.log\(trustLine\(\{ head: blacksandCommit\(\), recorded: verifiedHere\(localGit\(path\.resolve\(ROOT, "\.\.", "\.\."\)\), RECORD, Date\.now\(\)\) \}\)\);/);
+  assert.match(source.slice(source.indexOf("function cmdStatus()")), /const head = repoHeadCommit\(\);[\s\S]*console\.log\(trustLine\(\{ head, recorded: verifiedHere\(localGit\(path\.resolve\(ROOT, "\.\.", "\.\."\)\), RECORD, Date\.now\(\)\) \}\)\);/);
 });

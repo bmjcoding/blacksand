@@ -16,7 +16,6 @@ import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { parseEvent } from "./events.mjs";
-import { HANDOFF_WRITER_SCRIPT, githubTokenHandoff } from "./github-token.mjs";
 import { PIN_FILE, validatePin } from "./pin.mjs";
 import { BUILDER_HOME, BUILDER_USER, LAUNCHER, ROOT, STATE, builderPath, log, readJson, stableNodePath } from "./util.mjs";
 
@@ -125,37 +124,6 @@ const appUpdaterEnv = () => ({
 });
 
 /**
- * The GitHub API token handed to the build account (lib/github-token.mjs): a
- * file of its own, made by the account itself with the same code as any
- * handoff (writeHandoffFile: a fresh 0700 folder in its tmp, the file 0600,
- * O_EXCL | O_NOFOLLOW), the token on its standard
- * input. Its run reads and deletes it as it starts, so its advisory checks (a
- * young device tool's fast lane) aren't held to the 60 unauthenticated
- * requests an hour. Only the path is in its environment. Null without a
- * token, or when it can't be handed over (the run then asks unauthenticated:
- * slower to the limit, nothing less checked).
- */
-function tokenForBuilder() {
-  const parent = path.join(BUILDER_HOME, "tmp");
-  try {
-    return githubTokenHandoff({
-      write: (token) => {
-        const wrote = asBuilder([builderNode(), "-e", HANDOFF_WRITER_SCRIPT, parent], { input: `${token}\n` });
-        const file = wrote.status === 0 ? wrote.stdout.trim() : "";
-        const dir = path.dirname(file);
-        if (path.dirname(dir) !== parent || !path.basename(dir).startsWith("t3b-github-token-") || path.basename(file) !== "token") {
-          throw new Error(wrote.stderr.trim().split("\n").at(-1) || `exit ${wrote.status}`);
-        }
-        return { file, remove: () => asBuilder(["/bin/rm", "-rf", dir]) };
-      },
-    });
-  } catch (error) {
-    log(`not handing the GitHub token to ${BUILDER_USER}: ${error.message}`);
-    return null;
-  }
-}
-
-/**
  * Runs `blacksand <args> --json` as the build account; resolves when it exits
  * cleanly. A `--ref` that is a full commit id (build-artifact) is what the copied
  * code is bound to.
@@ -163,7 +131,6 @@ function tokenForBuilder() {
 export function runAsBuilder(args, { onEvent = () => {} } = {}) {
   const ref = args.includes("--ref") ? args[args.indexOf("--ref") + 1] : null;
   syncCode(/^[0-9a-f]{40}$/.test(ref ?? "") ? ref : null);
-  const token = tokenForBuilder();
   const env = {
     PATH: builderPath(),
     HOME: BUILDER_HOME,
@@ -171,7 +138,6 @@ export function runAsBuilder(args, { onEvent = () => {} } = {}) {
     LANG: process.env.LANG ?? "en_US.UTF-8",
     BLACKSAND_T3_ROLE: "builder",
     ...appUpdaterEnv(),
-    ...(token?.env ?? {}),
   };
   const command = [
     "sudo", "-n", "-u", BUILDER_USER, "-H",
@@ -192,13 +158,8 @@ export function runAsBuilder(args, { onEvent = () => {} } = {}) {
       if (event.type === "error") failure = event.message;
       onEvent(event);
     });
-    child.once("error", (error) => {
-      token?.remove();
-      reject(error);
-    });
+    child.once("error", reject);
     child.once("close", (code) => {
-      // Gone already unless the run died before it took it.
-      token?.remove();
       if (code === 0) resolve();
       else reject(new Error(failure ?? `the build account's ${args[0]} exited with ${code}`));
     });

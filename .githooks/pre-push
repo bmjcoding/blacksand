@@ -1,6 +1,11 @@
 #!/bin/sh
-# Before a push: the fast tests, the type check, and shellcheck on the shell
-# scripts the push changes. A few seconds; CI runs the rest.
+# Before a push:
+#   1. Two-key custody guard:
+#      - commits pushed to refs/heads/main must be signed by a hardware key in .allowed_signers;
+#      - commits pushed to any other branch must NOT be signed by a key in .allowed_signers
+#        (use your day-to-day 1Password SSH key on PR branches, and reserve the YubiKey for main).
+#   2. shellcheck on any shell scripts the push changes.
+#   3. TypeScript check and fast tests.
 # Turn it on once per clone: git config core.hooksPath .githooks
 # Skip it once: git push --no-verify
 set -eu
@@ -8,11 +13,47 @@ cd "$(git rev-parse --show-toplevel)"
 
 zero=0000000000000000000000000000000000000000
 changed=$(mktemp)
-trap 'rm -f "$changed"' EXIT
+signers=$(mktemp)
+trap 'rm -f "$changed" "$signers"' EXIT
+
+has_signers=0
+if git cat-file -e HEAD:.allowed_signers 2>/dev/null; then
+  git cat-file blob HEAD:.allowed_signers >"$signers"
+  has_signers=1
+fi
+
+is_hardware_signed() {
+  [ "$has_signers" -eq 1 ] || return 1
+  git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c "gpg.ssh.allowedSignersFile=$signers" \
+    verify-commit "$1" >/dev/null 2>&1
+}
+
 # stdin: <local ref> <local sha> <remote ref> <remote sha>, one line per ref pushed.
-# What's changed: files in the commits no remote has yet.
-while read -r _ local_sha _ _; do
+while read -r _ local_sha remote_ref remote_sha; do
   [ "$local_sha" = "$zero" ] && continue # a deletion
+
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    if [ "$has_signers" -eq 1 ] && ! is_hardware_signed "$local_sha"; then
+      echo "pre-push: refusing to push $local_sha to main: HEAD is not signed by a hardware key in .allowed_signers." >&2
+      echo "pre-push: sign main landings with your YubiKey (or use node scripts/land-pr.ts)." >&2
+      exit 1
+    fi
+  elif [ "${remote_ref#refs/heads/}" != "$remote_ref" ] && [ "$has_signers" -eq 1 ]; then
+    range="$local_sha"
+    if [ "$remote_sha" != "$zero" ]; then
+      range="$remote_sha..$local_sha"
+    elif git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+      range="origin/main..$local_sha"
+    fi
+    for commit in $(git rev-list "$range" --not --remotes 2>/dev/null || git rev-list "$range"); do
+      if is_hardware_signed "$commit"; then
+        echo "pre-push: refusing to push $commit to $remote_ref: commit is signed with a .allowed_signers hardware key." >&2
+        echo "pre-push: never sign feature/PR branch commits with your YubiKey; use your day-to-day 1Password signing key." >&2
+        exit 1
+      fi
+    done
+  fi
+
   git rev-list "$local_sha" --not --remotes | while read -r commit; do
     git diff-tree --no-commit-id --name-only -r --diff-filter=ACMR "$commit"
   done >>"$changed"
@@ -21,7 +62,7 @@ done
 # A shell script: *.sh, or no extension and a sh or bash shebang.
 is_script() {
   case "$1" in
-    # A template, not a script: CI renders it, then checks what /bin/sh runs (ci.yml, "SSH runner").
+    # A template, not a script: CI renders it, then checks what /bin/sh runs.
     tooling/blacksand-t3/lib/files/ssh-runner-*.sh) return 1 ;;
     *.sh) return 0 ;;
     *.*) return 1 ;;

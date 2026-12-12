@@ -46,9 +46,7 @@
   // TCP follow the session's proxy) to a proxy that refuses every connection, on a
   // loopback port this process holds so nothing else can answer there. Loopback,
   // all the app's windows talk to, never goes through a proxy; the preview browser,
-  // a browser by design, has sessions of its own. One exception, made right after
-  // this: the hidden window only the app's own page can open for the device viewer's
-  // peer connections may use UDP (apps/desktop/src/window/blacksandWebRtcWindow.ts).
+  // a browser by design, has sessions of its own.
   if (process.type === "browser") {
     const electron = require("electron");
     electron.app.on("web-contents-created", (_event: Electron.Event, contents: Electron.WebContents) => {

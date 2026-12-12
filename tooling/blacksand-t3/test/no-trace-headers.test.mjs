@@ -82,7 +82,7 @@ test("the desktop app's root runs with trace propagation off", () => {
   assert.match(out, /^import \* as HttpClient from "effect\/http\/HttpClient";$/m);
   assert.match(
     out,
-    /\nDesktopApp\.program\.pipe\(\n {2}Effect\.provide\(layerDesktopRuntime\),\n {2}\/\/ blacksand: .*\n {2}Effect\.provideService\(HttpClient\.TracerPropagationEnabled, false\),\n {2}NodeRuntime\.runMain,\n\);\n$/,
+    /\nDesktopApp\.program\.pipe\(\n {2}Effect\.provide\(layerDesktopRuntime\),\n {2}Effect\.provideService\(HttpClient\.TracerPropagationEnabled, false\),\n {2}NodeRuntime\.runMain,\n\);\n$/,
   );
 });
 
@@ -90,7 +90,7 @@ test("the rules stop when upstream's code moves", () => {
   for (const [from, to] of [
     ['import * as Layer from "effect/Layer";\n', 'import { Layer } from "effect";\n'],
     ["export const cli = makeCli();\n", "export const cli = makeCli({});\n"],
-    ["    Effect.provide(layerCliRuntime),\n    NodeRuntime.runMain,\n", "    Effect.provide(layerCliRuntime),\n    Effect.orDie,\n    NodeRuntime.runMain,\n"],
+    ["    Effect.provide(layerCliRuntime),\n", "    Effect.provide(layerOtherRuntime),\n"],
   ]) {
     assert.equal(apply([SERVER], byId(SERVER).file, BIN_CLI.replace(from, to)).failures.length, 1, to);
   }

@@ -47,7 +47,7 @@ test("the finished export is readable across accounts without opening private si
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-/** A stand-in clone: bin/, lib/ and a pin.json pinning SHA with two device tools. */
+/** A stand-in clone: bin/, lib/ and a pin.json pinning SHA. */
 function fakeClone({ pin = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3b-build-clone-"));
   for (const dir of ["bin", "lib"]) fs.mkdirSync(path.join(root, dir));
@@ -57,7 +57,6 @@ function fakeClone({ pin = true } = {}) {
     const value = {
       version: 1,
       channels: { nightly: { ref: "v0.1.6-nightly.20261030.3917", sha: SHA, evaluatedAt: "2026-10-30T17:46:51.852Z", leftOut: [] } },
-      deviceTools: ["agent-device@0.21.31", "expo-device-hub@0.19.0-canary-20261023-1357114"],
     };
     fs.writeFileSync(path.join(root, "pin.json"), `${JSON.stringify(value, null, 2)}\n`);
   }
@@ -76,8 +75,6 @@ test("the build account's code carries pin.json, bound to the build's commit", (
   const code = unpack(snapshotArchive({ root: clone, sha: SHA }));
   assert.deepEqual(fs.readdirSync(code).sort(), ["bin", "lib", "pin.json", SNAPSHOT_FILE].sort());
   assert.equal(fs.readFileSync(path.join(code, "pin.json"), "utf8"), fs.readFileSync(path.join(clone, "pin.json"), "utf8"));
-  // The device tool approvals are what the build account's reviewedDeviceTools() reads.
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(code, "pin.json"), "utf8")).deviceTools, ["agent-device@0.21.31", "expo-device-hub@0.19.0-canary-20261023-1357114"]);
   const snapshot = verifySnapshot({ root: code, sha: SHA });
   assert.equal(snapshot.pinnedBy, "nightly");
   assert.throws(() => verifySnapshot({ root: code, sha: "c".repeat(40) }), /copied to build 97e35bcf/);

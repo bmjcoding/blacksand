@@ -1,32 +1,32 @@
 # blacksand-t3
 
 blacksand-t3 builds [T3 Code](https://github.com/pingdotgg/t3code) from upstream
-source, with its telemetry, stock auto-updater and other calls home removed. Each
-machine checks the release this repository pins, then builds it itself.
+source, with its telemetry, stock auto-updater, cloud sync, and other calls home removed.
+Each machine verifies the signed release `pin.json` names, then builds it locally in an
+isolated build account.
 
 Coding agents can also run in separate macOS accounts on an always-on host. The
 desktop app reaches them over SSH.
 
 ## What it protects against
 
-- Every build removes T3 Code's usage reporting and its calls to T3's services.
-- A new third-party dependency version waits 24 hours before a build uses it. A vetted
-  security fix can skip the wait. A version that looks unlike the ones before it (a new
-  publisher, provenance dropped, a new install script) waits for the maintainer's approval.
-- A machine takes repository changes only when a key in `.allowed_signers` signed them: the
-  maintainer's hardware-backed key, or the recovery key kept offline.
-- Pins move by commits the maintainer signs. An evaluator key, if one is ever listed, can
-  sign one kind of change: moving a pin forward. Every machine checks each of those moves
-  again.
+- Every build removes T3 Code's usage reporting, OpenTelemetry export, T3 Connect/Clerk
+  cloud services, native speech runtime, and stock auto-updater.
+- Upgrading `pin.json` locally (`./blacksand t3 upgrade`) checks the npm lockfile delta
+  against a 24-hour release-age gate and registry integrity hashes (verifying the local
+  clock against the npm registry's HTTPS `Date` header) before building, scanning the
+  packaged artifact, and running the packaged-server network tripwire.
+- A machine takes repository changes only when every commit along `main`'s `--first-parent`
+  chain carries an SSH signature from a hardware key in `.allowed_signers`
+  (`blacksand-maintainer` or `blacksand-recovery`). PR branches may be signed with a
+  day-to-day key and merged locally via a hardware-signed `--no-ff` merge commit.
 - Each machine builds from source: the upstream commit `pin.json` pins, upstream's
   lockfile, and pnpm and (on Linux) rustup pinned by digest. Node is checked against a
-  security floor rather than pinned, and the Linux fallback downloads the newest Node 24
-  release from nodejs.org's moving `latest-v24.x` folder, checked only against the
-  `SHASUMS256.txt` beside it. A signed commit says what source is built; it doesn't
+  security floor rather than pinned. A signed commit says what source is built; it doesn't
   make the resulting binaries byte-for-byte reproducible.
-- Upstream's build scripts run in an unprivileged account.
-- On a host, agents run in standard accounts. Each account logs in over SSH with one
-  key.
+- Upstream's `pnpm install` and build scripts run inside an unprivileged build account
+  (`_blacksand-build`).
+- On a host, agents run in standard accounts. Each account logs in over SSH with one key.
 
 It doesn't protect against:
 
@@ -40,30 +40,38 @@ The [threat model](docs/security/threat-model.md) has the full picture.
 
 Removed from every build:
 
-- PostHog analytics and OpenTelemetry export
-- T3 Connect, its Clerk sign-in and its relay
-- the model-manifest and LiteLLM pricing fetches
+- PostHog analytics, OpenTelemetry export, and `b3`/`traceparent` trace propagation headers
+- T3 Connect, Clerk sign-in, and cloud relay
+- the model-manifest and LiteLLM runtime fetches (pricing is refreshed off-path after activation)
 - checks for new `t3` releases on npm, Google favicon lookups, and the GitHub star check
 - the Electron auto-updater and downloads of upstream's prebuilt app and server
   (each update is a local rebuild instead)
-- upstream's background service (`t3 up`), and text that sends you to stock T3
+- upstream's background service (`t3 up`), Tailscale Serve mutations from the app, and
+  silent provider CLI auto-updaters
+- native speech synthesis/transcription packages and server endpoints
 
 What still connects out:
 
 - the agent CLIs, to their own providers
-- provider CLI updates: blacksand-t3 installs exactly the version `pin.json` pins for
-  each provider by itself, from the vendor's usual download hosts (turn this off in
-  **Settings → Maintenance → Automatic provider updates**), and runs the vendor's own
-  update when you press **Update to latest**. No server asks a registry which version
-  to take: the pin decides ([provider updates](docs/updates/provider-updates.md))
 - the server, when it fetches GitHub images for a chat
-- updates: GitHub, the npm registry, Electron's prebuilt runtime, and the advisory
-  and release-list services the checks read
-- device tools, when you turn device support on; EAS Simulator video (Expo's cloud),
-  if you use it; and the pages you open in the preview browser
+- updates and builds: GitHub, the npm registry, and Electron's prebuilt runtime
+- the pages you open in the preview browser
 
 The [privacy page](docs/security/privacy.md) says how each of these is enforced, and
 how to check it yourself.
+
+## Upgrading to a new upstream nightly (on demand)
+
+From your clone:
+
+```sh
+./blacksand t3 upgrade                  # newest upstream nightly (24 h age gate + build + scan + tripwire + install + pin.json)
+./blacksand t3 upgrade --no-install     # verify and update pin.json without installing/signing locally
+./blacksand t3 upgrade --ref <tag>      # target a specific canonical upstream tag
+```
+
+Then review `git diff tooling/blacksand-t3/pin.json` and land the change on `main` signed
+with your hardware key (`scripts/land-pr.ts` or `scripts/push-main.ts`).
 
 ## Platforms and roles
 

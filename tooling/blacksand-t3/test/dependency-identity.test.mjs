@@ -96,22 +96,17 @@ test("checkResolution refuses a re-resolution that swaps an existing version's s
 
 test("checkResolution: the security overrides must take, and versions the base lacks must be old enough", async () => {
   const base = lockfileOf({ "is-number@7.0.0": "sha512-AAAA", "body-parser@2.3.0": "sha512-AAAA" });
+  const overrides = [{ selector: "body-parser@2.3.0", version: "2.4.0", advisories: [] }];
   const noGate = async () => assert.fail("the age gate shouldn't run: nothing was added");
-  // A vulnerable version an override (lib/overrides.json) replaces is still there.
-  await assert.rejects(checkResolution(base, base, { gate: noGate }), /security overrides didn't take: body-parser@2.3.0/);
+  // A vulnerable version an override replaces is still there.
+  await assert.rejects(checkResolution(base, base, { overrides, gate: noGate }), /security overrides didn't take: body-parser@2.3.0/);
   // Its fix is fine without an age check (the gate still checks its integrity); nothing else was added.
   const fixed = lockfileOf({ "is-number@7.0.0": "sha512-AAAA", "body-parser@2.4.0": "sha512-AAAA" });
   const oldEnough = async () => ({ young: [{ pkg: "body-parser@2.4.0", publishedAt: "2026-10-29T00:00:00.000Z" }], unknown: [], substituted: [] });
-  assert.deepEqual((await checkResolution(base, fixed, { gate: oldEnough })).added, []);
+  assert.deepEqual((await checkResolution(base, fixed, { overrides, gate: oldEnough })).added, []);
   // A version the base doesn't have, under the minimum age.
-  const youngGate = async () => ({ young: [{ pkg: "fresh@1.0.1", publishedAt: "2026-10-29T00:00:00.000Z" }], unknown: [] });
-  await assert.rejects(checkResolution(base, lockfileOf({ "is-number@7.0.0": "sha512-AAAA", "body-parser@2.4.0": "sha512-AAAA", "fresh@1.0.1": "sha512-AAAA" }), { gate: youngGate }), /under 24 hours old.*fresh@1\.0\.1/);
-  // Red flags: the override's own fix is the owner's choice; anything else it brought in waits for an approval, which reaches the gate.
-  const approvals = [{ package: "fresh@1.0.1", flag: "new-publisher", reason: "x" }];
-  const red = (pkg) => ({ pkg, publishedAt: "2026-10-01T00:00:00.000Z", flags: [{ flag: "new-publisher", before: "published by alice", now: "published by mallory" }] });
-  const flagGate = (held) => async (b, n, opts) => (assert.equal(opts.approvals, approvals), { young: [], unknown: [], substituted: [], flagged: held.map(red) });
-  assert.deepEqual((await checkResolution(base, fixed, { gate: flagGate(["body-parser@2.4.0"]), approvals })).added, []);
-  await assert.rejects(checkResolution(base, lockfileOf({ "is-number@7.0.0": "sha512-AAAA", "body-parser@2.4.0": "sha512-AAAA", "fresh@1.0.1": "sha512-AAAA" }), { gate: flagGate(["fresh@1.0.1"]), approvals }), /red-flagged without the owner's approval.*fresh@1\.0\.1: new-publisher \(before: published by alice; now: published by mallory\)/);
+  const youngGate = async () => ({ young: [{ pkg: "fresh@1.0.1", publishedAt: "2026-10-29T00:00:00.000Z" }], unknown: [], substituted: [] });
+  await assert.rejects(checkResolution(base, lockfileOf({ "is-number@7.0.0": "sha512-AAAA", "body-parser@2.4.0": "sha512-AAAA", "fresh@1.0.1": "sha512-AAAA" }), { overrides, gate: youngGate }), /under 24 hours old.*fresh@1\.0\.1/);
 });
 
 test("WORK's resolution and frozen install force pnpm's lockfile verification on", () => {

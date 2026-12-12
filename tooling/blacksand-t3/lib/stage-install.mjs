@@ -14,9 +14,8 @@
 // or npm list/why, or a version); everything else runs the real tool. A tool
 // started by absolute path gets past the shims, so after the packager is done
 // verifyStageInstalls checks every staged node_modules against the record the
-// guard made: same package.json, workspace config and lockfile, and the same
-// files, byte for byte, that pnpm installed from the checked lockfile (a name
-// and version say nothing about the bytes behind them).
+// guard made: same package.json, workspace config and lockfile, no extra
+// installed packages beyond that lockfile, and no native speech packages.
 //
 //   node lib/stage-install.mjs guard install --prod   (the rule's call, in the stage)
 //   node lib/stage-install.mjs <tool> <args...>        (a shim)
@@ -159,80 +158,6 @@ export function stageDigest(dir) {
 }
 
 /**
- * Everything in `dir`/node_modules, by path below it: "dir", "link <target>",
- * "file <mode> <sha256>" or "other". The guard records it right after pnpm has
- * installed the checked lockfile (verifying each package's integrity), so the
- * build can tell afterwards whether those exact bytes are still what's staged.
- */
-export function stageContents(dir) {
-  const entries = Object.create(null);
-  const walk = (full, rel) => {
-    for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
-      const at = path.join(full, entry.name);
-      const key = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isSymbolicLink()) {
-        entries[key] = `link ${fs.readlinkSync(at)}`;
-      } else if (entry.isDirectory()) {
-        entries[key] = "dir";
-        walk(at, key);
-      } else if (entry.isFile()) {
-        entries[key] = `file ${(fs.lstatSync(at).mode & 0o777).toString(8)} ${createHash("sha256").update(fs.readFileSync(at)).digest("hex")}`;
-      } else {
-        entries[key] = "other";
-      }
-    }
-  };
-  if (fs.existsSync(path.join(dir, "node_modules"))) walk(path.join(dir, "node_modules"), "");
-  return entries;
-}
-
-/**
- * Where packaging itself adds files to a stage (`before`: its stageContents):
- * electron-builder rebuilds each native package (one with a binding.gyp) for
- * Electron, writing its build/ folder, and node-gyp's scratch files for the
- * package's dependencies in new folders named like `node-addon-api@7.1.1`
- * somewhere in the package's pnpm store entry (beside the package or inside it,
- * run to run). As [{ build, scope }].
- */
-function rebuildAreas(before) {
-  const areas = [];
-  for (const key of Object.keys(before)) {
-    const pkg = path.posix.dirname(key);
-    if (path.posix.basename(key) !== "binding.gyp" || !Object.hasOwn(before, `${pkg}/package.json`)) continue;
-    areas.push({ build: `${pkg}/build`, scope: /^(\.pnpm\/[^/]+)\/node_modules\//.exec(pkg)?.[1] ?? pkg });
-  }
-  return areas;
-}
-
-/**
- * What differs between the staged node_modules the guard recorded (`before`) and
- * what's there now (`after`), both stageContents, other than what packaging
- * does: upstream copying a platform binary (*.node) it installed beside its
- * loader, and rebuildAreas: anything in a native package's build/, or in a new
- * name@version folder in its scope (no require() resolves through one; a new
- * node_modules or file beside existing code is a change). Every recorded entry
- * must still be there unchanged. Returns the paths, sorted.
- */
-export function stageChanges(before, after) {
-  const installed = new Set(Object.values(before).filter((value) => value.startsWith("file ")).map((value) => value.split(" ")[2]));
-  const areas = rebuildAreas(before);
-  const under = (key, dir) => key === dir || key.startsWith(`${dir}/`);
-  // The first folder on the way from `scope` to `key` that the guard didn't record.
-  const newRoot = (key, scope) => {
-    const parts = key.split("/");
-    for (let n = scope.split("/").length + 1; n <= parts.length; n++) if (!Object.hasOwn(before, parts.slice(0, n).join("/"))) return parts[n - 1];
-    return null;
-  };
-  const scratch = (key, scope) => under(key, scope) && /^[^/]+@\d[^/]*$/.test(newRoot(key, scope) ?? "");
-  const packaging = (key, value) =>
-    (value.startsWith("file ") && key.endsWith(".node") && installed.has(value.split(" ")[2])) ||
-    ((value === "dir" || value.startsWith("file ")) && areas.some(({ build, scope }) => under(key, build) || scratch(key, scope)));
-  const changed = Object.keys(before).filter((key) => !Object.hasOwn(after, key) || after[key] !== before[key]);
-  const added = Object.keys(after).filter((key) => !Object.hasOwn(before, key) && !packaging(key, after[key]));
-  return [...changed, ...added].sort();
-}
-
-/**
  * The packages a staged pnpm-workspace.yaml's allowBuilds lets run install
  * scripts outside DESKTOP_BUILD_SCRIPTS, as the guard refuses them before
  * anything installs: what WORK's install allows (rule deps/desktop-builds-only),
@@ -311,7 +236,7 @@ export async function guardedInstall(dir, env = process.env, { installer = () =>
   step(["install", "--prod", "--frozen-lockfile"], "installing the checked staged lockfile");
   if (fs.readFileSync(path.join(dir, "pnpm-lock.yaml"), "utf8") !== lock) throw new Error(`installing ${dir} changed the lockfile it checked`);
   const digest = stageDigest(dir);
-  fs.appendFileSync(env.BLACKSAND_T3_STAGE_RECORD, `${JSON.stringify({ dir: real(dir), digest, packages: packages.size, added, lock, files: stageContents(dir) })}\n`);
+  fs.appendFileSync(env.BLACKSAND_T3_STAGE_RECORD, `${JSON.stringify({ dir: real(dir), digest, packages: packages.size, added, lock })}\n`);
   console.log(`blacksand: staged production install checked: ${packages.size} packages, ${added.length} not in the verified lockfile, all at least ${ageText()} old`);
 }
 

@@ -1,23 +1,20 @@
-// Whether a tip may be built: the one check hourly self-update and a fresh
-// clone's verifyHead share. Trust comes from the history, never from HEAD: every
-// commit since a trusted one is taken by takeHistory, and the pin the tip builds,
-// over the one it rests on (pinBasis), passes the pin gates, which the package
-// supplies (PinGates): they ask upstream and the registries, so they can be
-// faked in tests and swapped for another package's.
+// Whether a tip may be built: the one check self-update and a fresh clone's
+// verifyHead share. Trust comes from main's first-parent history, never from
+// HEAD: every first-parent commit since a trusted one is taken by takeHistory,
+// verified against its first parent's .allowed_signers list, and the whole
+// history behind tip must descend from a single genesis root.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { REGULAR, catBatch, localGit, objectIds, out, type Git } from "./git.ts";
-import { layoutNames, layoutOf, packagePath, pinPath } from "./layout.ts";
-import { pinBasis, short, takeHistory, type TakenCommit } from "./history.ts";
-import { addedApprovals, validatePin, type Pin } from "./pin.ts";
+import { short, takeHistory, type TakenCommit } from "./history.ts";
 import { SIGNERS, listedKeys, type ListedKey } from "./signers.ts";
 import { compareWorktree, type WorkingTree } from "./worktree.ts";
 
-/** Why a tip isn't verified: "refused" for good, "held" until something ages or a clock is fixed, "skipped" until upstream or a registry answers. */
+/** Why a tip isn't verified: "refused" for good. */
 export interface Unverified {
-  result: "refused" | "held" | "skipped";
+  result: "refused";
   message: string;
 }
 
@@ -26,67 +23,21 @@ export interface Verified {
   message: string;
 }
 
-/** A move from pin `before` to `after` (both valid; `after` only forward of `before`), told as evaluator commit `short`'s. */
-export interface PinMove {
-  short: string;
-  before: Pin;
-  after: Pin;
-  /** The tip, whose owner-written files (lists, overrides) the gates read. */
-  at: string;
-  /** `file` (a path in the package, such as "lib/overrides.json") as `at` has it, trimmed; null when absent. */
-  read(file: string): string | null;
-}
-
-/** What a package checks before an evaluator's pin is built: each resolves to null (or `aged`) when it passes. */
-export interface PinGates {
-  /** The device tools `after` approves over `before`, against the releases it moves to. */
-  approvals(move: PinMove): Promise<Unverified | null>;
-  /** The dependencies the releases `after` moves to add over `before`'s; `aged` when one was admitted on its age. */
-  dependencies(move: PinMove): Promise<Unverified | { aged: boolean }>;
-  /** The provider CLI versions `after` moves to over `before`'s (the provider lane); `aged` when one was admitted on its age. */
-  providers(move: PinMove): Promise<Unverified | { aged: boolean }>;
-  /** Whether ages measured by this machine's clock can be taken (null when they can). */
-  clock(): Promise<Unverified | null>;
-}
-
 const FULL_CLONE = "make a full clone (git fetch --unshallow)";
 
-/** The layout of `rev` (any revision git takes, such as sha^), or null when it has none (layout.ts). */
-export function layoutAt(git: Git, rev: string) {
-  const ids = objectIds(git, layoutNames(rev));
-  return layoutOf(rev, (name) => ids?.get(name)?.type ?? null);
-}
-
-/** The valid pin at `rev`, in its own layout, or null (a symlink, or any file but a regular one, isn't one; a commit with no layout has none). */
-function pinAt(git: Git, rev: string): Pin | null {
-  const layout = layoutAt(git, rev);
-  if (layout === null) return null;
-  const name = `${rev}:${pinPath(layout)}`;
-  if (objectIds(git, [name])?.get(name)?.mode !== REGULAR) return null;
-  const text = out(git, ["show", name]);
-  if (text === null) return null;
-  try {
-    return validatePin(JSON.parse(text));
-  } catch {
-    return null;
-  }
-}
-
-/** A history every commit of which was taken, and what the tip's pin rests on. */
+/** A first-parent history every commit of which was taken. */
 export interface TakenHistory {
   result: "verified";
   commits: TakenCommit[];
-  /** The commit the tip's pin rests on, and the evaluator commits along the first-parent line since (pinBasis). */
-  trusted: string;
-  bot: string[];
 }
 
 /**
- * Whether every commit behind `tip` may be taken, with no pin gate asked: what
- * a commit's signatures and the evaluator's bounds decide. A shallow clone is
- * refused (what it lacks can't be checked). From `start` (a commit whose pin is
- * trusted here) when it's on tip's first-parent chain, else from the chain's
- * first commit, every commit since is taken by takeHistory.
+ * Whether every first-parent commit behind `tip` may be taken. A shallow clone
+ * is refused (what it lacks can't be checked), and the history behind `tip`
+ * must have a single genesis root (no merged unrelated history). From `start`
+ * (a commit already verified here) when it's on tip's first-parent chain, else
+ * from the chain's first commit, every first-parent commit since is taken by
+ * takeHistory.
  */
 export function checkHistory(git: Git, { tip, start }: { tip: string; start: string | null }): Unverified | TakenHistory {
   if (out(git, ["rev-parse", "--is-shallow-repository"]) !== "false") {
@@ -94,51 +45,21 @@ export function checkHistory(git: Git, { tip, start }: { tip: string; start: str
   }
   const chain = (out(git, ["rev-list", "--first-parent", "--reverse", tip]) ?? "").split("\n").filter(Boolean);
   if (chain.at(-1) !== tip) return { result: "refused", message: `this clone's history behind ${short(tip)} can't be read; ${FULL_CLONE}` };
+  const roots = (out(git, ["rev-list", "--max-parents=0", tip]) ?? "").split("\n").filter(Boolean);
+  if (roots.length !== 1 || roots[0] !== chain[0]) {
+    return { result: "refused", message: `history behind ${short(tip)} has ${roots.length} root commit(s) (${roots.map(short).join(", ") || "none"}), not only ${short(chain[0] ?? "")}` };
+  }
   const from = start === null ? 0 : Math.max(0, chain.indexOf(start));
   const taken = takeHistory(git, from ? [tip, `^${chain[from]}`] : [tip], { root: from ? null : (chain[0] ?? null) });
   if ("problem" in taken) return { result: "refused", message: taken.problem };
-  return { result: "verified", commits: taken.commits, ...pinBasis(chain.slice(from), new Map(taken.commits.map((commit) => [commit.sha, commit]))) };
+  return { result: "verified", commits: taken.commits };
 }
 
-/**
- * Whether `tip` may be built: its history taken (checkHistory), then the pin tip
- * builds, over the one it rests on, through the gates: each evaluator commit
- * that approves a device tool, against the release it moves to, and the
- * dependencies once, from the trusted pin to the built one; then, if any
- * admission rested on an age, the clock.
- */
-export async function checkTip(git: Git, { tip, start, gates }: { tip: string; start: string | null; gates: PinGates }): Promise<Unverified | (Verified & { commits: TakenCommit[] })> {
+/** Whether `tip` may be built: its first-parent history verified from `start` (or root). */
+export function checkTip(git: Git, { tip, start }: { tip: string; start: string | null }): Unverified | (Verified & { commits: TakenCommit[] }) {
   const taken = checkHistory(git, { tip, start });
   if (!("commits" in taken)) return taken;
-  const { trusted, bot } = taken;
-  const last = bot.at(-1);
-  if (last !== undefined) {
-    // takeHistory took only evaluator commits that follow and leave valid pins, in an unchanged layout, and only
-    // commits with one layout; a history where that doesn't hold here is refused, not a crash.
-    const unreadable = (sha: string): Unverified => ({ result: "refused", message: `evaluator commit ${short(sha)} moves between pins that can't be read` });
-    const tipLayout = layoutAt(git, tip);
-    if (tipLayout === null) return unreadable(last);
-    const read = (file: string) => out(git, ["show", `${tip}:${packagePath(tipLayout, file)}`]);
-    let aged = false;
-    for (const sha of bot) {
-      const [before, after] = [pinAt(git, `${sha}^`), pinAt(git, sha)];
-      if (!before || !after) return unreadable(sha);
-      if (!addedApprovals(before, after).size) continue;
-      const problem = await gates.approvals({ short: short(sha), before, after, at: tip, read });
-      if (problem) return problem;
-      aged = true;
-    }
-    // The pin tip builds is the last evaluator commit's: nothing on the chain after it sets one.
-    const [base, built] = [pinAt(git, trusted), pinAt(git, tip)];
-    if (!base || !built) return unreadable(last);
-    const dependencies = await gates.dependencies({ short: short(last), before: base, after: built, at: tip, read });
-    if ("result" in dependencies) return dependencies;
-    const providers = await gates.providers({ short: short(last), before: base, after: built, at: tip, read });
-    if ("result" in providers) return providers;
-    const late = aged || dependencies.aged || providers.aged ? await gates.clock() : null;
-    if (late) return late;
-  }
-  return { result: "verified", message: `${short(tip)} verified here${bot.length ? ` (${bot.length} evaluator commit(s) since ${short(trusted)})` : ""}`, commits: taken.commits };
+  return { result: "verified", message: `${short(tip)} verified here`, commits: taken.commits };
 }
 
 /** Where a clone keeps the last HEAD verified in it, and when: in its git directory, so a fresh clone starts without one. */
@@ -174,12 +95,12 @@ export function writeVerified(git: Git, record: string, head: string, now: numbe
  * clone's first commit. A HEAD that passes is recorded with the time (`now`, by
  * this machine's clock), so it's checked once.
  */
-export async function verifyHead({ repo, gates, now, record = RECORD, git = localGit(repo) }: { repo: string; gates: PinGates; now: number; record?: string; git?: Git }): Promise<Unverified | Verified> {
+export function verifyHead({ repo, now, record = RECORD, git = localGit(repo) }: { repo: string; now: number; record?: string; git?: Git }): Unverified | Verified {
   const head = out(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
   if (!head) return { result: "refused", message: "this clone has no commit" };
   const recorded = verifiedHere(git, record, now);
   if (recorded === head) return { result: "verified", message: `${short(head)} was verified here` };
-  const verdict = await checkTip(git, { tip: head, start: recorded, gates });
+  const verdict = checkTip(git, { tip: head, start: recorded });
   if (out(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) !== head) {
     return { result: "refused", message: `HEAD moved while ${short(head)} was checked` };
   }
@@ -205,7 +126,7 @@ export interface Anchor {
 export interface HeadCheck {
   /** The commit checked, or null when there's none. */
   head: string | null;
-  /** Its history, judged by signatures and the evaluator's bounds alone (checkHistory). */
+  /** Its first-parent history, judged by signatures alone (checkHistory). */
   history: Unverified | TakenHistory;
   /** The working tree, file by file, against that commit's tree (compareWorktree). */
   tree: WorkingTree;
@@ -228,15 +149,11 @@ export function anchorOf(git: Git, head: string): Anchor {
 }
 
 /**
- * Whether the clone at `git` runs signed code: HEAD's history taken from its
- * first commit (judged by its own list), every time, recording nothing, and the working tree
- * compared with that commit's tree, file by file. HEAD is read again at the end:
- * a checkout while this ran is refused, never reported as the commit it left.
- * What `blacksand verify` reports. A record is a shortcut the clone's own user
- * can write, which a read-only check doesn't take on trust. The pin gates
- * aren't asked: the evaluator can only change pin.json, which decides what the
- * t3 package builds, not the code that runs here, and `blacksand t3 update`
- * gates it before building.
+ * Whether the clone at `git` runs signed code: HEAD's first-parent history
+ * taken from its first commit (judged by its own list), every time, recording
+ * nothing, and the working tree compared with that commit's tree, file by file.
+ * HEAD is read again at the end: a checkout while this ran is refused, never
+ * reported as the commit it left.
  */
 export function checkHead(git: Git): HeadCheck {
   const head = out(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);

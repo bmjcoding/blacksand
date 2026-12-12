@@ -1,9 +1,9 @@
 // The key and incident playbooks (tooling/blacksand-t3/docs/security/keys-and-incidents.md)
 // keep the order of steps that matters: a key is enrolled before it signs
 // anything pushed, every signer-list change gets a signed tag, a replacement
-// push key is set up on a clean publisher before the repair push, an evaluator
-// key lives in the one active publisher's store, and the recovery drill judges
-// Blacksand's check and GitHub's rules separately.
+// push key is set up on a clean publisher before the repair push, two-key
+// custody separates PR branch signing from main landings, and the recovery
+// drill judges Blacksand's check and GitHub's rules separately.
 
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -40,7 +40,6 @@ test("a stolen key's repair is pushed from a clean publisher whose key is the on
   before(stolen, /\*\*Stop the pushes\.\*\* .*remove the write\s+deploy key/, /\*\*Make a clean publisher\.\*\*/, "the old push key goes first");
   before(stolen, /\*\*Make a clean publisher\.\*\*/, /\*\*Repair `main`\*\*/, "the replacement push key is in place before the repair push");
   assert.match(stolen, /check-github\.ts --repo <owner>\/<repo> --id <id> --push-key/);
-  // The replacement key is enrolled before any push; a rewind goes through the guarded repair, with a signed tag, and the rules are read back.
   before(stolen, /enroll it on the\s+GitHub account as a signing key before anything is pushed/, /\*\*Repair `main`\*\*/, "the replacement key is enrolled first");
   assert.match(stolen, /push-main\.ts --repair --expect-remote <main as it is now> --last-good\s+<SHA> --tag <repair tag>/);
   assert.match(stolen, /restore the ruleset\s+at once, and read every ruleset back with `check-github\.ts`/);
@@ -48,36 +47,30 @@ test("a stolen key's repair is pushed from a clean publisher whose key is the on
   assert.match(stolen, /remove the stolen key, so GitHub refuses what it signs too/);
 });
 
-test("an evaluator key is rotated in the one active publisher's store, with the other checked empty", () => {
-  const leaked = section("The evaluator key leaked");
-  assert.match(leaked, /There is one pin publisher at a time/);
-  assert.match(leaked, /\*\*that publisher's\s+store only\*\*/);
-  assert.match(leaked, /Check the other store holds no evaluator key/);
-  assert.match(leaked, /maintainer-signed commit[\s\S]*?signed tag[\s\S]*?push-main\.ts --tag/);
-  assert.doesNotMatch(leaked, /^1\. Generate a new key pair .*replace the `BLACKSAND_EVALUATOR_SIGNING_KEY` secret/m, "not straight to the Actions secret");
-});
-
 test("the recovery drill judges Blacksand's check and GitHub's rules separately", () => {
   const drill = section("The recovery drill");
-  assert.match(drill, /\*\*Blacksand's check\*\*[\s\S]*?a commit by the replaced key after it is refused, even though it's signed/);
+  assert.match(drill, /\*\*Blacksand's check\*\*[\s\S]*?a commit by the replaced key after it is refused, even\s+though it's signed/);
   assert.match(drill, /\*\*GitHub's rules\*\*[\s\S]*?accepted until that key is removed from the account/);
   assert.match(drill, /its own deploy key, never the real push key/);
   assert.match(drill, /including a valid `pin\.json`/);
 });
 
-test("the push gate's page says what GitHub's signature rule does and doesn't check, and how independent CI detection is", () => {
+test("the push gate's page documents land-pr.ts, push-main.ts, two-key custody, and GitHub's signature rule limits", () => {
+  assert.match(DOC, /Two-key custody between branches and `main`/);
   const gate = section("Before every push to `main`");
+  assert.match(gate, /land-pr\.ts/);
   assert.match(gate, /--url git@github\.com:<owner>\/<repo>\.git/);
-  assert.match(gate, /The first push is `--launch`/);
-  assert.match(gate, /knows nothing of `\.allowed_signers`, of which keys are\s+maintainer, recovery or evaluator, or of tag signatures, and a commit it verified once can stay\s+verified after its key is removed/);
-  assert.match(gate, /only as independent\s+as the reviewed `ci\.yml`/);
+  assert.match(gate, /--first-parent/);
+  assert.match(gate, /knows nothing of `\.allowed_signers`, of which keys are\s+maintainer, recovery, or day-to-day PR keys, or of tag signatures, and a commit it verified\s+once can stay verified after its key is removed/);
 });
 
-test("CONTRIBUTING lands a pull request against its tested base and head, merge commits included", () => {
+test("CONTRIBUTING documents Option A local PR landings with pinned SHAs, two-key custody, and evil-merge check", () => {
   const guide = fs.readFileSync(new URL("../CONTRIBUTING.md", import.meta.url), "utf8");
   assert.match(guide, /both recorded as SHAs, never a branch that can move/);
-  assert.match(guide, /a branch with merge commits \(whose conflict resolutions `git range-diff` doesn't show\) is\s+compared against the integration tree CI tested: the pull request's merge commit\s+\(`refs\/pull\/<n>\/merge` at the tested SHA\), with `git diff --exit-code <that commit> HEAD`/);
-  assert.match(guide, /if `main` moved since the test, they land on the new `main`, run the test tiers again on\s+the result, and only then push/);
-  assert.match(guide, /with `--repo <clone>` when the\s+pull request's objects are in another clone/);
-  assert.doesNotMatch(guide, /git range-diff <base>\.\.<your head commit>/, "range-diff alone isn't the comparison");
+  assert.match(guide, /scripts\/land-pr\.ts/);
+  assert.match(guide, /git merge --no-ff --no-commit <head>/);
+  assert.match(guide, /git diff --exit-code <head> HEAD/);
+  assert.match(guide, /if `main` moved since the test, the maintainer lands on the new `main`,\s+runs the test tiers again on the result, and only then pushes/);
+  assert.match(guide, /with `--repo <clone>` when the pull request's objects are in another\s+clone/);
+  assert.match(guide, /Never sign branch or PR commits with a\s+hardware key listed in `\.allowed_signers`/);
 });

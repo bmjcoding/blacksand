@@ -29,7 +29,7 @@ export const MIRROR = path.join(DATA, "upstream");
 export const WORK = path.join(DATA, "work");
 /** The finished, unsigned app the build hands over for signing and install. */
 export const OUT = path.join(DATA, "out");
-export const STATE = IS_BUILDER ? path.join(BUILDER_HOME, "state") : path.join(ROOT, "state");
+export const STATE = IS_BUILDER ? path.join(BUILDER_HOME, "state") : (process.env.BLACKSAND_T3_STATE ?? path.join(ROOT, "state"));
 
 /** The build account's tools and shared tools outside the owner's home. */
 export function builderPath() {
@@ -86,6 +86,8 @@ export function makeState() {
 export function log(message) {
   const line = `[blacksand-t3 ${new Date().toISOString()}] ${message}`;
   console.log(line);
+  // Don't pollute the clone's live log during unit tests unless explicitly redirected.
+  if (process.env.NODE_TEST_CONTEXT && !process.env.BLACKSAND_T3_STATE) return;
   // Owner-only: commands and their errors end up here.
   makeState();
   fs.appendFileSync(path.join(STATE, "blacksand-t3.log"), line + "\n", { mode: 0o600 });

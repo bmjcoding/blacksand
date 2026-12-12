@@ -23,7 +23,7 @@ after(cleanup);
 
 const PIN_FILE = "tooling/blacksand-t3/pin.json";
 const TAG = (build: number) => `v0.1.12-nightly.20261122.${build}`;
-const pin = (build: number, sha: string) => `${JSON.stringify({ version: 1, channels: { nightly: { ref: TAG(build), sha, evaluatedAt: "2026-11-22T00:00:00.000Z", leftOut: [] } }, deviceTools: [] }, null, 2)}\n`;
+const pin = (build: number, sha: string) => `${JSON.stringify({ version: 1, channels: { nightly: { ref: TAG(build), sha, evaluatedAt: "2026-11-22T00:00:00.000Z", leftOut: [] } } }, null, 2)}\n`;
 
 /** A pin check that must never be reached, and one that records each call. */
 const inert: PinCheck = async () => assert.fail("the online pin check ran after an offline check failed");
@@ -87,6 +87,24 @@ test("an unsigned commit, or one by a key the list doesn't have, fails the signa
   const h = genesis();
   h.repo.commit({ "a.txt": "1\n" }, key(h.dir, "stranger"), "stranger");
   assert.match((await h.check()).checks.find((c) => c.id === "history/signatures")?.text ?? "", /isn't signed by a key in \.allowed_signers/);
+});
+
+test("Option A: a PR branch signed by a day-to-day key passes when merged via a maintainer-signed --no-ff merge commit", async () => {
+  const g = genesis();
+  const dayKey = key(g.dir, "onepassword");
+  git(g.repo.dir, ["checkout", "-q", "-b", "feat/pr"]);
+  g.repo.commit({ "pr.txt": "from pr\n" }, dayKey, "PR commit signed by day-to-day key");
+  git(g.repo.dir, ["checkout", "-q", "main"]);
+  git(g.repo.dir, ["-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", `user.signingkey=${g.maintainer.private}`, "merge", "-q", "--no-ff", "-S", "-m", "Merge PR", "feat/pr"]);
+  const report = await g.check();
+  assert.equal(report.result, "passed", JSON.stringify(report.checks));
+
+  // If the merge commit itself is signed by the day-to-day key (not in .allowed_signers), it fails.
+  git(g.repo.dir, ["checkout", "-q", "-b", "feat/pr2"]);
+  g.repo.commit({ "pr2.txt": "from pr2\n" }, dayKey, "PR2 commit");
+  git(g.repo.dir, ["checkout", "-q", "main"]);
+  git(g.repo.dir, ["-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", `user.signingkey=${dayKey.private}`, "merge", "-q", "--no-ff", "-S", "-m", "Bad merge", "feat/pr2"]);
+  assert.deepEqual(g.failing(await g.check()), ["history/signatures"]);
 });
 
 test("the recovery key rotates a lost maintainer key: the rotation passes, and the old key signs nothing after it", async () => {

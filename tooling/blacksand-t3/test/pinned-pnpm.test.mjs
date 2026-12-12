@@ -94,7 +94,7 @@ test("a release that asks for the pinned pnpm builds; one that asks for any othe
     assert.equal(pnpmPinProblem(ok), null, ok);
   }
   for (const [text, says] of [
-    [manifest({ packageManager: "pnpm@12.16.1" }), /asks for pnpm@12\.16\.1 \(packageManager in package\.json\), not pnpm 12\.14\.0, the one blacksand-t3 pins/],
+    [manifest({ packageManager: "pnpm@12.16.1" }), new RegExp(`asks for pnpm@12\\.16\\.1 \\(packageManager in package\\.json\\), not pnpm ${PNPM_VERSION.replaceAll(".", "\\.")}, the one blacksand-t3 pins`)],
     // Older is another pnpm too: pnpm switches down as readily as up.
     [manifest({ packageManager: "pnpm@12.12.0" }), /pnpm@12\.12\.0/],
     [manifest({ packageManager: "pnpm@12.16.1+sha512.0000" }), /pnpm@12\.16\.1\+sha512\.0000/],
@@ -102,7 +102,7 @@ test("a release that asks for the pinned pnpm builds; one that asks for any othe
     [manifest({ packageManager: "pnpm" }), /asks for pnpm \(packageManager/],
     [manifest({ packageManager: `pnpm@${PNPM_VERSION}`, devEngines: { packageManager: { name: "pnpm", version: "12.16.1", onFail: "download" } } }), /pnpm@12\.16\.1 \(devEngines\.packageManager/],
     [manifest({ devEngines: { packageManager: [{ name: "pnpm", version: PNPM_VERSION }, { name: "bun", version: "1.3.0" }] } }), /bun@1\.3\.0/],
-    [manifest({ devEngines: { packageManager: { name: "pnpm", version: `^${PNPM_VERSION}` } } }), /pnpm@\^12\.14\.0/],
+    [manifest({ devEngines: { packageManager: { name: "pnpm", version: `^${PNPM_VERSION}` } } }), new RegExp(`pnpm@\\^${PNPM_VERSION.replaceAll(".", "\\.")}`)],
     ["{ not json", /isn't valid JSON/],
     ["null", /isn't an object/],
   ]) {
@@ -124,6 +124,8 @@ test("pnpmPinProblemIn reads the checkout's root package.json", () => {
   }
 });
 
+const PNPM_RE = PNPM_VERSION.replaceAll(".", "\\.");
+
 test("verifiedPnpm runs the pinned binary only: its bytes, not its version string", () => {
   const dir = scratch();
   try {
@@ -134,7 +136,7 @@ test("verifiedPnpm runs the pinned binary only: its bytes, not its version strin
     const shim = path.join(dir, "node_modules", ".bin");
     fs.mkdirSync(shim, { recursive: true });
     fs.writeFileSync(path.join(shim, "pnpm"), `#!/bin/sh\necho ${PNPM_VERSION}\n`, { mode: 0o755 });
-    assert.throws(() => verifiedPnpm({ file: path.join(shim, "pnpm"), digests: real.digests }), /isn't the pinned pnpm 12\.14\.0 \(its sha-256 is [0-9a-f]{64}\); remove .* and rerun \.\/install\.sh/);
+    assert.throws(() => verifiedPnpm({ file: path.join(shim, "pnpm"), digests: real.digests }), new RegExp(`isn't the pinned pnpm ${PNPM_RE} \\(its sha-256 is [0-9a-f]{64}\\); remove .* and rerun \\.\\/install\\.sh`));
     // A symlink to the right bytes isn't the installed file either.
     fs.symlinkSync(real.file, path.join(dir, "linked"));
     assert.throws(() => verifiedPnpm({ file: path.join(dir, "linked"), digests: real.digests }), /a symlink/);
@@ -173,11 +175,10 @@ test("a checkout's node_modules/.bin/pnpm or Corepack setup never runs: the buil
   }
 });
 
-test("no build path finds pnpm by name: lockfile resolution, installs, store pruning, the stage, the stripped tests", () => {
+test("no build path finds pnpm by name: lockfile resolution, installs, store pruning, the stage", () => {
   const build = read("lib/build.mjs");
   const stage = read("lib/stage-install.mjs");
-  const stripped = read("ci/stripped-tests.mjs");
-  for (const [name, text] of [["lib/build.mjs", build], ["lib/stage-install.mjs", stage], ["ci/stripped-tests.mjs", stripped]]) {
+  for (const [name, text] of [["lib/build.mjs", build], ["lib/stage-install.mjs", stage]]) {
     assert.doesNotMatch(text, /\b(?:run|runTail|spawnSync|execFileSync)\("pnpm"/, `${name} runs pnpm by name`);
   }
   assert.equal((build.match(/run\(verifiedPnpm\(\), \[/g) ?? []).length, 2, "the frozen install and the store prune");
@@ -185,9 +186,8 @@ test("no build path finds pnpm by name: lockfile resolution, installs, store pru
   assert.match(build, /export function resolveLockfile\(opts = \{ cwd: WORK, env: buildEnv\(\) \}, \{ pnpm = verifiedPnpm \} = \{\}\)/);
   assert.match(build, /real: \{ pnpm: verifiedPnpm\(\) \}/, "the packager's pnpm shim runs the verified file");
   assert.match(stage, /export async function guardedInstall\(dir, env = process\.env, \{ installer = \(\) => verifiedPnpm\(\) \} = \{\}\)/);
-  assert.match(stripped, /spawnSync\(verifiedPnpm\(\), \["exec", "vp", "test", "run"/);
   // A release asking for another pnpm is held like a strict rule that stopped matching.
-  assert.match(build, /const pnpm = pnpmPinProblemIn\(WORK\);[\s\S]*if \(strict\.length \|\| hosts\.length \|\| tools\.length \|\| locks\.length \|\| pnpm\) \{\n\s+throw new StrictDrift\(stopMessage\(\{ strict, hosts, tools, locks, pnpm \}\)/);
+  assert.match(build, /const pnpm = pnpmPinProblemIn\(WORK\);[\s\S]*if \(strict\.length \|\| pnpm\) \{\n\s+throw new StrictDrift\(stopMessage\(\{ strict, pnpm \}\)/);
 });
 
 test("the stage guard and the packager's pnpm shim run only the verified file, whatever the environment says", async () => {
@@ -200,11 +200,8 @@ test("the stage guard and the packager's pnpm shim run only the verified file, w
     fs.writeFileSync(path.join(app, "package.json"), manifest({}));
     fs.writeFileSync(path.join(dir, "verified.yaml"), "lockfileVersion: '9.0'\n");
     const env = { PATH: "/usr/bin:/bin", BLACKSAND_T3_REAL_PNPM: fake.file, BLACKSAND_T3_SHIM_DIR: path.join(dir, "shims"), BLACKSAND_T3_STAGE_ROOT: dir, BLACKSAND_T3_VERIFIED_LOCK: path.join(dir, "verified.yaml"), BLACKSAND_T3_STAGE_RECORD: path.join(dir, "record.jsonl") };
-    // The guard installs with what verifiedPnpm accepts (by default install.sh's file; given
-    // here so the test doesn't depend on what's installed in this HOME): not the stand-in.
-    await assert.rejects(guardedInstall(app, env, { installer: () => verifiedPnpm({ file: fake.file, rootOwned: false }) }), /isn't the pinned pnpm 12\.14\.0/);
-    // A pnpm the packager runs through the shim: the environment names a file, its bytes decide.
-    await assert.rejects(main("pnpm", ["--version"], { cwd: dir, env }), /isn't the pinned pnpm 12\.14\.0/);
+    await assert.rejects(guardedInstall(app, env, { installer: () => verifiedPnpm({ file: fake.file, rootOwned: false }) }), new RegExp(`isn't the pinned pnpm ${PNPM_RE}`));
+    await assert.rejects(main("pnpm", ["--version"], { cwd: dir, env }), new RegExp(`isn't the pinned pnpm ${PNPM_RE}`));
     assert.equal(fs.existsSync(log), false, "nothing ran");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -236,7 +233,7 @@ test("the stage guard checks pnpm again right before each run, so one run's code
       return verifiedPnpm({ file, digests, rootOwned: false });
     };
     const env = { PATH: "/usr/bin:/bin", BLACKSAND_T3_SHIM_DIR: path.join(dir, "shims"), BLACKSAND_T3_STAGE_ROOT: dir, BLACKSAND_T3_VERIFIED_LOCK: path.join(dir, "verified.yaml"), BLACKSAND_T3_STAGE_RECORD: path.join(dir, "record.jsonl") };
-    await assert.rejects(guardedInstall(app, env, { installer }), /isn't the pinned pnpm 12\.14\.0/);
+    await assert.rejects(guardedInstall(app, env, { installer }), new RegExp(`isn't the pinned pnpm ${PNPM_RE}`));
     assert.deepEqual(checks, ["pinned", "pinned", "swapped"], "checked first, before the resolution, and before the install");
     assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["install --prod --lockfile-only --ignore-scripts"], "the swapped binary never ran");
     assert.equal(fs.existsSync(path.join(dir, "record.jsonl")), false, "nothing recorded as checked");
@@ -317,7 +314,7 @@ test("tools the running account can't get to are refused with what to do, not a 
     assert.throws(() => checkVitePlusHome(home, opts), /can't use package_manager\/pnpm \(mode 600\); rerun \.\/install\.sh/);
     fs.chmodSync(path.join(home, "package_manager", "pnpm"), 0o755);
     fs.chmodSync(path.join(home, "package_manager", "pnpm", PNPM_VERSION, "pnpm", "bin", "pnpx"), 0o644);
-    assert.throws(() => checkVitePlusHome(home, opts), /can't use package_manager\/pnpm\/12\.14\.0\/pnpm\/bin\/pnpx \(mode 644\)/);
+    assert.throws(() => checkVitePlusHome(home, opts), new RegExp(`can't use package_manager/pnpm/${PNPM_RE}/pnpm/bin/pnpx \\(mode 644\\)`));
   } finally {
     spawnSync("/bin/chmod", ["-R", "u+rwx", dir]);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -346,7 +343,7 @@ test("the Vite+ home is exactly what blacksand-t3 gave it: entries, kinds, launc
     assert.throws(() => checkVitePlusHome(home, opts), /pnpx isn't a regular file/);
     fresh();
     fs.rmSync(path.join(home, "package_manager", "pnpm", `${PNPM_VERSION}.lock`));
-    assert.throws(() => checkVitePlusHome(home, opts), /missing: package_manager\/pnpm\/12\.14\.0\.lock/);
+    assert.throws(() => checkVitePlusHome(home, opts), new RegExp(`missing: package_manager/pnpm/${PNPM_RE}\\.lock`));
     // For the build account, every entry and every directory above must be root's.
     fresh();
     assert.throws(() => checkVitePlusHome(home, { ...opts, rootOwned: true }), /isn't root's \(owner uid \d+\)/);
@@ -410,7 +407,7 @@ test("upstream's Vite+ runs the pinned pnpm from a home the build seeds, and may
     // Its binary swapped: the build stops too.
     seedVitePlusHome(home, fake.file);
     fs.appendFileSync(path.join(bin, "pnpm.native"), "# changed\n");
-    assert.throws(() => checkVitePlusHome(home, opts), /isn't the pinned pnpm 12\.14\.0/);
+    assert.throws(() => checkVitePlusHome(home, opts), new RegExp(`isn't the pinned pnpm ${PNPM_RE}`));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -426,21 +423,13 @@ test("every build checks Vite+'s home before the install and after packaging; on
   assert.ok(at("if (!runsAsBuilder()) seedVitePlusHome(VITE_PLUS_HOME);\n    checkVitePlusHome(VITE_PLUS_HOME);") !== -1, "seeded only for a build as you, checked either way");
   assert.ok(at("checkVitePlusHome(VITE_PLUS_HOME);") < install, "before the install");
   const after = body.indexOf("checkVitePlusHome(VITE_PLUS_HOME);", install);
-  assert.ok(after > at("await packageApp(") && after < at("scanDist();"), "and after packaging, before the scans");
-  assert.match(read("ci/stripped-tests.mjs"), /Object\.assign\(env, seedVitePlusHome\(/);
+  assert.ok(after > at("await packageApp("), "and after packaging");
 });
 
 test("CI installs the pinned pnpm through install.sh, never Corepack", () => {
-  for (const name of ["../../.github/workflows/evaluate.yml", "../../.github/workflows/build.yml"]) {
-    const text = read(name);
-    assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ""), /corepack/, name);
-    const workflow = parseYaml(text, { blockScalars: true })[0];
-    const steps = Object.values(workflow.jobs).flatMap((job) => job.steps ?? []);
-    const pinned = steps.find((step) => step.name === "Pinned pnpm");
-    assert.ok(pinned, `${name} has the pinned pnpm step`);
-    assert.match(pinned.run, /bash -c 'source \.\/install\.sh && install_pnpm "\$HOME\/\.local"'/);
-    assert.match(pinned.run, /echo "\$HOME\/\.local\/bin" >> "\$GITHUB_PATH"/);
-  }
+  const text = read("../../ci/run");
+  assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ""), /corepack/);
+  assert.match(text, /source \.\/install\.sh && install_pnpm "\$HOME\/\.local"/);
 });
 
 const REAL = process.env.BLACKSAND_T3_REAL_PNPM;

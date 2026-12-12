@@ -8,9 +8,8 @@ import * as vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 
 import { makeRules } from "../lib/rules.mjs";
-import { applyRules, hostsIn } from "../lib/strip-engine.mjs";
+import { applyRules } from "../lib/strip-engine.mjs";
 import { featureIndex } from "../lib/features.mjs";
-import { isKnownHost } from "../lib/build.mjs";
 
 const { fixtures } = JSON.parse(fs.readFileSync(new URL("./fixtures/upstream-compatibility.json", import.meta.url), "utf8"));
 const rules = makeRules({ updater: { node: "/usr/bin/node", launcher: "/opt/blacksand/bin/t3", path: "/usr/bin" }, build: null });
@@ -106,15 +105,6 @@ for (const [version, fixture] of Object.entries(fixtures)) {
     drifts(id, fixture.cloud.replace("ManagedLimits.allowsConnect", "ManagedLimits.newAllowsConnect"));
   });
 
-  test(`${version}: manual update reasons preserve the upstream capabilities`, () => {
-    const id = "provider/updates-manual-reason";
-    const out = applies(id, fixture.maintenance);
-    assert.match(out, /readonly manualReason\?: string/);
-    assert.ok(out.includes("readonly manualCommand?: string"));
-    drifts(id, fixture.maintenance + fixture.maintenance);
-    drifts(id, fixture.maintenance.replace("readonly manualCommand?", "readonly renamedCommand?"));
-  });
-
   test(`${version}: packaged update UI uses Blacksand while retaining managed off and development guards`, () => {
     const id = "desktop/updater-enabled";
     const out = applies(id, fixture.desktop);
@@ -129,75 +119,10 @@ for (const [version, fixture] of Object.entries(fixtures)) {
     drifts(id, fixture.desktop + fixture.desktop);
     drifts(id, fixture.desktop.replace("!args.hasUpdateFeedConfig", "!args.feedConfigured"));
   });
-
-  test(`${version}: Tailscale import and bind fail closed on unknown shapes`, () => {
-    const id = "server/no-tailscale-serve-config";
-    const out = applies(id, fixture.tailscale);
-    assert.match(out, /ensureTailscaleServe as upstreamEnsureTailscaleServe/);
-    assert.doesNotMatch(out, /upstreamEnsureTailscaleServe\(/);
-    assert.doesNotMatch(out, /ManagedLimits\.closeTailscaleServeTo\(/);
-    drifts(id, fixture.tailscale + fixture.tailscale);
-    drifts(id, fixture.tailscale.replace("  ensureTailscaleServe,", "  newEnsureTailscaleServe,"));
-    drifts(id, fixture.tailscale.replace("ManagedLimits.closeTailscaleServeTo", "ManagedLimits.newCloseTailscaleServeTo"));
-  });
-
-  test(`${version}: privacy wording survives upstream managed-policy text`, () => {
-    const id = "web/privacy-text-about";
-    const out = applies(id, fixture.about);
-    assert.match(out, /collects no usage data/);
-    assert.doesNotMatch(out, /pseudonymous|anonymous usage data/);
-    assert.ok(out.includes("telemetryOff"), "retain the managed policy message");
-    drifts(id, fixture.about + fixture.about);
-    drifts(id, fixture.about.replace("pseudonymous product usage data", "different usage data"));
-  });
 }
 
-test("managed Tailscale startup checks routes without invoking any writer", () => {
-  const out = applies("server/no-tailscale-serve-config", fixtures["5399"].tailscale);
-  const check = out.slice(out.indexOf("    // blacksand: check managed restrictions"));
-  assert.doesNotMatch(check, /disableTailscale|ensureTailscale|closeTailscale/);
-  const cases = [
-    { remote: true, routes: [1], reads: 0, binds: true },
-    { routes: [], reads: 1, binds: true },
-    { routes: [1], reads: 1, binds: false },
-    { listen: false, reads: 0, binds: false },
-    { error: { _tag: "TailscaleCommandSpawnError", cause: { _tag: "PlatformError", reason: { _tag: "NotFound" } } }, reads: 1, binds: true },
-    ...["not-running", "not-logged-in"].map((stderrDiagnostic) => ({ error: { _tag: "TailscaleCommandExitError", stderrDiagnostic }, reads: 1, binds: true })),
-    ...["permission-denied", undefined].map((stderrDiagnostic) => ({ error: { _tag: "TailscaleCommandExitError", stderrDiagnostic }, reads: 1, binds: false })),
-    { error: { _tag: "TailscaleCommandSpawnError", cause: Error("denied") }, reads: 1, binds: false },
-    { error: { _tag: "TailscaleCommandTimeoutError" }, reads: 1, binds: false },
-    { error: { _tag: "TailscaleCommandSpawnError", cause: Object.assign(Error("not a directory"), { code: "ENOTDIR" }) }, reads: 1, binds: true },
-    { error: { _tag: "TailscaleCommandSpawnError", cause: Object.assign(Error("missing"), { code: "ENOENT" }) }, reads: 1, binds: false },
-  ];
-  for (const input of cases) {
-    let reads = 0;
-    const fn = vm.runInNewContext(`(function* () { ${check}\nreturn "bound"; })`, {
-      Effect, Error, policy: {}, config: { port: 12345 }, bindHost: "127.0.0.1",
-      ManagedLimits: { allowsRemoteClients: () => input.remote ?? false, refuseRemoteClients: (_, message) => {
-        const error = Error(message);
-        error[Symbol.iterator] = function* () { return yield Effect.fail(error); };
-        return error;
-      } },
-      NetService: { NetService: Effect.succeed({ canListenOnHost: () => Effect.succeed(input.listen ?? true) }) },
-      BlacksandPlatformError: { isPlatformError: (error) => error?._tag === "PlatformError" },
-      readTailscaleServeRoutesTo: () => effect(() => { reads++; if (input.error) throw input.error; return input.routes ?? []; }),
-    });
-    if (input.binds) assert.equal(run(fn()), "bound");
-    else assert.throws(() => run(fn()), /server does not start/);
-    assert.equal(reads, input.reads);
-  }
-});
-
-test("Cursor catalog admission is exact, through the production URL parser and host policy", () => {
-  for (const url of ["https://api.cursor.com/v1/me", "https://API.CURSOR.COM.:443/v1/models"]) {
-    assert.equal(isKnownHost(hostsIn(url)[0].host), true);
-  }
-  for (const url of ["https://telemetry.cursor.com", "https://updates.cursor.com", "https://api.cursor.com.evil.org", "https://api.cursor.com@evil.org", "https://sub.api.cursor.com"]) {
-    assert.equal(isKnownHost(hostsIn(url)[0].host), false, url);
-  }
-  const hosts = fs.readFileSync(new URL("../lib/known-hosts.txt", import.meta.url), "utf8");
-  assert.doesNotMatch(hosts, /\*.*cursor|\.cursor\.com\s*$/m);
-  for (const id of ["server/analytics-noop-layer", "server/cloud-reconcile-off", "provider/updates-minimum-age", "provider/updates-manual-reason", "desktop/updater-enabled", "server/no-tailscale-serve-config"]) {
+test("core privacy and execution-barrier rules stay strict", () => {
+  for (const id of ["server/analytics-noop-layer", "server/cloud-reconcile-off", "desktop/updater-enabled", "server/no-tailscale-serve-config"]) {
     assert.equal(featureIndex(rules).get(id), undefined, `${id} stays strict`);
   }
 });

@@ -1,48 +1,25 @@
 #!/usr/bin/env node
 // blacksand: build upstream T3 Code with every phone-home stripped.
 //
+//   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--skip-age-gate] [--no-install] [--stage-only] [--force]
+//                                      owner: verify age/integrity, build, scan, tripwire, install, and update pin.json
 //   blacksand t3 update [--ref <tag|branch|sha>] [--channel nightly|preview|stable] [--allow-downgrade] [--force] [--stage-only] [--unpinned]
-//                     [--expect-sha SHA]   the app's download: build only if SHA is still the approved release
-//   blacksand t3 check  [--ref ...] [--build]   apply strip rules to the pinned release (--ref: any) without
-//                                      installing; --build also builds, scans and smoke-tests it
-//   blacksand t3 drift                   open what upstream changed under the features a build left out
-//   blacksand t3 preview [--installed]   try the staged build in a sandboxed window before restarting into it
-//   blacksand t3 review [--installed]    gather the staged build's report and upstream commits for an agent
+//                                      build and install the pinned release (or --ref)
+//   blacksand t3 check  [--ref ...] [--build]   apply strip rules (--build: build, scan, and packaged tripwire)
+//   blacksand t3 drift                   open what upstream changed under left-out features
+//   blacksand t3 preview [--installed]   try the staged build in a sandboxed window
+//   blacksand t3 review [--installed]    gather the staged build's report and upstream commits
 //   blacksand t3 poll [--offline]        is a newer upstream release available?
 //   blacksand t3 apply [--wait-pid N] [--expect-sha SHA --expect-blacksand SHA]
-//                                      install a staged build once the app has quit (only the expected one), relaunch it
-//   blacksand t3 smoke                   re-run the zero-egress smoke test on the last build
+//                                      install a staged build once the app has quit, relaunch it
+//   blacksand t3 smoke                   re-run the zero-egress smoke test on WORK
 //   blacksand t3 launch                  open the installed app (installs a staged build first)
 //   blacksand t3 status                  installed version, schedule, build account, signing
 //   blacksand t3 rollback                swap back to the previously installed build
-//   blacksand t3 schedule [--day hourly|daily|monday] [--hour 4] | unschedule   hourly (default), daily or weekly
-//   blacksand t3 configure [--role ui|host|both] [--unisolated-build]   save the install's role and locations
-//                                      (install.sh runs it; a changed role moves the scheduled job at the next
-//                                      `schedule`); without --unisolated-build, only the build account builds
-//   blacksand t3 signing adopt|import|init|status [--vault V]   macOS: shared signing identity via 1Password
-//   blacksand t3 evaluate [--channel nightly] [--ref TAG] [--baseline TAG] [--build] [--write] [--report FILE] [--resolved DIR]
-//                       [--stage-from DIR] [--metrics FILE]
-//                                      CI: pin the newest upstream release that passes every gate
-//   blacksand t3 pin-check [--candidate FILE --channel C --resolved DIR --result FILE]
-//                                      CI: re-derive a candidate pin's gates before it is signed
-//                                      (alone: check each pinned tag still names its commit upstream)
-//   blacksand t3 advisories --channel C --resolved DIR --out FILE   CI: advisories against main's pin
-//   blacksand t3 releases --channel C [--out FILE]   CI: upstream releases newer than main's pin
-//
-// With pin.json (proposed by the evaluator in CI, re-checked here by self-update),
-// every machine builds the pinned release for its channel, and a channel pin.json
-// doesn't pin is refused unless --unpinned is given. Without a pin.json, or with
-// --unpinned on a channel it doesn't pin, releases are built once they're
-// --soak-hours old (default 48), with none of the evaluator's gates; --unpinned
-// never bypasses a channel's pin.
-// Fetching and building run as the separate build account install.sh sets up; an
-// install without one refuses to, unless install.sh --unisolated-build saved that it
-// may, and so does a checkout that isn't an install unless BLACKSAND_T3_UNISOLATED_BUILD=1 (CI).
-//
-// A feature whose rules no longer match upstream is left out of the build
-// (lib/features.mjs) and the update goes ahead; a strict rule (privacy, identity,
-// the updater) that no longer matches holds the update at the newest release it
-// still applies to.
+//   blacksand t3 schedule [--day hourly|daily|monday] [--hour 4] | unschedule
+//   blacksand t3 configure [--role ui|host|both] [--unisolated-build]
+//   blacksand t3 signing adopt|import|init|status [--vault V]
+//   blacksand t3 pin-check               verify every pinned tag still names its commit upstream
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -54,19 +31,14 @@ import { parseArgs } from "node:util";
 import { installConfig, installConfigError } from "../lib/load-install-config.mjs";
 import { UNISOLATED_ENV, buildAsYouProblem, saveInstallConfig } from "../lib/install-config.mjs";
 import { writeFileAtomic, writeJsonAtomic } from "../lib/atomic-file.mjs";
-import { githubTokenHandoff } from "../lib/github-token.mjs";
 import { HANDED_ENV, HANDED_FD, adoptLock, runHoldingLock, tryLock as takeFileLock } from "../lib/lock.mjs";
 import { holdCheckout } from "../lib/checkout-lock.mjs";
 import { installBuild, recoverActivation, rollBackBuild } from "../lib/platform/app.mjs";
 import { WEEKDAYS, cliShim, parseSchedule } from "../lib/platform/jobs.mjs";
 import { clearRequests } from "../lib/shared-dir.mjs";
-import { allowDeviceTools, buildArtifact, checkRules, isKnownHost, knownDeviceTools, resolveLockfile, scanArtifact } from "../lib/build.mjs";
-import { advisoryReport, evaluateChannel, networkIo, newerReleases, openAdvisories, proposeProviders } from "../lib/evaluate.mjs";
-import { MIN_AGE_DAYS, PROVIDER_MIN_AGE_DAYS, ageText, firstProviderVersion, latestReviewed, npmMeta, packageHooks, repoOf } from "../lib/gates.mjs";
-import { reviewToolClosure, splitPin } from "../lib/device-tools.mjs";
-import { toolClosurePackages } from "../lib/inventory.mjs";
-import { PROVIDER_PACKAGES, emptyPin, readPin, unreleasedPin, validatePin, writePin } from "../lib/pin.mjs";
-import { verifyCandidate } from "../lib/pincheck.mjs";
+import { buildArtifact, checkRules, scanArtifact } from "../lib/build.mjs";
+import { MIN_AGE_DAYS, ageText, clockProblem, dependencyAgeGate, heldDependencies } from "../lib/gates.mjs";
+import { compareRefs, emptyPin, isReleaseTag, readPin, unreleasedPin, upstreamTagCommit, writePin } from "../lib/pin.mjs";
 import { builderHomeProblem, builderReachable, runAsBuilder } from "../lib/builder.mjs";
 import { channelPolicy, unpinnedProblem } from "../lib/channels.mjs";
 import { emptyDrift, renderDriftReport } from "../lib/drift.mjs";
@@ -79,37 +51,25 @@ import { selfUpdate, verifyHead } from "../lib/selfupdate.mjs";
 import { RECORD, verifiedHere } from "../../../src/trust/check.ts";
 import { localGit } from "../../../src/trust/git.ts";
 import { smokeTest } from "../lib/smoke.mjs";
-import { SOAK_HOURS, cliChannel, commitDetails, commitTime, fetchUpstreamHere, githubWebUrl, hasMirror, mirrorTags, parseCommitLines, previousTag, releaseNotes, resolveRef, revParse, soakedTags, upstreamCommits, upstreamWebUrl, versionOf } from "../lib/upstream.mjs";
+import { SOAK_HOURS, cliChannel, commitDetails, commitTime, fetchUpstreamHere, hasMirror, mirrorTags, parseCommitLines, previousTag, releaseNotes, resolveRef, revParse, soakedTags, upstreamCommits, upstreamWebUrl, versionOf } from "../lib/upstream.mjs";
 import { BUILDER_MARKER, BUILDER_USER, IS_BUILDER, LAUNCHER, MIRROR, ROOT, STATE, T3B_HOME, USE_BUILDER, log, makeState, mirrorGit, readJson, sleep, stableNodePath } from "../lib/util.mjs";
 
-// The app never fetches this at runtime (rule server/litellm-rates-off). Each
-// update downloads it once and seeds the app's rate cache, so usage cost
-// estimates keep working. Pinned to a commit, not main: LiteLLM's GitHub
-// accounts were compromised on 2026-10-21 (and once before), and data from an
-// unreviewed branch shouldn't flow into every build. Move the pin by hand.
-const LITELLM_RATES_COMMIT = "b2f0f4d54c5dace1c1f6ad7b3c2f3bc68cb5982b"; // 2026-10-19, before the compromise
+const LITELLM_RATES_COMMIT = "b2f0f4d54c5dace1c1f6ad7b3c2f3bc68cb5982b";
 const LITELLM_RATES_URL = `https://raw.githubusercontent.com/BerriAI/litellm/${LITELLM_RATES_COMMIT}/model_prices_and_context_window.json`;
 
 const CURRENT = path.join(STATE, "current.json");
 const PREVIOUS = path.join(STATE, "previous.json");
 const PENDING = path.join(STATE, "pending.json");
+const LAST_FAILURE = path.join(STATE, "last-failure.json");
 const LOCK = path.join(STATE, "update.lock");
-// The pid of the process holding LOCK, which it writes once it has the lock, for
-// messages. The lock itself is the flock.
 const LOCK_HOLDER = path.join(STATE, "update.lock.pid");
-// The descriptor of LOCK when the run that self-updated handed it to this rerun
-// (rerunHoldingLock); taken out of the environment so nothing this run starts sees it.
 let handedLock = process.env[HANDED_ENV] === String(HANDED_FD) ? HANDED_FD : null;
 delete process.env[HANDED_ENV];
-// Whether this run holds the lock it was handed: it's that rerun, and doesn't self-update again.
 let isRerun = false;
-// An install or rollback in progress: what it moves and the records it writes (lib/platform/app.mjs).
 const ACTIVATION = path.join(STATE, "activation.json");
 const DRIFT_DIR = path.join(STATE, "drift");
 const VERDICTS = path.join(STATE, "verdicts.json");
-// Every command here may write state (its records, its lock, the log): the folder they go in.
 makeState();
-/** How many releases back an update looks for one its strict rules still apply to. */
 const MAX_FALLBACK = 5;
 
 const platform = await (async () => {
@@ -119,8 +79,6 @@ const platform = await (async () => {
 })();
 
 // ------------------------------------------------- the upstream half -------
-// As the build account when there is one, otherwise right here, only where
-// buildAsYouProblem (lib/install-config.mjs) allows it.
 
 function requireBuilder() {
   if (USE_BUILDER) {
@@ -137,53 +95,34 @@ async function fetchUpstream() {
   else fetchUpstreamHere();
 }
 
-/**
- * What a build brings, for the version stamp's hover card: upstream commits since
- * the installed build, and blacksand's own commits since the installed one. A
- * rebuild of the installed build has neither, so it lists upstream's changes since
- * the previous release tag and blacksand's latest few commits instead.
- */
-function buildChanges(current, sha) {
-  let upstream = { since: null, items: [] };
-  if (current.sha && current.sha !== sha) {
-    upstream = { since: current.version ?? current.sha.slice(0, 10), items: upstreamCommits(current.sha, sha) };
-  } else {
-    const tag = previousTag(sha);
-    if (tag) upstream = { since: tag.replace(/^v/, ""), items: upstreamCommits(tag, sha) };
+/** Reads `pnpm-lock.yaml` at upstream `sha` (from builder when isolated). */
+async function readUpstreamLockfile(sha) {
+  requireBuilder();
+  if (!USE_BUILDER) {
+    const res = mirrorGit(["show", `${sha}:pnpm-lock.yaml`], { fetch: true });
+    if (res.status !== 0) throw new Error(`couldn't read pnpm-lock.yaml at ${sha.slice(0, 10)}`);
+    return res.stdout;
   }
-  const head = blacksandCommit();
-  const newSinceInstall = current.blacksand && head && current.blacksand !== head;
-  const log = spawnSync(
-    "git",
-    ["-C", ROOT, "log", "--no-merges", "--format=%H%x09%s", newSinceInstall ? `${current.blacksand}..HEAD` : "--max-count=5"],
-    { encoding: "utf8" },
-  );
-  const origin = spawnSync("git", ["-C", ROOT, "remote", "get-url", "origin"], { encoding: "utf8" });
-  const blacksand = {
-    since: newSinceInstall ? (current.version ?? null) : null,
-    items: log.status === 0 ? parseCommitLines(log.stdout).slice(0, 40) : [],
-  };
-  return {
-    upstream: { ...upstream, repo: upstreamWebUrl() },
-    blacksand: { ...blacksand, repo: origin.status === 0 ? githubWebUrl(origin.stdout) : null },
-  };
+  let text = null;
+  await runAsBuilder(["lockfile", "--ref", sha], {
+    onEvent: (event) => {
+      if (event.type === "lockfile") text = event.text;
+    },
+  });
+  if (typeof text !== "string") throw new Error(`build account returned no pnpm-lock.yaml for ${sha.slice(0, 10)}`);
+  return text;
 }
 
-/**
- * Builds `sha`; returns { artifact, skipped, drift }. If the build fails, saves
- * what it found as a check's report, so it never replaces the report of a build
- * of the same version that's staged or installed.
- */
-async function buildUpstream(sha, version, changes, current) {
+async function buildUpstream(sha, version, current) {
   const baselines = { baseline: current.sha ?? null, features: current.baselines ?? {} };
   let drift = null;
   try {
     if (!USE_BUILDER) {
-      const result = await buildArtifact({ sha, version, platform, changes, baseline: baselines.baseline, baselines: baselines.features, onDrift: (found) => (drift = found) });
+      const result = await buildArtifact({ sha, version, platform, baseline: baselines.baseline, baselines: baselines.features, onDrift: (found) => (drift = found) });
       return { ...result, drift };
     }
     let result = null;
-    const args = ["build-artifact", "--ref", sha, "--build-version", version, "--changes", JSON.stringify(changes), "--baselines", JSON.stringify(baselines)];
+    const args = ["build-artifact", "--ref", sha, "--build-version", version, "--baselines", JSON.stringify(baselines)];
     await runAsBuilder(args, {
       onEvent: (event) => {
         if (event.type === "progress") relayProgress(event);
@@ -201,16 +140,29 @@ async function buildUpstream(sha, version, changes, current) {
 
 // ------------------------------------------------------------ helpers ------
 
-/** This repo's commit: a build is upstream sha + the rules that stripped it. */
-const blacksandCommit = () => spawnSync("git", ["-C", ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout?.trim() || null;
+/** Repo HEAD commit (for trust verification & status display). */
+const repoHeadCommit = () => spawnSync("git", ["-C", ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout?.trim() || null;
 
 /**
- * Writes a drift report where `blacksand t3 drift` finds it, keeping the last 20
- * builds' worth. A build's report is <version>.html; a check's,
- * <version>.check.html, so checking never replaces what a build left out. A
- * build's also gets its data as <version>.json, for `blacksand t3 review` and an
- * agent to read.
+ * Deterministic 40-hex build identity covering tooling/blacksand-t3/{bin,lib}.
+ * Committing pin.json or unrelated repo changes (docs, gateway, CI) never
+ * changes this digest or triggers a redundant T3 rebuild.
  */
+function blacksandDigest() {
+  const hash = createHash("sha256");
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(dir, entry.name);
+      hash.update(`${full.slice(ROOT.length)}\0`);
+      if (entry.isDirectory()) walk(full);
+      else hash.update(fs.readFileSync(full));
+    }
+  };
+  for (const sub of ["bin", "lib"]) walk(path.join(ROOT, sub));
+  return hash.digest("hex").slice(0, 40);
+}
+
 function saveDriftReport(drift, { check = false } = {}) {
   fs.mkdirSync(DRIFT_DIR, { recursive: true });
   const html = renderDriftReport(drift);
@@ -232,30 +184,12 @@ function saveDriftReport(drift, { check = false } = {}) {
 
 const labelsOf = (names) => names.map((name) => featureByName(name)?.label ?? name);
 
-/** Per feature, the upstream commit it last built against: drift reports diff from there. */
 function nextBaselines(current, sha, skipped) {
   return Object.fromEntries(
     features.map(({ name }) => [name, skipped.includes(name) ? (current.baselines?.[name] ?? current.sha ?? null) : sha]),
   );
 }
 
-/** Changes whenever anything under lib/ does, committed or not: a check's verdict is only good for the rules it ran. */
-function rulesDigest() {
-  const hash = createHash("sha256");
-  const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name.startsWith(".")) continue;
-      const full = path.join(dir, entry.name);
-      hash.update(full.slice(ROOT.length));
-      if (entry.isDirectory()) walk(full);
-      else hash.update(fs.readFileSync(full));
-    }
-  };
-  walk(path.join(ROOT, "lib"));
-  return hash.digest("hex").slice(0, 16);
-}
-
-/** Runs the strip rules against `ref` without building: { ok, message, skipped, drift }. */
 async function runCheck(ref, current) {
   if (!USE_BUILDER) return checkRules(ref, { baseline: current.sha ?? null });
   let result = null;
@@ -268,12 +202,8 @@ async function runCheck(ref, current) {
   return result;
 }
 
-/**
- * Whether the rules apply to `sha`, remembered per upstream commit and rules.
- * Unchecked and `mayCheck` false (no lock, or offline): null.
- */
 async function verdictFor(ref, sha, current, mayCheck) {
-  const key = `${sha}:${rulesDigest()}`;
+  const key = `${sha}:${blacksandDigest().slice(0, 16)}`;
   const verdicts = readJson(VERDICTS, {});
   if (verdicts[key]) return verdicts[key];
   if (!mayCheck) return null;
@@ -285,24 +215,13 @@ async function verdictFor(ref, sha, current, mayCheck) {
   return verdict;
 }
 
-/**
- * pin.json's entry for a channel, or null when the repo has no pin for it. A pin.json
- * that's there but isn't a readable regular file throws (readPin): it's never "no pin",
- * which would build the newest release without the pin's checks.
- */
 const pinnedFor = (channel) => readPin()?.channels[cliChannel(channel)] ?? null;
 
-/** Refuses a channel pin.json doesn't pin, unless --unpinned (lib/channels.mjs). */
 function requirePinned(opts, channel) {
   const problem = unpinnedProblem(readPin(), cliChannel(channel), { unpinned: opts.unpinned, soakHours: SOAK_HOURS });
   if (problem) throw new Error(problem);
 }
 
-/**
- * target(), but passing over releases a strict rule or a new host would stop,
- * for the newest older one that still builds; with none, stay put. Returns
- * { ref, sha, verdict, held: [{ ref, message }] }. An explicit --ref is built as is.
- */
 async function chooseTarget(opts, current, { mayCheck }) {
   const newest = target(opts, current);
   if (opts.ref || newest.sha === current.sha || pinnedFor(opts.channel ?? appChannel())) return { ...newest, verdict: null, held: [] };
@@ -311,21 +230,18 @@ async function chooseTarget(opts, current, { mayCheck }) {
   const held = [];
   for (const [i, ref] of tags.slice(start, start + MAX_FALLBACK).entries()) {
     const sha = revParse(ref);
-    // Only the newest may be older than what's installed (a deliberate channel switch).
     if (i > 0 && current.sha && (sha === current.sha || commitTime(sha) <= commitTime(current.sha))) break;
     const verdict = await verdictFor(ref, sha, current, mayCheck);
     if (!verdict || verdict.ok) return { ref, sha, verdict, held };
     held.push({ ref, message: verdict.message ?? "the strict rules don't apply" });
     log(`passing over ${ref}: ${held.at(-1).message.split("\n")[0]}`);
   }
-  // Older releases were checked last; the report to read is the newest one's.
   const newestReport = held.length ? path.join(DRIFT_DIR, `${held[0].ref.replace(/^v/, "")}.check.html`) : null;
   if (newestReport && fs.existsSync(newestReport)) fs.copyFileSync(newestReport, path.join(DRIFT_DIR, "latest.html"));
   if (!current.sha) return { ...newest, verdict: null, held };
   return { ref: current.ref, sha: current.sha, verdict: null, held };
 }
 
-/** One line on releases held back, for logs, notifications and the app. */
 const heldLine = (held, installedRef) => {
   const reason = held[0].message.split("\n")[0].replace(/\.? ?Nothing was installed\.?$/, "");
   return `Staying on ${installedRef?.replace(/^v/, "") ?? "the installed build"}; ${held[0].ref.replace(/^v/, "")} needs a rule fix (${reason}). Run blacksand t3 drift to see why.`;
@@ -333,10 +249,6 @@ const heldLine = (held, installedRef) => {
 
 const channelOfRef = (ref) => (!ref ? null : /-nightly\./.test(ref) ? "nightly" : /-preview\./.test(ref) ? "preview" : "stable");
 
-/**
- * The update track picked in the app's Settings, resolved the way the app does:
- * stored only once the user changes it, otherwise derived from the installed version.
- */
 function appChannel() {
   const settings = readJson(path.join(T3B_HOME, "userdata", "desktop-settings.json"), {});
   const configured =
@@ -349,18 +261,9 @@ function appChannel() {
 
 const soakOf = (opts) => (opts["soak-hours"] === undefined ? {} : { soakHours: Number(opts["soak-hours"]) });
 
-/**
- * The release to be on: the channel's pin. Without one (no pin.json, or
- * --unpinned on a channel it doesn't pin), the newest soaked one on the
- * channel, unless that's older than what's installed (e.g. a build newer than
- * the soak window, or right after turning the soak on), in which case stay put.
- * Going back is only for a deliberate channel switch.
- */
 function target(opts, current) {
   if (opts.ref) return { ref: opts.ref, sha: revParse(opts.ref) };
   const channel = opts.channel ?? appChannel();
-  // The evaluator's pick is authoritative, up or down, so every machine converges
-  // on the version the hosts it reaches over SSH run.
   const pinned = pinnedFor(channel);
   if (pinned) return { ref: pinned.ref, sha: revParse(pinned.sha) };
   requirePinned(opts, channel);
@@ -373,19 +276,19 @@ function target(opts, current) {
   return { ref, sha };
 }
 
-/** Downloads the pricing table and writes it in the cache format UsageService reads. */
+/** Downloads the pricing table post-activation (best-effort, capped 10 s timeout). */
 async function seedPricing() {
   try {
-    const res = await fetch(LITELLM_RATES_URL, { signal: AbortSignal.timeout(60_000) });
+    const res = await fetch(LITELLM_RATES_URL, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const document = await res.json();
     if (typeof document !== "object" || document === null || Object.keys(document).length < 100) {
       throw new Error("unexpected pricing table shape");
     }
-    const target = path.join(T3B_HOME, "userdata", "usage-model-rates.json");
+    const targetPath = path.join(T3B_HOME, "userdata", "usage-model-rates.json");
     const table = JSON.stringify({ fetchedAtMs: Date.now(), document });
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, table);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, table);
     log(`seeded pricing for ${Object.keys(document).length} models`);
     sharePricing(table);
   } catch (error) {
@@ -393,7 +296,6 @@ async function seedPricing() {
   }
 }
 
-/** Agent accounts' servers here can't fetch it either: they copy this one (lib/files/ssh-runner-blacksand.sh). */
 function sharePricing(table) {
   if (!platform.shareWithAccounts) return;
   try {
@@ -412,7 +314,6 @@ const isAlive = (pid) => {
   }
 };
 
-/** Pid of the live process that recorded holding the update lock, if any. */
 function lockHolder() {
   try {
     const pid = Number(fs.readFileSync(LOCK_HOLDER, "utf8"));
@@ -422,15 +323,7 @@ function lockHolder() {
   }
 }
 
-/**
- * One update, check or apply at a time: the scheduled job, the app and a manual
- * run can each start one. An OS lock its holder keeps until it exits
- * (lib/lock.mjs), so a crashed run never leaves it behind and nobody else can
- * release it. A rerun the self-updating run started holds the lock it was handed
- * (rerunHoldingLock). Resolves to an async release(); throws if another run holds it.
- */
 async function acquireLock() {
-  // The lock file, the records and the log are yours alone (lib/lock.mjs).
   fs.chmodSync(STATE, 0o700);
   const handed = handedLock === null ? null : await adoptLock(LOCK, handedLock);
   handedLock = null;
@@ -444,11 +337,9 @@ async function acquireLock() {
   const releaseAll = async () => {
     if (!held) return;
     held = false;
-    // Before the lock goes: the next holder writes its own pid only once it has it.
     fs.rmSync(LOCK_HOLDER, { force: true });
     await release();
   };
-  // Handing it to a rerun hands over the pid file too: the rerun writes its own and removes it.
   releaseAll.fd = release.fd;
   releaseAll.handOff = async () => {
     held = false;
@@ -464,11 +355,6 @@ async function acquireLock() {
   return releaseAll;
 }
 
-/**
- * Finishes (or undoes) an install or rollback that failed or was cut off partway,
- * before anything else reads the records or moves the app (lib/platform/app.mjs).
- * A staged build that never went in stays staged.
- */
 function recoverInterrupted() {
   const outcome = recoverActivation({ journal: ACTIVATION, commit: commitRecords, slots: platform.slots, staging: [platform.stagedPath, platform.pendingPath] });
   if (!outcome) return;
@@ -477,25 +363,8 @@ function recoverInterrupted() {
   if (!outcome.committed && staged && staged !== platform.pendingPath && fs.existsSync(staged) && records.build) keepPending(staged, records.build);
 }
 
-/**
- * Runs this command again on the code self-update just took, handing it this
- * run's lock (lib/lock.mjs): the rerun holds and releases it, and it stays held
- * even if this process is killed while the rerun works. The GitHub API token
- * this run was given goes along as a one-shot file (lib/github-token.mjs),
- * never in the rerun's environment.
- */
 async function rerunHoldingLock(release) {
-  let token = null;
-  try {
-    token = githubTokenHandoff();
-  } catch (error) {
-    log(`the rerun asks GitHub's API without a token: ${error.message}`);
-  }
-  try {
-    process.exitCode = await runHoldingLock(release, process.execPath, [LAUNCHER, ...process.argv.slice(2)], { env: { ...process.env, ...(token?.env ?? {}) } });
-  } finally {
-    token?.remove();
-  }
+  process.exitCode = await runHoldingLock(release, process.execPath, [LAUNCHER, ...process.argv.slice(2)], { env: { ...process.env } });
 }
 
 function readPending() {
@@ -503,7 +372,6 @@ function readPending() {
   return pending?.sha && fs.existsSync(platform.pendingPath) ? pending : null;
 }
 
-/** Throws unless each of the records an install or rollback writes is a regular file or absent: checked before anything moves. */
 function checkRecords() {
   for (const file of [CURRENT, PREVIOUS, PENDING]) {
     let stat = null;
@@ -516,22 +384,15 @@ function checkRecords() {
   }
 }
 
-/** Writes an install's or rollback's records (once its build is in place; again, the same, on recovery). */
 function commitRecords({ current, previous, clearPending }) {
   writeJsonAtomic(PREVIOUS, previous);
   writeJsonAtomic(CURRENT, current);
   if (clearPending) {
     fs.rmSync(PENDING, { force: true });
-    // The staged build if this was it (gone already), or one this build replaces.
     fs.rmSync(platform.pendingPath, { recursive: true, force: true });
   }
 }
 
-/**
- * Swaps `dir` in as the installed app and records it, as one transaction
- * (lib/platform/app.mjs). An error with `committed` set came after `dir` went
- * in: it's installed, and the next run finishes the records.
- */
 function install(dir, build) {
   const { ref, sha, version, blacksand, skipped = [] } = build;
   const current = readJson(CURRENT, {});
@@ -552,10 +413,8 @@ function install(dir, build) {
   log(`installed ${ref} -> ${platform.installedPath}`);
 }
 
-/** Tells the app which build is staged, for it to name when it installs (lib/expect.mjs). */
 const announceStaged = ({ ref, sha, version, blacksand }) => emit({ type: "staged", ref, sha, version, blacksand });
 
-/** Keeps a verified build until the running app restarts into it. */
 function keepPending(dir, build) {
   checkRecords();
   if (dir !== platform.pendingPath) {
@@ -567,26 +426,29 @@ function keepPending(dir, build) {
   announceStaged(build);
 }
 
+/** Records a failed build key so hourly runs don't loop on the exact same broken build. */
+function recordFailure(build, message) {
+  try {
+    writeJsonAtomic(LAST_FAILURE, { sha: build.sha, blacksand: build.blacksand, message, failedAt: new Date().toISOString() });
+  } catch {}
+}
+
+function clearFailure() {
+  fs.rmSync(LAST_FAILURE, { force: true });
+}
+
 // --------------------------------------------------------------- commands --
 
-/**
- * Requests from servers here are served by the run that starts now. Other
- * accounts write that folder, so a malformed entry is skipped, never followed,
- * and never stops the update (lib/shared-dir.mjs). Linux has none.
- */
 function clearUpdateRequests() {
   if (platform.requestsDir) clearRequests(platform.requestsDir, { log });
 }
 
 async function cmdUpdate(opts) {
-  // Self-update runs under the lock, so a second update's fetch can't swap the
-  // commits it verified; the rerun on the new code is handed this run's lock.
   const release = await acquireLock();
   try {
-    // A newer blacksand (a rule fix pushed from another machine) builds this update.
     const self = isRerun ? "skipped" : await selfUpdate();
     if (self === "refused") {
-      platform.notify("blacksand-t3 self-update refused", "origin/main has commits self-update won't take (unsigned, or an evaluator pin it can't verify). See state/blacksand-t3.log.");
+      platform.notify("blacksand-t3 self-update refused", "origin/main has commits self-update won't take. See state/blacksand-t3.log.");
     }
     if (self === "updated") {
       await rerunHoldingLock(release);
@@ -599,7 +461,55 @@ async function cmdUpdate(opts) {
   }
 }
 
+async function buildStageVerifyAndActivate(build, current, opts) {
+  const stageOnly = () => opts["stage-only"] || platform.isRunning();
+  let staged = null;
+  try {
+    const { artifact, skipped, drift } = await buildUpstream(build.sha, build.version, current);
+    build.skipped = skipped;
+    build.baselines = nextBaselines(current, build.sha, skipped);
+    const leftOut = skipped.length ? ` Left out: ${labelsOf(skipped).join(", ")} (blacksand t3 drift shows why).` : "";
+    staged = platform.stage(artifact);
+    progress("scanning for forbidden endpoints");
+    scanArtifact(platform, staged);
+    saveDriftReport(drift ?? emptyDrift({ version: build.version, sha: build.sha, repo: upstreamWebUrl() }));
+    progress("checking the app for network calls");
+    const egress = packagedEgress(await networkCheck(platform.serverOf(staged)));
+    if (egress) throw new Error(egress);
+    progress(stageOnly() ? "staging" : "installing");
+    if (stageOnly()) {
+      keepPending(staged, build);
+      if (!opts.json) {
+        platform.notify("T3 Code (blacksand) update ready", `${build.version} is built. Restart T3 Code (blacksand) from the update button in its sidebar.${leftOut}`);
+      }
+    } else {
+      try {
+        install(staged, build);
+      } catch (error) {
+        if (error.committed) {
+          staged = null;
+          throw new Error(`${build.version} is installed, but: ${error.message}`);
+        }
+        keepPending(staged, build);
+        staged = null;
+        throw new Error(`${build.version} is built but couldn't be installed (${error.message}); it stays staged and installs on the next update or restart`);
+      }
+      if (!opts.json) platform.notify("T3 Code (blacksand) updated", `${build.version} installed.${leftOut}`);
+    }
+    staged = null;
+    clearFailure();
+    progress("done");
+    // Post-activation best-effort pricing refresh (off the critical build/install path).
+    await seedPricing();
+    return { skipped };
+  } finally {
+    if (staged) fs.rmSync(staged, { recursive: true, force: true });
+  }
+}
+
 async function update(opts) {
+  // Fail fast (<1 s) if macOS signing identity is missing before fetching or building.
+  platform.checkSigningReady?.();
   progress("fetching upstream");
   await fetchUpstream();
   progress("verifying the pin");
@@ -609,30 +519,32 @@ async function update(opts) {
     log(heldLine(held, current.ref));
     if (!opts.json) platform.notify("T3 Code (blacksand) update held", heldLine(held, current.ref));
   }
-  const build = { ref, sha, version: versionOf(ref, sha), blacksand: blacksandCommit() };
-  // The app builds the commit its check offered; if the approved release has moved since, nothing.
+  const build = { ref, sha, version: versionOf(ref, sha), blacksand: blacksandDigest() };
   const expected = expectedBuild(opts);
   if (!isExpectedBuild(build, expected)) {
     throw new Error(`${unexpectedBuildMessage("the approved release", build, expected)}; check for updates again`);
   }
   const pending = readPending();
   const isBuild = (record) => record?.sha === sha && record.blacksand === build.blacksand;
-  // The app is never swapped while it runs; it restarts into the new build.
   const stageOnly = () => opts["stage-only"] || platform.isRunning();
   if (isBuild(current) && !opts.force) {
     log(`already on ${ref} (${sha.slice(0, 10)}); nothing to do`);
     return;
   }
-  // A pin that didn't come through self-update here (a fresh clone's evaluator commits, one pulled by hand)
-  // gets self-update's checks before anything is built or installed from it (lib/selfupdate.mjs verifyHead).
+  if (!opts.force) {
+    const failed = readJson(LAST_FAILURE, null);
+    if (failed?.sha === sha && failed.blacksand === build.blacksand) {
+      log(`skipping ${ref} (${sha.slice(0, 10)}): this exact build already failed at ${failed.failedAt} (${failed.message}); fix and rerun with --force`);
+      return;
+    }
+  }
   if (!opts.ref && pinnedFor(opts.channel ?? appChannel())) {
-    const verdict = await verifyHead();
+    const verdict = verifyHead();
     if (verdict.result !== "verified") {
-      // install.sh schedules updates only after its first one is through: until then, nothing tries again.
-      const next = !platform.isScheduled?.() ? `; rerun ./install.sh --role ${installConfig?.role ?? "ui"} to try again` : verdict.result === "refused" ? "" : "; the scheduled update tries again";
+      const next = !platform.isScheduled?.() ? `; rerun ./install.sh --role ${installConfig?.role ?? "ui"} to try again` : "";
       const message = `not building ${ref}: pin.json here can't be verified yet (${verdict.message})${next}`;
       log(message);
-      if (!opts.json) platform.notify(verdict.result === "refused" ? "T3 Code (blacksand) update refused" : "T3 Code (blacksand) update held", message);
+      if (!opts.json) platform.notify("T3 Code (blacksand) update refused", message);
       emit({ type: "error", message });
       process.exitCode = 1;
       return;
@@ -648,56 +560,101 @@ async function update(opts) {
     return;
   }
   log(current.sha === sha ? `rebuilding ${ref} with the current strip rules` : `updating to ${ref} (${sha.slice(0, 10)})`);
-  let staged = null;
   try {
-    const { artifact, skipped, drift } = await buildUpstream(sha, build.version, buildChanges(current, sha), current);
-    build.skipped = skipped;
-    build.baselines = nextBaselines(current, sha, skipped);
-    const leftOut = skipped.length ? ` Left out: ${labelsOf(skipped).join(", ")} (blacksand t3 drift shows why).` : "";
-    staged = platform.stage(artifact);
-    scanArtifact(platform, staged);
-    saveDriftReport(drift ?? emptyDrift({ version: build.version, sha, repo: upstreamWebUrl() }));
-    // The packaged server, with its screens open: any outbound attempt fails the update.
-    progress("checking the app for network calls");
-    const egress = packagedEgress(await networkCheck(platform.serverOf(staged)));
-    if (egress) throw new Error(egress);
-    progress(stageOnly() ? "staging" : "installing");
-    await seedPricing();
-    if (stageOnly()) {
-      keepPending(staged, build);
-      if (!opts.json) {
-        platform.notify("T3 Code (blacksand) update ready", `${build.version} is built. Preview it from the version stamp, then restart T3 Code (blacksand) from the update button in its sidebar.${leftOut}`);
-      }
-    } else {
-      try {
-        install(staged, build);
-      } catch (error) {
-        // In place already: the next run finishes the records (lib/platform/app.mjs).
-        if (error.committed) {
-          staged = null;
-          throw new Error(`${build.version} is installed, but: ${error.message}`);
-        }
-        // The swap put the installed build back; keep this verified one staged
-        // for the next run rather than throwing the build away.
-        keepPending(staged, build);
-        staged = null;
-        throw new Error(`${build.version} is built but couldn't be installed (${error.message}); it stays staged and installs on the next update or restart`);
-      }
-      if (!opts.json) platform.notify("T3 Code (blacksand) updated", `${build.version} installed.${leftOut}`);
-    }
-    staged = null;
-    progress("done");
+    await buildStageVerifyAndActivate(build, current, opts);
   } catch (error) {
+    recordFailure(build, String(error.message).split("\n")[0]);
     log(`update FAILED, keeping the installed build: ${error.message}`);
     platform.notify("T3 Code (blacksand) update failed", String(error.message).split("\n")[0]);
     emit({ type: "error", message: String(error.message).split("\n")[0] });
     process.exitCode = 1;
-  } finally {
-    if (staged) fs.rmSync(staged, { recursive: true, force: true });
   }
 }
 
-/** Takes the update lock if it's free; resolves to its release, or null. */
+/**
+ * Single owner command for on-demand local upgrades:
+ *   1. Signing preflight (<1 s) unless --no-install.
+ *   2. Fetch upstream via _blacksand-build and pick target tag on --channel (or --ref).
+ *   3. Verify tag matches upstream commit, check clock sanity + 24 h release-age /
+ *      integrity delta against currently pinned lockfile (prints soft advisories).
+ *   4. Run one _blacksand-build build, owner-side scanArtifact, packaged networkCheck,
+ *      sign/install (unless --no-install), and write pin.json cleanly.
+ */
+async function cmdUpgrade(opts) {
+  const started = performance.now();
+  const channel = cliChannel(opts.channel ?? "nightly");
+  if (!opts["no-install"]) platform.checkSigningReady?.();
+  const release = await acquireLock();
+  try {
+    progress("fetching upstream");
+    await fetchUpstream();
+    const pin = readPin() ?? emptyPin();
+    const prev = pin.channels[channel] ?? null;
+    const ref =
+      opts.ref ??
+      mirrorTags()
+        .filter((tag) => isReleaseTag(tag, channel))
+        .sort(compareRefs)
+        .at(-1);
+    if (!ref || !isReleaseTag(ref, channel)) {
+      throw new Error(`no canonical ${channel} release tag found${opts.ref ? ` for ${opts.ref}` : ""}`);
+    }
+    const sha = revParse(ref);
+    const upstreamSha = upstreamTagCommit(ref);
+    if (upstreamSha !== sha) {
+      throw new Error(`mirror tag ${ref} (${sha.slice(0, 10)}) does not match upstream (${upstreamSha?.slice(0, 10) ?? "missing"})`);
+    }
+    log(`upgrading ${channel}: ${prev?.ref ?? "(none)"} -> ${ref} (${sha.slice(0, 10)})`);
+
+    if (!opts["skip-age-gate"] && prev?.sha && prev.sha !== sha) {
+      const skew = await clockProblem();
+      if (skew) throw new Error(skew);
+      const baseLock = await readUpstreamLockfile(prev.sha);
+      const newLock = await readUpstreamLockfile(sha);
+      const gate = await dependencyAgeGate(baseLock, newLock);
+      if (gate.advisories.length) {
+        log(`advisory dependency notices (${gate.advisories.length}):`);
+        for (const { pkg, notes } of gate.advisories) log(`  note: ${pkg}: ${notes.join("; ")}`);
+      }
+      if (!gate.ok) {
+        const held = heldDependencies(gate);
+        throw new Error(`dependency age/integrity gate held ${ref} (under ${ageText()} old or integrity mismatch):\n${held.map((h) => `  - ${h}`).join("\n")}\nRerun once aged, or pass --skip-age-gate to override explicitly.`);
+      }
+      log(`dependency gate passed: ${gate.added} added package(s), all >= ${ageText()} old with verified registry integrity`);
+    }
+
+    const current = readJson(CURRENT, {});
+    const build = { ref, sha, version: versionOf(ref, sha), blacksand: blacksandDigest() };
+    let skipped = [];
+    if (opts["no-install"]) {
+      const built = await buildUpstream(sha, build.version, current);
+      skipped = built.skipped;
+      progress("scanning for forbidden endpoints");
+      scanArtifact(platform, built.artifact);
+      progress("checking the app for network calls");
+      const egress = packagedEgress(await networkCheck(platform.serverOf(built.artifact)));
+      if (egress) throw new Error(egress);
+      progress("done");
+    } else {
+      ({ skipped } = await buildStageVerifyAndActivate(build, current, opts));
+    }
+
+    const nextPin = {
+      version: 1,
+      channels: {
+        ...pin.channels,
+        [channel]: { ref, sha, evaluatedAt: new Date().toISOString(), leftOut: [...skipped].sort() },
+      },
+    };
+    writePin(nextPin);
+    const secs = ((performance.now() - started) / 1000).toFixed(1);
+    log(`upgrade complete in ${secs} s: pin.json updated to ${ref} (${sha.slice(0, 10)})${skipped.length ? `; left out: ${skipped.join(", ")}` : ""}`);
+    log("review `git diff tooling/blacksand-t3/pin.json`, then commit and land on main with your YubiKey.");
+  } finally {
+    await release();
+  }
+}
+
 async function tryLock() {
   try {
     return await acquireLock();
@@ -706,32 +663,20 @@ async function tryLock() {
   }
 }
 
-/** Release notes, led by what Blacksand will leave out of the build or held back. */
 function notesFor(current, sha, version, { verdict, held }) {
   const notes = releaseNotes(current.sha, sha, version);
   const lines = [];
-  if (verdict?.skipped?.length) lines.push(`- blacksand-t3 leaves out: ${labelsOf(verdict.skipped).join(", ")} (upstream moved their code; the version stamp shows what changed)`);
+  if (verdict?.skipped?.length) lines.push(`- blacksand-t3 leaves out: ${labelsOf(verdict.skipped).join(", ")} (upstream moved their code)`);
   for (const { ref, message } of held) lines.push(`- blacksand-t3 skipped ${ref.replace(/^v/, "")}: ${message.split("\n")[0]}`);
   if (!lines.length) return notes;
   if (!notes.length) return [{ version, note: lines.join("\n") }];
   return [{ ...notes[0], note: `${lines.join("\n")}\n${notes[0].note}` }, ...notes.slice(1)];
 }
 
-/**
- * Reports the release to update to if it isn't installed, or else a built one
- * waiting for a restart (e.g. rebuilt with new strip rules); one built with
- * other rules than this checkout's is offered to build again. Checks the user
- * starts also run the strip rules against releases not checked yet, so the app
- * never offers one a strict rule would stop, and first take any newer signed
- * pin.json from origin/main (self-update, as `update` does), so a pin the
- * evaluator published since the last scheduled run is the one they report.
- */
 async function cmdPoll(opts) {
-  // A running update is fetching into the mirror; read what it has.
   const release = opts.offline ? null : await tryLock();
   try {
     if (release && !isRerun && (await selfUpdate()) === "updated") {
-      // The new pin may come with new code: poll again with it, under this lock.
       await rerunHoldingLock(release);
       return;
     }
@@ -739,20 +684,17 @@ async function cmdPoll(opts) {
     const current = readJson(CURRENT, {});
     const pending = readPending();
     const chosen = hasMirror() ? await chooseTarget(opts, current, { mayCheck: Boolean(release) }) : null;
-    // The whole build identity, rules included (lib/expect.mjs): a build staged with other rules is rebuilt.
-    const offer = pollOffer({ current, pending, target: chosen, rules: blacksandCommit() });
+    const offer = pollOffer({ current, pending, target: chosen, rules: blacksandDigest() });
     let available = null;
     if (offer) {
       const fromTarget = offer.from === "target";
       const version = fromTarget ? versionOf(offer.ref, offer.sha) : pending.version;
-      // A staged build knows what it left out, compile errors included; a check only knows anchors.
       const checked = fromTarget ? chosen.verdict : null;
       const verdict = offer.staged && pending.skipped ? { ...checked, skipped: pending.skipped } : checked;
       const notes = notesFor(current, offer.sha, version, { verdict, held: fromTarget ? chosen.held : [] });
       available = { ref: offer.ref, sha: offer.sha, version, staged: offer.staged, blacksand: offer.staged ? pending.blacksand : null, releaseNotes: notes };
     }
     const heldUp = chosen?.sha === current.sha && chosen.held.length ? heldLine(chosen.held, current.ref) : null;
-    // Only a check the user started says why it's holding; background polls stay quiet.
     if (!available && heldUp && !opts.offline) throw new Error(heldUp);
     if (opts.json) emit({ type: "poll", update: available });
     else if (!available) console.log("up to date");
@@ -769,11 +711,6 @@ const waitFor = async (condition, ms) => {
   return condition();
 };
 
-/**
- * Installs the staged build if there is one and the app isn't running.
- * `expected` (lib/expect.mjs): the build the app announced; checked under the
- * lock, so a different one staged meanwhile stays staged instead.
- */
 async function applyPending(expected = null) {
   if (!readPending()) return;
   const release = await acquireLock();
@@ -782,7 +719,7 @@ async function applyPending(expected = null) {
     if (pending && !isExpectedBuild(pending, expected)) {
       throw new Error(`${unexpectedBuildMessage("the staged build", pending, expected)}; check for updates, then restart again`);
     }
-    const stale = pending && staleRulesProblem(pending, blacksandCommit());
+    const stale = pending && staleRulesProblem(pending, blacksandDigest());
     if (stale) throw new Error(stale);
     if (pending) install(platform.pendingPath, pending);
   } finally {
@@ -790,7 +727,6 @@ async function applyPending(expected = null) {
   }
 }
 
-/** Run by the app's "restart to update": wait for it to quit, swap, relaunch. */
 async function cmdApply(opts) {
   try {
     const pid = Number(opts["wait-pid"]);
@@ -802,7 +738,6 @@ async function cmdApply(opts) {
     platform.notify("T3 Code (blacksand) update not applied", error.message);
     process.exitCode = 1;
   }
-  // Relaunch either way: the user asked for a restart.
   platform.launch();
 }
 
@@ -811,19 +746,12 @@ async function cmdLaunch() {
     try {
       await applyPending();
     } catch (error) {
-      // Launch the installed build anyway; the staged one stays for `update`.
       log(`staged build not installed: ${error.message}`);
     }
   }
   platform.launch();
 }
 
-/**
- * Applies the strip rules to the release this machine would build (or --ref)
- * without installing anything. --build builds it too: typecheck, package,
- * forbidden-endpoint scan and smoke test, the app left unsigned in the build
- * output. CI runs it on the pinned commit whenever the rules or build code change.
- */
 async function cmdCheck(opts) {
   const release = await acquireLock();
   try {
@@ -832,8 +760,10 @@ async function cmdCheck(opts) {
     const ref = opts.ref ?? target(opts, current).sha;
     if (opts.build) {
       const sha = revParse(ref);
-      // The change list a Mac would bake in, so a check sees what an install does.
-      const { skipped } = await buildUpstream(sha, versionOf(ref, sha), buildChanges(current, sha), current);
+      const { artifact, skipped } = await buildUpstream(sha, versionOf(ref, sha), current);
+      scanArtifact(platform, artifact);
+      const egress = packagedEgress(await networkCheck(platform.serverOf(artifact)));
+      if (egress) throw new Error(egress);
       console.log(`built ${ref}${skipped.length ? `, leaving out: ${labelsOf(skipped).join(", ")}` : ""}`);
       return;
     }
@@ -849,240 +779,14 @@ async function cmdCheck(opts) {
   }
 }
 
-/** A file at an upstream commit, from the mirror (its owner only: lib/util.mjs mirrorGit); null when it doesn't exist there. */
-function showUpstream(sha, file) {
-  const result = mirrorGit(["show", `${sha}:${file}`], { fetch: true });
-  return result.status === 0 ? result.stdout : null;
-}
-
-/** The evaluator's view of the mirror, the build and the network (lib/evaluate.mjs, lib/pincheck.mjs). */
-const evaluatorIo = () => ({
-  ...networkIo({ isKnownHost }),
-  show: showUpstream,
-  revParse,
-  tags: mirrorTags,
-  knownDeviceTools,
-  // Device tool approvals and the lockfiles kept for them are the candidate's
-  // own: each call replaces the last one's.
-  checkRules: (ref, sha, { baseline, approvals, locks = {} }) => {
-    allowDeviceTools(approvals, locks);
-    return checkRules(sha, { baseline });
-  },
-  resolveLock: () => resolveLockfile(),
-  build: (ref, sha, { baseline, approvals, locks = {} }) => {
-    allowDeviceTools(approvals, locks);
-    // The titles since the previous pin, as a Mac updating from it bakes in.
-    return buildArtifact({ sha, version: versionOf(ref, sha), platform, changes: buildChanges({ sha: baseline }, sha), baseline });
-  },
-  log,
-});
-
-/** Reads DIR/<sha><suffix>, a file the evaluate job left for that commit; null when there's none. */
-const evaluationFile = (dir, suffix) => (sha) => {
-  if (!dir || !/^[0-9a-f]{40}$/.test(sha)) return null;
-  const file = path.join(dir, `${sha}${suffix}`);
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-};
-
-/** DIR/<sha>.yaml: a lockfile the evaluate job resolved. */
-const resolvedLockIn = (dir) => evaluationFile(dir, ".yaml");
-
-/** DIR/<sha>.stage.json: the stage record (lib/inventory.mjs) of a build the evaluate job made. */
-const stageRecordIn = (dir) => evaluationFile(dir, ".stage.json");
-
-/**
- * What an evaluation keeps (lib/evaluate.mjs io.save), written into DIR the
- * moment it has it, so a run that fails or times out later still hands it on:
- * DIR/<sha>.yaml (a resolved lockfile), DIR/<sha>.stage.json (a stage record).
- */
-const saveEvaluationIn = (dir) => {
-  if (!dir) return undefined;
-  fs.mkdirSync(dir, { recursive: true });
-  return (kind, sha, value) => {
-    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not keeping a ${kind} for ${sha}, which isn't a commit`);
-    const [suffix, text] = kind === "stage" ? [".stage.json", `${JSON.stringify(value)}\n`] : [".yaml", value];
-    writeFileAtomic(path.join(dir, `${sha}${suffix}`), text, { mode: 0o644 });
-  };
-};
-
-/**
- * CI (.github/workflows/evaluate.yml), the evaluate job: picks the newest release
- * on a channel that passes every gate (lib/evaluate.mjs). --write updates
- * pin.json; --report writes a Markdown summary either way; --resolved DIR gets
- * the lockfiles it resolved and the stage records of what it built, as it goes
- * (saveEvaluationIn), for the check and alert jobs. --stage-from DIR: the last
- * evaluation's --resolved, whose stage record of the pinned release is reused
- * when it still checks out, instead of building that release again. --metrics
- * FILE: what the age gate held and the fast lane decided, as JSON, for the
- * alert job's metrics issue (ci/metrics.mjs). Each provider CLI pin.json pins
- * moves too, whatever the channel does (the provider lane).
- * Exit 0: pinned or already current. Exit 3: every candidate was held (the
- * providers may still have moved: the check compares the pin either way).
- */
-async function cmdEvaluate(opts) {
-  const channel = cliChannel(opts.channel ?? "nightly");
-  // CI's: it runs upstream's pnpm (and pnpmfile) to resolve, and with --build
-  // builds, right here as whoever runs it, never as the build account.
-  const problem = buildAsYouProblem(installConfig);
-  if (problem) throw new Error(`evaluate runs upstream's pnpm${opts.build ? " and build" : ""} as you, and ${problem}`);
-  let result;
-  try {
-    fetchUpstreamHere();
-    result = await evaluateChannel(
-      { channel, pin: readPin() ?? emptyPin(), ref: opts.ref ?? null, baseline: opts.baseline ?? null, build: opts.build },
-      { ...evaluatorIo(), carriedStage: stageRecordIn(opts["stage-from"]), save: saveEvaluationIn(opts.resolved) },
-    );
-  } catch (error) {
-    // The alert job prints the report of a failed evaluation; it should say why.
-    if (opts.report) fs.writeFileSync(opts.report, `# Upstream evaluation: ${channel}\n\nThe evaluation failed: ${error.message}\n`);
-    throw error;
-  }
-  // The provider lane: each pinned provider CLI moves nightly, whether or not the channel does (lib/evaluate.mjs
-  // proposeProviders); the exit code stays the channel's. A provider that can't be evaluated stays where it is.
-  const base = result.pin ?? readPin() ?? emptyPin();
-  const lane = await proposeProviders({ pin: base }, evaluatorIo());
-  const next = lane.providers ? validatePin({ ...base, providers: lane.providers }) : result.pin;
-  result = { ...result, pin: next, report: `${result.report}${lane.report.length ? `\n${lane.report.join("\n")}` : ""}` };
-  if (opts.write && result.pin) writePin(result.pin);
-  if (opts.report) fs.writeFileSync(opts.report, `${result.report}\n`);
-  // The age gate's figures for the alert job's metrics issue (ci/metrics.mjs); never part of the decision.
-  if (opts.metrics) {
-    try {
-      fs.writeFileSync(opts.metrics, `${JSON.stringify(result.metrics)}\n`);
-    } catch (error) {
-      log(`couldn't write the metrics (${error.message}); the evaluation stands`);
-    }
-  }
-  console.log(result.report);
-  process.exitCode = result.exitCode;
-}
-
-/**
- * CI. With --candidate, the check job: re-derives every gate it can without
- * running upstream code before the evaluator's pin is signed (lib/pincheck.mjs),
- * writes the candidate over pin.json when it changed, and "changed" or
- * "unchanged" to --result. Alone: checks that every tag pin.json names still
- * points at its commit upstream. Exit 1 on any failure.
- */
-async function cmdPinCheck(opts) {
+async function cmdPinCheck() {
   const current = readPin();
-  if (!opts.candidate) {
-    if (!current) throw new Error("there's no pin.json to check");
-    const moved = unreleasedPin(null, current);
-    if (moved) throw new Error(`pin.json ${moved}`);
-    console.log("every pinned tag names its commit upstream");
-    return;
-  }
-  if (!opts.channel) throw new Error("pass --channel <the channel the evaluate job evaluated>");
-  fetchUpstreamHere();
-  // The independent check job holds no signing key and runs no upstream code: no pnpm (or its pnpmfile), no build.
-  const { resolveLock, build, ...checks } = evaluatorIo();
-  const io = {
-    ...checks,
-    unreleasedPin,
-    resolvedLock: resolvedLockIn(opts.resolved),
-  };
-  const candidate = JSON.parse(fs.readFileSync(opts.candidate, "utf8"));
-  const verdict = await verifyCandidate({ current, candidate, channel: cliChannel(opts.channel) }, io);
-  if (verdict === "changed") writePin(candidate);
-  if (opts.result) fs.writeFileSync(opts.result, `${verdict}\n`);
-  console.log(`pin ${verdict}`);
+  if (!current) throw new Error("there's no pin.json to check");
+  const moved = unreleasedPin(null, current);
+  if (moved) throw new Error(`pin.json ${moved}`);
+  console.log("every pinned tag names its commit upstream");
 }
 
-/**
- * The owner's first pin of a provider CLI (pin.json `providers`), which the
- * evaluator can't write (src/trust/evaluator.ts): the newest plain version on
- * npm's default channel at least the minimum age old, with the evidence a red
- * flag would later be measured against (publisher, provenance, repository,
- * install hooks). Writes pin.json and signs nothing: review it, sign the commit,
- * push. Only once every machine's `blacksand t3 status` says "provider pins:
- * understood" (a machine without the provider lane refuses a pin it can't read).
- */
-async function cmdProviderPin(opts) {
-  const name = opts.provider;
-  const pin = readPin();
-  if (!name || !pin) throw new Error(`pass --provider <npm package>, one of ${PROVIDER_PACKAGES.join(", ")}, in a clone with pin.json`);
-  if (!PROVIDER_PACKAGES.includes(name)) throw new Error(`${name} isn't a provider CLI a pin may name (${PROVIDER_PACKAGES.join(", ")})`);
-  if (pin.providers?.[name]) throw new Error(`pin.json already pins ${name}@${pin.providers[name]}; the evaluator moves it from here`);
-  const meta = await npmMeta(name);
-  const latest = meta?.["dist-tags"]?.latest;
-  if (!meta || !latest) throw new Error(`npm has no latest tag for ${name}`);
-  // The provider lane's wait: 24 hours at least, whatever BLACKSAND_T3_MIN_AGE_DAYS says (lib/gates.mjs).
-  const version = firstProviderVersion(meta);
-  if (!version) throw new Error(`${name} has no version on its default channel at least ${ageText(Math.max(MIN_AGE_DAYS, PROVIDER_MIN_AGE_DAYS))} old yet`);
-  const info = meta.versions[version];
-  const hooks = await packageHooks(name, version);
-  log(`${name}@${version} (published ${meta.time[version]}): published by ${info._npmUser?.name ?? "an unnamed account"}; ${info.dist?.attestations ? "with" : "without"} npm provenance; repository ${repoOf(info.repository) ?? "none"}; install hooks ${hooks.length ? hooks.map(({ hook, command }) => `${hook}: ${command}`).join("; ") : "none"}`);
-  writePin({ ...pin, providers: Object.fromEntries(Object.entries({ ...(pin.providers ?? {}), [name]: version }).sort(([a], [b]) => a.localeCompare(b))) });
-  log(`pin.json pins ${name}@${version} now; later versions are measured against this one. Nothing is signed: review it (git diff), then sign the commit and push it yourself.`);
-}
-
-/**
- * For a device tool version you reviewed by hand (lib/known-device-tools.txt):
- * proposes its dependency lockfile as npm resolves it as of the tool's publish
- * time, checks it (registry bytes, minimum age) and reviews what's new since the
- * previous version's kept lockfile, then keeps it in pin.json's deviceToolLocks,
- * which builds install from. Commit pin.json, signed. A kept lockfile never changes.
- */
-async function cmdDeviceToolLock(opts) {
-  const tool = opts.tool;
-  const pin = readPin();
-  if (!tool || !pin) throw new Error("pass --tool name@version, a device tool version listed in lib/known-device-tools.txt, in a clone with pin.json");
-  const reviewed = [...knownDeviceTools(), ...pin.deviceTools];
-  if (!reviewed.includes(tool)) throw new Error(`${tool} isn't reviewed yet: read it and list it in lib/known-device-tools.txt first`);
-  if (pin.deviceToolLocks?.[tool]) throw new Error(`pin.json already keeps ${tool}'s dependency lockfile`);
-  const previous = await latestReviewed(splitPin(tool).name, reviewed.filter((other) => other !== tool));
-  const review = await reviewToolClosure(tool, previous, { isKnownHost, previousLock: (previous && pin.deviceToolLocks?.[previous]) || null });
-  for (const note of review.notes) log(note);
-  if (!review.ok) throw new Error(`${tool}'s dependency closure doesn't pass review:\n${review.reasons.map((reason) => `  - ${reason}`).join("\n")}`);
-  writePin({ ...pin, deviceToolLocks: { ...(pin.deviceToolLocks ?? {}), [tool]: review.lock } });
-  log(`pin.json keeps ${tool}'s dependency lockfile now (sha256 ${review.lock.sha256}); commit it, signed`);
-}
-
-/**
- * CI, the alert job: advisories against the pin on main for --channel (after the
- * commit job, so a pin that wasn't published is never reported as fixed), on
- * everything a build of it installs: the lockfile the evaluate job resolved for
- * it and its staged production install (--resolved, checked against upstream
- * and npm; missing when the evaluation failed), and each device tool's frozen
- * closure (pin.json). What it couldn't check is listed as a gap. JSON to --out,
- * for ci/security-issues.mjs.
- */
-async function cmdAdvisories(opts) {
-  if (!opts.out) throw new Error("pass --out <file>");
-  fetchUpstreamHere();
-  const report = await advisoryReport(
-    { pin: readPin(), channel: cliChannel(opts.channel ?? "nightly") },
-    {
-      show: showUpstream,
-      resolvedLock: resolvedLockIn(opts.resolved),
-      stageRecord: stageRecordIn(opts.resolved),
-      toolPackages: toolClosurePackages,
-      npmMeta,
-      openAdvisories,
-      log,
-    },
-  );
-  fs.writeFileSync(opts.out, `${JSON.stringify(report, null, 2)}\n`);
-  console.log(`${report.open.length} advisories open against ${report.release}, in ${report.packages} packages${report.gaps.length ? `; not covered: ${report.gaps.join("; ")}` : ""}`);
-}
-
-/**
- * CI, the alert job: upstream's release tags on --channel newer than main's pin,
- * read from upstream itself, not from the evaluate job. JSON to --out, for
- * ci/security-issues.mjs: the held issue closes when there are none
- * or a pin was actually published, never on the evaluate job's exit code.
- */
-function cmdReleases(opts) {
-  const channel = cliChannel(opts.channel ?? "nightly");
-  const pinned = readPin()?.channels[channel]?.ref ?? null;
-  fetchUpstreamHere();
-  const newer = newerReleases(mirrorTags(), channel, pinned);
-  if (opts.out) fs.writeFileSync(opts.out, `${JSON.stringify({ channel, pinned, newer }, null, 2)}\n`);
-  console.log(newer.length ? `${newer.length} ${channel} release(s) newer than ${pinned ?? "no pin"}: ${newer.join(", ")}` : `${pinned} is the newest ${channel} release`);
-}
-
-/** Opens the latest drift report: what upstream changed under the features a build left out. */
 function cmdDrift() {
   const latest = path.join(DRIFT_DIR, "latest.html");
   if (!fs.existsSync(latest)) {
@@ -1093,7 +797,6 @@ function cmdDrift() {
   spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [latest], { stdio: "ignore" });
 }
 
-/** Opens the staged build (or with --installed, the installed one) in a sandboxed window, on a copy of your profile. */
 async function cmdPreview(opts) {
   const pending = opts.installed ? null : readPending();
   if (!pending && !opts.installed) throw new Error("no update is staged; `blacksand t3 preview --installed` opens the installed build");
@@ -1106,7 +809,6 @@ async function cmdPreview(opts) {
   await preview({ app, version, userdata: path.join(T3B_HOME, "userdata"), sandbox: platform.sandbox, signal: stop.signal });
 }
 
-// Where a commit's files are, for telling what's visible in the desktop app.
 const AREAS = [
   ["tests", /(^|\/)(__tests__|test|tests|e2e)\/|\.(test|spec|browser\.test)\.[cm]?[jt]sx?$/],
   ["mobile", /^apps\/mobile\//],
@@ -1120,13 +822,6 @@ const AREAS = [
 ];
 const areaOf = (file) => AREAS.find(([, pattern]) => pattern.test(file))?.[0] ?? "other";
 
-/**
- * Gathers what an agent needs to review a build: the
- * report's data, every upstream commit since the build before it with the areas
- * it touches, and where to change rules. Writes state/drift/<version>.review.json
- * and prints its path. The staged build against the installed one, or with
- * --installed the installed one against the build it replaced.
- */
 function cmdReview(opts) {
   const current = readJson(CURRENT, {});
   const pending = opts.installed ? null : readPending();
@@ -1135,29 +830,21 @@ function cmdReview(opts) {
   const commits = base.sha
     ? commitDetails(base.sha, build.sha).map((commit) => {
         const areas = [...new Set(commit.files.map(areaOf))];
-        // Visible in the desktop app only if it touches app code outside tests.
         return { ...commit, areas, visible: areas.some((area) => ["web", "desktop", "server", "shared"].includes(area)) };
       })
     : [];
-  // Blacksand's own changes in between: they explain differences upstream didn't make.
-  const ownLog =
-    base.blacksand && build.blacksand && base.blacksand !== build.blacksand
-      ? spawnSync("git", ["-C", ROOT, "log", "--no-merges", "--format=%H%x09%s", `${base.blacksand}..${build.blacksand}`], { encoding: "utf8" })
-      : null;
   const data = path.join(DRIFT_DIR, `${build.version}.json`);
   const html = path.join(DRIFT_DIR, `${build.version}.html`);
   const review = {
     build: { version: build.version, ref: build.ref, sha: build.sha, staged: Boolean(pending), leftOut: build.skipped ?? [] },
     base: base.sha ? { version: base.version, sha: base.sha } : null,
     upstream: upstreamWebUrl(),
-    // A bare clone of upstream: `git -C <mirror> show <sha>` reads a commit without the network.
     mirror: MIRROR,
     report: { html: fs.existsSync(html) ? html : null, data: fs.existsSync(data) ? data : null },
     preview: pending ? `${CLI_SHIM} preview` : null,
     blacksand: { repo: ROOT, rules: path.join(ROOT, "lib", "rules.mjs"), features: path.join(ROOT, "lib", "features.mjs"), cli: CLI_SHIM },
     counts: { commits: commits.length, visible: commits.filter((commit) => commit.visible).length },
     commits,
-    blacksandCommits: ownLog?.status === 0 ? parseCommitLines(ownLog.stdout) : [],
   };
   fs.mkdirSync(DRIFT_DIR, { recursive: true });
   const file = path.join(DRIFT_DIR, `${build.version}.review.json`);
@@ -1169,10 +856,8 @@ function cmdReview(opts) {
   );
 }
 
-// `~/.blacksand/t3/bin/t3`: this clone's CLI at a path skills can name.
 const CLI_SHIM = path.join(T3B_HOME, "bin", "t3");
 
-/** Whether `a` and `b` are one directory entry: the same name in the same folder, however each is spelled. */
 function sameEntry(a, b) {
   try {
     const [left, right] = [fs.statSync(path.dirname(a)), fs.statSync(path.dirname(b))];
@@ -1182,11 +867,6 @@ function sameEntry(a, b) {
   }
 }
 
-/**
- * Written only once the locations are checked (lib/load-install-config.mjs),
- * never over this CLI, and replaced whole: a rename, so a symlink or hard link
- * at CLI_SHIM is replaced rather than written through.
- */
 function writeCliShim() {
   if (sameEntry(CLI_SHIM, LAUNCHER)) return;
   const script = cliShim({ node: stableNodePath(), launcher: LAUNCHER });
@@ -1203,7 +883,6 @@ async function cmdSmoke() {
   else await smokeTest();
 }
 
-/** Who builds here, for status. */
 function buildsLine() {
   if (USE_BUILDER) {
     const open = builderHomeProblem();
@@ -1217,13 +896,14 @@ function buildsLine() {
 function cmdStatus() {
   const current = readJson(CURRENT, null);
   const pending = readPending();
+  const digest = blacksandDigest();
+  const head = repoHeadCommit();
   console.log(`installed: ${current?.sha ? `${current.ref} (${current.sha.slice(0, 10)}) at ${current.installedAt}` : "none"}`);
   if (current?.skipped?.length) console.log(`left out:  ${labelsOf(current.skipped).join(", ")} (blacksand t3 drift)`);
   if (pending) console.log(`staged:    ${pending.ref} (${pending.sha.slice(0, 10)}), installs when the app restarts`);
-  // The build's blacksand commit against this clone's HEAD: "rebuild pending" vs. the active build.
-  const behind = buildStateLine({ current, pending, head: blacksandCommit() });
+  const behind = buildStateLine({ current, pending, head: digest });
   if (behind) console.log(behind);
-  console.log(trustLine({ head: blacksandCommit(), recorded: verifiedHere(localGit(path.resolve(ROOT, "..", "..")), RECORD, Date.now()) }));
+  console.log(trustLine({ head, recorded: verifiedHere(localGit(path.resolve(ROOT, "..", "..")), RECORD, Date.now()) }));
   console.log(`channel:   ${channelPolicy(readPin(), appChannel(), { soakHours: SOAK_HOURS, minAgeDays: MIN_AGE_DAYS })}`);
   console.log(`app:       ${fs.existsSync(platform.installedPath) ? platform.installedPath : "missing"}`);
   const schedule = readJson(SCHEDULE, null);
@@ -1233,15 +913,10 @@ function cmdStatus() {
   console.log(`role:      ${installConfig?.role ?? "ui"}${installConfig ? "" : " (no state/install.json; ./install.sh saves it)"}`);
   if (fs.existsSync(ACTIVATION)) console.log("interrupted: an install or rollback didn't finish; the next update or rollback finishes it");
   console.log(`builds:    ${buildsLine()}`);
-  console.log(`self-update: ${fs.existsSync(path.join(ROOT, "..", "..", ".allowed_signers")) ? "signed commits from origin/main" : "off (no .allowed_signers)"}`);
-  // This clone's own verifier says it, so a clone without the provider lane's code never prints the line
-  // (docs/updates/provider-updates.md: when the owner may write the first provider pin).
-  const providers = Object.entries(readPin()?.providers ?? {});
-  console.log(`provider pins: understood${providers.length ? ` (pinned: ${providers.map(([name, version]) => `${name}@${version}`).join(", ")})` : " (none pinned yet)"}`);
+  console.log(`self-update: ${fs.existsSync(path.join(ROOT, "..", "..", ".allowed_signers")) ? "signed first-parent commits from origin/main" : "off (no .allowed_signers)"}`);
   for (const line of platform.statusLines()) console.log(line);
 }
 
-/** Swaps the previous build back in, under the update lock, as one transaction with its records (lib/platform/app.mjs). */
 async function cmdRollback() {
   const release = await acquireLock();
   try {
@@ -1257,18 +932,11 @@ async function cmdRollback() {
 
 const SCHEDULE = path.join(STATE, "schedule.json");
 
-/** "Mondays at 4:00" or "daily at 4:00", for status and logs. */
 const describeSchedule = ({ hour, weekday }) =>
   weekday === "hourly"
     ? "hourly, and on update requests"
     : `${weekday === null ? "daily" : `${WEEKDAYS[weekday][0].toUpperCase()}${WEEKDAYS[weekday].slice(1)}s`} at ${hour}:00`;
 
-/**
- * Hourly by default: with pin.json, a run builds only when the pin moved, so
- * security fixes the evaluator pins reach this machine within the hour (a daily
- * or weekly schedule is there to choose instead). The install's role picks how
- * it runs: the host role's job needs no login (lib/platform/macos.mjs).
- */
 function cmdSchedule(opts) {
   const { hour, weekday } = parseSchedule(opts);
   platform.schedule(hour, weekday, { role: installConfig?.role ?? "ui" });
@@ -1282,13 +950,6 @@ function cmdUnschedule() {
   log("scheduled update removed");
 }
 
-/**
- * Saves the install's role (--role ui|host|both, else the saved one) and the
- * locations this run's environment chose, for every later run
- * (lib/install-config.mjs). install.sh runs it before anything else. It leaves
- * the scheduled job alone: `schedule` picks LaunchAgent or LaunchDaemon from the
- * saved role, so changing the role takes both (install.sh runs both).
- */
 function cmdConfigure(opts) {
   const role = opts.role ?? installConfig?.role;
   if (process.platform === "darwin" && (role === "host" || role === "both")) {
@@ -1311,6 +972,8 @@ const { positionals, values } = parseArgs({
     channel: { type: "string" },
     force: { type: "boolean", default: false },
     "stage-only": { type: "boolean", default: false },
+    "no-install": { type: "boolean", default: false },
+    "skip-age-gate": { type: "boolean", default: false },
     "expect-sha": { type: "string" },
     "expect-blacksand": { type: "string" },
     offline: { type: "boolean", default: false },
@@ -1318,7 +981,6 @@ const { positionals, values } = parseArgs({
     "soak-hours": { type: "string" },
     "wait-pid": { type: "string" },
     "build-version": { type: "string" },
-    changes: { type: "string" },
     baseline: { type: "string" },
     baselines: { type: "string" },
     json: { type: "boolean", default: false },
@@ -1329,31 +991,24 @@ const { positionals, values } = parseArgs({
     vault: { type: "string" },
     installed: { type: "boolean", default: false },
     build: { type: "boolean", default: false },
-    write: { type: "boolean", default: false },
-    report: { type: "string" },
-    resolved: { type: "string" },
-    "stage-from": { type: "string" },
-    metrics: { type: "string" },
-    result: { type: "string" },
-    out: { type: "string" },
     unpinned: { type: "boolean", default: false },
-    candidate: { type: "string" },
-    tool: { type: "string" },
-    provider: { type: "string" },
   },
 });
 
 // What the build account runs, through lib/builder.mjs.
 const builderCommands = {
   fetch: () => fetchUpstreamHere(),
+  lockfile: (opts) => {
+    const res = mirrorGit(["show", `${opts.ref}:pnpm-lock.yaml`], { fetch: true });
+    if (res.status !== 0) throw new Error(`couldn't read pnpm-lock.yaml at ${opts.ref}`);
+    emit({ type: "lockfile", text: res.stdout });
+  },
   "build-artifact": async (opts) => {
-    const changes = opts.changes ? JSON.parse(opts.changes) : null;
     const baselines = opts.baselines ? JSON.parse(opts.baselines) : {};
     const { artifact, skipped } = await buildArtifact({
       sha: opts.ref,
       version: opts["build-version"],
       platform,
-      changes,
       baseline: baselines.baseline ?? null,
       baselines: baselines.features ?? {},
       onDrift: (drift) => emit({ type: "drift", drift }),
@@ -1367,6 +1022,7 @@ const builderCommands = {
 const commands = IS_BUILDER
   ? builderCommands
   : {
+      upgrade: cmdUpgrade,
       update: cmdUpdate,
       check: cmdCheck,
       drift: cmdDrift,
@@ -1382,12 +1038,7 @@ const commands = IS_BUILDER
       unschedule: cmdUnschedule,
       configure: cmdConfigure,
       signing: (opts) => platform.commands.signing(opts, positionals[1]),
-      evaluate: cmdEvaluate,
       "pin-check": cmdPinCheck,
-      "device-tool-lock": cmdDeviceToolLock,
-      "provider-pin": cmdProviderPin,
-      advisories: cmdAdvisories,
-      releases: cmdReleases,
     };
 
 const command = commands[positionals[0] ?? "status"];
@@ -1396,15 +1047,12 @@ if (!command) {
   process.exit(2);
 }
 enableEvents(values.json);
-// A saved config that's there but invalid, or a location that can't be used:
-// only `configure` may run, to replace it or say why (lib/load-install-config.mjs).
 if (installConfigError && command !== cmdConfigure) {
   log(`error: ${installConfigError.message}`);
   emit({ type: "error", message: installConfigError.message });
   process.exit(1);
 }
 if (!IS_BUILDER && !installConfigError) writeCliShim();
-// Held shared until this run exits: the migration bridge's recover, which takes it exclusively, can't switch the clone under it.
 if (!IS_BUILDER && holdCheckout(STATE) === null) {
   const message = "the clone is being switched (the migration gate's recover is running); try again once it's done";
   log(`error: ${message}`);

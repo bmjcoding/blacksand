@@ -30,9 +30,8 @@ and login (the page has this same block):
 
 - the **genesis root**: the full SHA of the repository's first commit;
 - the **genesis signers**: the exact `.allowed_signers` file that commit holds, with the
-  fingerprints of its two keys, `blacksand-maintainer` and `blacksand-recovery`. These
-  are the only keys with full authority from the start; a pin-only evaluator key, if one
-  is ever added, is listed separately;
+  fingerprints of its two hardware-backed keys, `blacksand-maintainer` and
+  `blacksand-recovery`. These are the only keys with authority to land commits on `main`;
 - the **checkpoint**: the full SHA of a known-good later commit, updated on key changes
   and major milestones.
 
@@ -41,9 +40,9 @@ authority, and newer checkpoints are only there):
 
 | Value | At publication |
 |---|---|
-| Genesis root | `<genesis root SHA: filled in by Commit 2>` |
-| `blacksand-maintainer` | `<maintainer key fingerprint: filled in by Commit 2>` |
-| `blacksand-recovery` | `<recovery key fingerprint: filled in by Commit 2>` |
+| Genesis root | `0671895645102e3ae5ff9d64437fbe0f8ea1a6e7` |
+| `blacksand-maintainer` | `SHA256:7t/1K9nAROCbGI2tVCBzcFC/QMqzH3UgoQ/OnJqt7Os` |
+| `blacksand-recovery` | `SHA256:Y1TQ10nbLsZIvwvsnWsSbUnxcYsi3oumfQ4U76F+86w` |
 
 Don't judge a commit by its author, subject or changed files, because anyone can
 write those. First set the two SHAs from the page, and download the signers file, byte
@@ -135,23 +134,13 @@ On Linux, keep network time on.
 
 ## What the first run checks
 
-Before its first build, `install.sh` verifies the clone's history itself. It checks
-every commit's signature, starting from the clone's first commit. It also checks
-the gates of every evaluator pin ([self-update](../updates/self-update.md#a-fresh-clone)).
-That takes about 13 ms per commit on a recent Apple-silicon Mac, roughly two minutes
-per 10,000 commits. Later runs start from the recorded result. If the check stops
-the run, `install.sh` builds and schedules nothing, and it names one of these cases:
-
-- `held` means a dependency is under 24 hours old, a dependency has a red flag the
-  maintainer hasn't approved, or the clock is ahead. Fix the clock, or wait until the named
-  dependency is old enough. A red flag waits for the maintainer: they approve that exact
-  version in `lib/dependency-approvals.json`, or sign a pin past it, with a signed
-  commit ([dependency approvals](../updates/dependency-approvals.md)). Then rerun
-  `tooling/blacksand-t3/install.sh --role …`.
-- `skipped` means npm, GitHub or upstream wasn't reachable. Rerun.
-- `refused` means the check found a problem. For a shallow clone, run
-  `git fetch --unshallow` and rerun. Otherwise stop, and treat it like a clone that
-  doesn't match what you recorded.
+Before its first build, `install.sh` verifies the clone's first-parent history itself. It
+checks the SSH signature of every commit along `main`'s first-parent chain from the
+genesis root, and confirms the repository has only that single genesis root
+([self-update](../updates/self-update.md#a-fresh-clone)). Later runs start from the
+recorded result. If the check fails, `install.sh` builds and schedules nothing, and prints
+`refused`: for a shallow clone, run `git fetch --unshallow` and rerun; otherwise stop and
+treat it like a clone that doesn't match what you recorded.
 
 ## Origin and pushing
 

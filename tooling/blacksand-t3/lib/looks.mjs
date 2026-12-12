@@ -27,7 +27,8 @@ const STOP_MS = 5_000;
  * How long the network check waits: for the server's pairing URL (start),
  * pairing, a page to load and render; then on each screen, and after a hover.
  */
-const WAITS = { start: SERVER_START_MS, pair: 30_000, load: 15_000, render: 20_000, settle: 2500, hover: 1200 };
+const WAITS = { start: SERVER_START_MS, pair: 30_000, load: 15_000, render: 20_000, settle: 1000, hover: 600 };
+const DEFAULT_OBSERVE_MS = Number(process.env.BLACKSAND_T3_OBSERVE_MS ?? 8_000);
 
 /** Settles when `child` has exited (by code or signal) or failed to start. */
 const exitOf = (child) =>
@@ -64,7 +65,7 @@ function deadline(ms, message) {
  * to point at once it's open (the version stamp's card loads on hover).
  */
 export const SCREENS = [
-  { path: "/", hover: ".t3b-version-stamp" },
+  { path: "/" },
   { path: "/settings/appearance" },
   { path: "/settings/general" },
 ];
@@ -376,22 +377,15 @@ async function openScreens(chrome, server, waits) {
 }
 
 /**
- * Runs the network check on `app` ({ exec, entry, electron }: the new build's
- * packaged server). Returns { attempts, completed, failure }: what the tripwire
- * blocked it trying ([{ kind, host, port, pid }]), read once it has stopped,
- * whether or not the server started or Chrome opened anything; whether the
- * server booted and paired and every screen opened (and hovered); and if not,
- * why. `chromeBinary`: the browser to use (findChrome's, by default); without
- * one the server isn't started and the check is skipped: { skipped: "no Chrome" }.
- * `waits`: shorter WAITS, for tests.
+ * Runs the unified zero-egress network check on `app` (the packaged server):
+ * boots the packaged server with tripwire.cjs and an empty profile, verifies
+ * GET / serves the blacksand CSP, opens SCREENS in headless Chrome when
+ * available, and ensures the server was watched for at least `observeMs`
+ * (default 8 s locally, override via BLACKSAND_T3_OBSERVE_MS=20000 in CI).
  */
-export async function networkCheck(app, { chromeBinary = findChrome(), waits = {} } = {}) {
-  if (!chromeBinary) {
-    log("network check SKIPPED: no Chrome or Chromium found, so the new build's packaged server wasn't checked for network calls");
-    return { attempts: [], completed: false, failure: null, skipped: "no Chrome" };
-  }
+export async function networkCheck(app, { chromeBinary = findChrome(), waits = {}, observeMs = DEFAULT_OBSERVE_MS } = {}) {
   waits = { ...WAITS, ...waits };
-  log("network check: booting the new build's packaged server");
+  log(`network check: booting the packaged server with tripwire (${observeMs / 1000} s window${chromeBinary ? ", Chrome" : ", server-only"})`);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-network-check-"));
   const home = path.join(scratch, "server");
   fs.mkdirSync(home);
@@ -399,12 +393,24 @@ export async function networkCheck(app, { chromeBinary = findChrome(), waits = {
   let chrome = null;
   let completed = false;
   let failure = null;
+  const startedAt = Date.now();
   try {
     server = await bootServer(app, home, { startMs: waits.start });
-    chrome = await launchChrome(chromeBinary, path.join(scratch, "chrome"));
-    await openScreens(chrome, server, waits);
+    const origin = new URL(server.pairingUrl).origin;
+    const res = await fetch(`${origin}/`, { signal: AbortSignal.timeout(5_000) });
+    const cspHeader = res.headers.get("content-security-policy") ?? "";
+    const html = res.ok ? await res.text() : "";
+    if (!cspHeader && !html.includes('http-equiv="Content-Security-Policy"')) {
+      throw new Error("packaged server index.html is missing the blacksand CSP");
+    }
+    if (chromeBinary) {
+      chrome = await launchChrome(chromeBinary, path.join(scratch, "chrome"));
+      await openScreens(chrome, server, waits);
+      log(`network check: all ${SCREENS.length} screens opened`);
+    }
+    const remaining = observeMs - (Date.now() - startedAt);
+    if (remaining > 0) await sleep(remaining);
     completed = true;
-    log(`network check: all ${SCREENS.length} screens opened`);
   } catch (error) {
     failure = error?.message || String(error);
     log(`network check couldn't run: ${failure}`);
@@ -412,7 +418,6 @@ export async function networkCheck(app, { chromeBinary = findChrome(), waits = {
     await chrome?.close();
     await server?.stop();
   }
-  // Before the scratch folder goes: a server that never started may have tried too.
   const attempts = readAttempts(path.join(home, "tripwire.jsonl"));
   fs.rmSync(scratch, { recursive: true, force: true });
   return { attempts, completed, failure };

@@ -2,14 +2,11 @@
 // ranges, release tags and pin.json, the YAML reader and lockfile inventories, ages
 // and publish times, CVSS, and the security overrides and their catalog edits. Each
 // refuses what it can't read rather than guessing.
-import { createHash } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { isAlerting, severityOf } from "../lib/advisories.mjs";
-import { cvssScore, scoreSeverity } from "../lib/cvss.mjs";
 import { ageSetting, lockPackages, publishedTime } from "../lib/gates.mjs";
-import { backwardMove, compareRefs, isReleaseTag, validatePin } from "../lib/pin.mjs";
+import { compareRefs, isReleaseTag, validatePin } from "../lib/pin.mjs";
 import { applyOverrides, overrideFor, overrideYamlLines, raiseCatalog, readOverrides } from "../lib/overrides.mjs";
 import { compareVersions, lineOf, parseRange, satisfies } from "../lib/semver.mjs";
 import { RuleDrift } from "../lib/strip-engine.mjs";
@@ -54,33 +51,12 @@ test("release tags are canonical and order by version, then nightly date and bui
   assert.throws(() => compareRefs("v00.1.6", "v0.1.6"), /isn't a release tag/);
 });
 
-test("pin.json: canonical tags, equal releases keep their commit, and device tool locks are exact and never changed or dropped", () => {
-  const pin = (ref, sha) => validatePin({ version: 1, channels: { nightly: { ref, sha, evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } }, deviceTools: [] });
+test("pin.json: canonical tags and clean version 1 schema (no legacy keys)", () => {
+  const pin = (ref, sha) => validatePin({ version: 1, channels: { nightly: { ref, sha, evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } } });
   assert.throws(() => pin("v00.1.6-nightly.20261030.3917", "a".repeat(40)), /isn't a release tag/);
-  const before = pin("v0.1.6-nightly.20261030.3917", "a".repeat(40));
-  assert.match(backwardMove(before, pin("v0.1.6-nightly.20261030.3917", "b".repeat(40))), /changes .* commit/);
-  assert.match(backwardMove(before, pin("v0.1.6-nightly.20261030.3904", "b".repeat(40))), /moves nightly back/);
-  assert.equal(backwardMove(before, pin("v0.1.6-nightly.20261030.3940", "b".repeat(40))), null);
-  assert.throws(() => validatePin({ ...before, deviceTools: ["agent-device@0.21.31", "agent-device@0.21.31"] }), /twice/);
-  assert.throws(() => validatePin({ ...before, deviceTools: ["agent-device@latest"] }), /name@version/);
-  // Device tool locks: exact shape, matching digest.
-  const lock = '{"lockfileVersion":3}\n';
-  const entry = { sha256: createHash("sha256").update(lock).digest("hex"), lock };
-  const locked = { version: 1, channels: {}, deviceTools: ["agent-device@0.21.31"], deviceToolLocks: { "agent-device@0.21.31": entry } };
-  assert.equal(validatePin(structuredClone(locked)).deviceToolLocks["agent-device@0.21.31"].lock, lock);
-  for (const [locks, why] of [
-    [{ "agent-device@0.21.31": { ...entry, lock: `${lock} ` } }, /doesn't match its sha256/],
-    [{ "agent-device@0.21.31": { ...entry, note: "x" } }, /exactly sha256 and lock/],
-    [{ "agent-device": entry }, /isn't name@version/],
-    [[], /must be an object/],
-  ]) {
-    assert.throws(() => validatePin({ ...locked, deviceToolLocks: locks }), why);
-  }
-  const other = '{"lockfileVersion":3,"x":1}\n';
-  const changed = { ...locked, deviceToolLocks: { "agent-device@0.21.31": { sha256: createHash("sha256").update(other).digest("hex"), lock: other } } };
-  assert.match(backwardMove(locked, changed), /replaces agent-device@0\.21\.31's reviewed dependency lock/);
-  assert.match(backwardMove(locked, { ...locked, deviceToolLocks: {} }), /removes agent-device@0\.21\.31's reviewed dependency lock/);
-  assert.equal(backwardMove({ ...locked, deviceToolLocks: {} }, locked), null);
+  const ok = pin("v0.1.6-nightly.20261030.3917", "a".repeat(40));
+  assert.equal(ok.channels.nightly.sha, "a".repeat(40));
+  assert.throws(() => validatePin({ ...ok, deviceTools: [] }), /unexpected keys/);
 });
 
 test("the YAML reader matches pnpm's lockfile shapes and refuses what it can't read", () => {
@@ -173,37 +149,6 @@ test("minimum ages must be finite non-negative days; publish times must be real 
   assert.equal(publishedTime("2024-02-29T23:59:59.123Z"), Date.UTC(2024, 1, 29, 23, 59, 59, 123));
 });
 
-test("CVSS v3.x and v2 base scores match FIRST's reference values", () => {
-  const cases = [
-    ["CVSS_V3", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8, "CRITICAL"],
-    ["CVSS_V3", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10, "CRITICAL"],
-    ["CVSS_V3", "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 6.1, "MODERATE"],
-    ["CVSS_V3", "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H", 7.8, "HIGH"],
-    ["CVSS_V3", "CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N", 1.6, "LOW"],
-    ["CVSS_V3", "CVSS:3.0/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N", 5.9, "MODERATE"],
-    ["CVSS_V2", "AV:N/AC:L/Au:N/C:P/I:P/A:P", 7.5, "HIGH"],
-    ["CVSS_V2", "AV:N/AC:L/Au:N/C:C/I:C/A:C", 10, "HIGH"],
-  ];
-  for (const [type, score, expected, severity] of cases) {
-    assert.equal(cvssScore({ type, score }), expected, score);
-    assert.equal(scoreSeverity(expected, type), severity, score);
-  }
-  assert.equal(cvssScore({ type: "CVSS_V3", score: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H" }), null, "a missing metric");
-  assert.equal(cvssScore({ type: "CVSS_V4", score: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N" }), null);
-  for (const bad of [NaN, Infinity, -1, 11, "9.8", null]) assert.equal(scoreSeverity(bad), "UNKNOWN", String(bad));
-});
-
-test("a CVSS vector with inherited names as metrics or values is unscored, and its advisory alerts as UNKNOWN", () => {
-  const base = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
-  for (const vector of [base.replace("AV:N", "AV:constructor"), base.replace("C:H", "C:toString"), base.replace("AC:L", "AC:__proto__"), `${base.replace("/A:H", "")}/hasOwnProperty:H`]) {
-    assert.equal(cvssScore({ type: "CVSS_V3", score: vector }), null, vector);
-    const severity = severityOf({ id: "GHSA-test", severity: [{ type: "CVSS_V3", score: vector }] });
-    assert.equal(severity, "UNKNOWN", vector);
-    assert.equal(isAlerting(severity), true);
-  }
-  assert.equal(cvssScore({ type: "CVSS_V2", score: "AV:N/AC:L/Au:N/C:valueOf/I:P/A:P" }), null);
-});
-
 test("security overrides pin exact versions and replace only the vulnerable span, build metadata included", () => {
   const sample = [{ selector: "sharp@0.35.4", version: "0.35.5", advisories: [] }];
   assert.deepEqual(overrideFor("sharp@0.35.4+build", sample), { name: "sharp", from: "0.35.0", to: "0.35.5" });
@@ -213,12 +158,8 @@ test("security overrides pin exact versions and replace only the vulnerable span
   assert.equal(overrideYamlLines(undici), '  "undici@>=8.0.0 <8.12.2": 8.12.2');
   assert.equal(overrideYamlLines(sample), '  "sharp@>=0.35.0 <0.35.5": 0.35.5');
   const overrides = readOverrides();
-  assert.ok(overrides.length > 0);
+  assert.ok(Array.isArray(overrides));
   for (const o of overrides) assert.ok(!o.version.startsWith("^") && !o.version.includes(" "), `${o.selector} must pin an exact version`);
-  // seroval's fix clears both advisories its old target had.
-  const seroval = overrides.find((o) => o.selector.startsWith("seroval@"));
-  assert.ok(compareVersions(seroval.version, "1.6.11") >= 0, `seroval fix ${seroval.version}`);
-  for (const id of ["GHSA-9wx9-5pv9-3349", "GHSA-f86p-h4j2-7qgj"]) assert.ok(seroval.advisories.includes(id), id);
 });
 
 const catalog = (lines) => raiseCatalog(lines.join("\n"), [

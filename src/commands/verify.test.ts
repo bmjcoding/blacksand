@@ -7,14 +7,14 @@ import type { HeadCheck } from "../trust/check.ts";
 import { ANCHOR_NOTE, anchorLines, trustChecks, verify } from "./verify.ts";
 
 const HEAD = "1234567890".repeat(4);
-const TAKEN = { result: "verified" as const, commits: [], trusted: "abcdef0123".repeat(4), bot: ["b".repeat(40)] };
+const TAKEN = { result: "verified" as const, commits: [] };
 const CLEAN = { refused: null, differs: [], outside: ["node_modules/"] };
 
 test("verify names the verified commit only when its history is taken and every file is that commit's", () => {
   const clean = trustChecks({ head: HEAD, history: TAKEN, tree: CLEAN });
   assert.equal(clean.commit, HEAD);
   assert.deepEqual(clean.checks.map((check) => [check.id, check.ok]), [["trust/history", true], ["trust/working-tree", true]]);
-  assert.match(clean.checks[0]?.text ?? "", /1 evaluator pin commit\(s\) since abcdef0123, which blacksand t3 update gates before it builds$/);
+  assert.match(clean.checks[0]?.text ?? "", /every later first-parent commit by a key its first parent lists$/);
   assert.equal(clean.checks[1]?.text, "every file is 1234567890's (ignored, so outside the comparison: node_modules/)");
 
   const dirty = trustChecks({ head: HEAD, history: TAKEN, tree: { refused: null, differs: Array.from({ length: 7 }, (_, i) => `file${i}`), outside: [] } });

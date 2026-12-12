@@ -20,20 +20,8 @@ test("ci/jobs.json parses, and ci/run has a case for exactly its jobs", () => {
   const cases = /^ {2}([a-z| -]+)\) "\$job" ;;$/m.exec(run)?.[1]?.split("|").map((name) => name.trim()) ?? [];
   assert.deepEqual([...cases].sort(), [...jobs.keys()].sort());
   for (const name of jobs.keys()) assert.match(run, new RegExp(`^${name}\\(\\) \\{$`, "m"), name);
-  // The update pipeline's rows (docs/decisions/0003-update-pipeline.md): the hourly watch, then evaluate (a full run
-  // only when ci/pipeline/decide.mjs says so, or on a push that changes an approval file or a rule), then the check.
-  // The daily trust sweep and the weekly code scan keep their timers.
-  assert.equal(jobs.get("report")?.schedule, "13 * * * *");
-  assert.deepEqual(jobs.get("report")?.needs, ["report", "evaluate-check@last", "evaluate@last"]);
-  assert.equal(jobs.get("report")?.secret, "pipeline");
-  assert.equal(jobs.get("evaluate")?.schedule, null);
-  assert.deepEqual(jobs.get("evaluate")?.needs, ["report", "evaluate-check@last", "evaluate"]);
-  assert.deepEqual(jobs.get("evaluate")?.push?.refs, ["refs/heads/main"]);
-  assert.ok(jobs.get("evaluate")?.push?.paths?.includes("tooling/blacksand-t3/lib/dependency-approvals.json"));
-  assert.deepEqual(jobs.get("evaluate-check")?.needs, ["evaluate", "evaluate-check"]);
-  assert.equal(jobs.get("trust-sweep")?.schedule, "23 7 * * *");
-  assert.equal(jobs.get("codeql")?.schedule, "41 5 * * 1");
-  for (const job of jobs.values()) if (job.name !== "report" && job.name !== "codeql") assert.equal(job.secret, null, job.name);
+  assert.deepEqual([...jobs.keys()].sort(), ["build", "checks", "deep"]);
+  for (const job of jobs.values()) assert.equal(job.secret, null, job.name);
 });
 
 test("anything outside the vocabulary is refused", () => {
@@ -82,12 +70,11 @@ test("a timer's latest time is at or before now, to the minute, in UTC", () => {
   assert.equal(latestTime("0 0 30 2 *", at("2026-11-10T12:00:00Z")), null);
 });
 
-test("records must last a timer's longest wait plus its run: the weekly code scan needs 7 days and an hour, so 8 days", () => {
+test("records must last a timer's longest wait plus its run", () => {
   const now = Date.parse("2026-11-10T22:30:00Z");
   const DAY = 86_400_000;
   const jobs = parseTable(fs.readFileSync(path.join(CI, "jobs.json"), "utf8"), { signed: true });
-  assert.equal(keepNeeded(jobs, now), 7 * DAY + 60 * 60_000);
-  assert.ok(keepNeeded(jobs, now) > 7 * DAY && keepNeeded(jobs, now) <= 8 * DAY);
+  assert.equal(keepNeeded(jobs, now), 0, "ci/jobs.json has no scheduled timers");
   assert.equal(keepNeeded(table({ a: { ...base, trigger: { schedule: "23 * * * *" } } }), now), 3_600_000 + 10 * 60_000);
   // Uneven timers: the longest wait counts (Friday 18:00 to Monday 09:00).
   assert.equal(keepNeeded(table({ a: { ...base, trigger: { schedule: "0 9,18 * * 1-5" } } }), now), 63 * 3_600_000 + 10 * 60_000);
@@ -98,7 +85,6 @@ test("records must last a timer's longest wait plus its run: the weekly code sca
 test("a job and the jobs it needs share one platform, so they move between platforms (and sites) together", () => {
   const jobs = parseTable(fs.readFileSync(path.join(CI, "jobs.json"), "utf8"), { signed: true });
   for (const job of jobs.values()) for (const need of job.needs) assert.equal(jobs.get(need.replace(/@last$/, ""))?.platform, job.platform, `${job.name} needs ${need}`);
-  assert.deepEqual([jobs.get("report"), jobs.get("evaluate"), jobs.get("evaluate-check")].map((job) => job?.platform), ["linux-x64", "linux-x64", "linux-x64"]);
 });
 
 test("a yearly or leap-day timer is bounded too, wherever in the calendar it's asked; one that can't be bounded asks for forever", () => {

@@ -13,7 +13,7 @@ export const T3_CLI = fileURLToPath(new URL("../../tooling/blacksand-t3/bin/t3",
 
 export const t3: Command = {
   name: "t3",
-  summary: "the T3 package's commands: update, check, drift, preview, rollback, evaluate, …",
+  summary: "the T3 package's commands: upgrade, update, check, drift, preview, rollback, …",
   usage: "blacksand t3 <command> [options]",
   passthrough: true,
   async run(args, ctx) {

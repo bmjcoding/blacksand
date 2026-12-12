@@ -585,5 +585,12 @@ export default {
     return [`signing:   ${identity.name} (${identity.hash.slice(0, 10)})${note}`];
   },
 
+  /** Fails fast (<1 s) before fetching/building when no macOS signing identity is configured. */
+  checkSigningReady() {
+    if (!signingIdentity()) {
+      throw new Error("no configured signing identity; run `blacksand t3 signing adopt` or `signing import` before updating");
+    }
+  },
+
   commands: { signing: cmdSigning },
 };

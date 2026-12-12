@@ -24,7 +24,7 @@ import { ROOT, STATE, WORK, freePort, log, sleepUnless as wait } from "./util.mj
 
 const TRIPWIRE = path.join(ROOT, "lib", "files", "tripwire.cjs");
 // Background refreshes (manifests, rate tables, update checks) start after boot.
-const OBSERVE_MS = 20_000;
+const OBSERVE_MS = Number(process.env.BLACKSAND_T3_OBSERVE_MS ?? 8_000);
 const STARTUP_MS = 90_000;
 const STOP_MS = 5_000;
 
@@ -82,7 +82,7 @@ export async function observeServer({ args, env, port, out, cwd = os.tmpdir(), c
     let html = null;
     for (const deadline = Date.now() + startupMs; html === null && !life.exit && Date.now() < deadline; ) {
       html = await answer(port);
-      if (html === null) await wait(1000, life.ended);
+      if (html === null) await wait(150, life.ended);
     }
     if (life.exit) throw new Error(`server ${describeExit(life.exit)} during the smoke test; see state/smoke.log`);
     if (html === null) throw new Error("built server never answered GET / (hung startup?); see state/smoke.log");

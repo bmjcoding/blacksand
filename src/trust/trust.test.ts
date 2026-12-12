@@ -5,73 +5,29 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { EVALUATOR, isEvaluator, evaluatorShape, type EvaluatorCommit } from "./evaluator.ts";
 import { gitEnv, type Git, type GitResult } from "./git.ts";
-import { pinBasis } from "./history.ts";
-import { LAYOUTS, ambiguous, layoutNames, layoutOf, packagePath, pinPath } from "./layout.ts";
+import { compareRefs, isReleaseTag, validatePin } from "./pin.ts";
 import { fingerprint, listedKeys, signatureKind } from "./signers.ts";
 import { compareWorktree } from "./worktree.ts";
 
-const PIN = (ref: string) => `${JSON.stringify({ version: 1, channels: { nightly: { ref, sha: "a".repeat(40), evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } }, deviceTools: [] })}\n`;
-const OLD = PIN("v0.1.6-nightly.20261030.3904");
-const NEW = PIN("v0.1.6-nightly.20261030.3917");
-
-test("each historical layout has one fixed pin path; any combination of component folders is ambiguous", () => {
-  const folders = ["packages/t3", "tooling/t3code", "tooling/blacksand-t3"];
-  assert.deepEqual(layoutNames("c"), folders.map((folder) => `c:${folder}`));
-  const at = (types: Record<string, string>) => layoutOf("c", (name) => types[name] ?? null);
-  assert.equal(at({}), "root");
-  for (const [i, folder] of folders.entries()) {
-    assert.equal(at({ [`c:${folder}`]: "tree" }), LAYOUTS[i + 1]);
-    for (const type of ["blob", "commit"]) {
-      assert.equal(at({ [`c:${folder}`]: type }), "root", type);
-      for (const other of folders.filter((f) => f !== folder)) {
-        assert.equal(at({ [`c:${folder}`]: "tree", [`c:${other}`]: type }), LAYOUTS[i + 1], type);
-      }
-    }
-    for (const other of folders.filter((f) => f !== folder)) assert.equal(at({ [`c:${folder}`]: "tree", [`c:${other}`]: "tree" }), null);
-  }
-  assert.equal(at(Object.fromEntries(folders.map((folder) => [`c:${folder}`, "tree"]))), null);
-  assert.equal(ambiguous("commit c"), "commit c has multiple component folders (packages/t3, tooling/t3code, tooling/blacksand-t3), so where its pin is can't be told; only one may hold the t3 package");
-  assert.equal(layoutOf("c", (name) => (name === "d:tooling/t3code" ? "tree" : null)), "root");
-  assert.deepEqual(LAYOUTS.map(pinPath), ["pin.json", ...folders.map((folder) => `${folder}/pin.json`)]);
-  for (const [i, folder] of folders.entries()) assert.equal(packagePath(LAYOUTS[i + 1]!, "lib/overrides.json"), `${folder}/lib/overrides.json`);
-});
-
-test("an evaluator commit may change only the pin file of its parent's layout, only forward, and only as a regular file", () => {
-  const commit = (fields: Partial<EvaluatorCommit>): EvaluatorCommit => ({ parents: 1, files: ["pin.json"], pinFile: "pin.json", before: OLD, after: NEW, beforeMode: "100644", afterMode: "100644", ...fields });
-  const shape = (pinFile: string, files: string[], before = OLD, after = NEW) => evaluatorShape(commit({ files, pinFile, before, after }));
-  for (const pinFile of LAYOUTS.map(pinPath)) {
-    assert.equal(shape(pinFile, [pinFile]), null);
-    for (const other of LAYOUTS.map(pinPath).filter((p) => p !== pinFile)) {
-      assert.equal(shape(pinFile, [other]), `changes ${other}, not just ${pinFile}`);
-      assert.equal(shape(pinFile, [other, pinFile]), `changes ${other}, ${pinFile}, not just ${pinFile}`);
-    }
-    assert.equal(shape(pinFile, [pinFile], NEW, OLD), "moves nightly back from v0.1.6-nightly.20261030.3917 to v0.1.6-nightly.20261030.3904");
-    assert.equal(evaluatorShape(commit({ files: [pinFile], pinFile, before: null, beforeMode: null })), `creates ${pinFile}; its first version needs a commit you sign`);
-    assert.equal(evaluatorShape(commit({ files: [pinFile], pinFile, afterMode: "120000" })), `makes ${pinFile} mode 120000; it must stay a regular file (100644)`);
-  }
-  assert.equal(evaluatorShape(commit({ parents: 2, files: [] })), "is a merge or a root commit");
-  // A symlink whose target text is a valid pin, an executable pin, and one following an owner's symlink.
-  assert.equal(evaluatorShape(commit({ afterMode: "120000" })), "makes pin.json mode 120000; it must stay a regular file (100644)");
-  assert.equal(evaluatorShape(commit({ afterMode: "100755" })), "makes pin.json mode 100755; it must stay a regular file (100644)");
-  assert.equal(evaluatorShape(commit({ beforeMode: "120000" })), "follows a pin.json of mode 120000, not a regular file (100644)");
-});
-
-test("only the exact evaluator label has the restricted role", () => {
-  assert.equal(isEvaluator(EVALUATOR), true);
-  for (const name of [undefined, "owner@example.com", "blacksand-owner", "other-evaluator", "blacksand-evaluator-extra", "BLACKSAND-EVALUATOR", "blacksand-evaluator "]) assert.equal(isEvaluator(name), false, name);
-});
-
-test("a tip's pin rests on the newest owner commit on its first-parent line that changes it", () => {
-  const of = new Map([
-    ["b", { principal: EVALUATOR, pinChanged: true }],
-    ["c", { principal: "owner@example.com", pinChanged: true }],
-    ["d", { principal: EVALUATOR, pinChanged: true }],
-    ["e", { principal: "owner@example.com", pinChanged: false }],
-  ]);
-  assert.deepEqual(pinBasis(["a", "b", "c", "d", "e"], of), { trusted: "c", bot: ["d"] });
-  assert.deepEqual(pinBasis(["a", "b"], of), { trusted: "a", bot: ["b"] });
+test("pin validation accepts only version 1 + canonical channels (no legacy deviceTools or providers)", () => {
+  const valid = {
+    version: 1,
+    channels: {
+      nightly: {
+        ref: "v0.1.16-nightly.20261211.6081",
+        sha: "a".repeat(40),
+        evaluatedAt: "2026-12-11T00:00:00.000Z",
+        leftOut: [],
+      },
+    },
+  };
+  assert.deepEqual(validatePin(valid), valid);
+  assert.throws(() => validatePin({ ...valid, deviceTools: [] }), /unexpected keys/);
+  assert.throws(() => validatePin({ ...valid, providers: {} }), /unexpected keys/);
+  assert.equal(isReleaseTag("v0.1.16-nightly.20261211.6081", "nightly"), true);
+  assert.equal(isReleaseTag("v0.1.16-nightly.20260230.6081", "nightly"), false);
+  assert.ok(compareRefs("v0.1.16-nightly.20261211.6081", "v0.1.14-nightly.20261128.5399") > 0);
 });
 
 test("signature headers are read as git reads them: LF-separated lines up to the first empty one, named by their literal start", () => {
@@ -106,10 +62,6 @@ test("git for reading a history sees none of the environment's git settings, age
 
 const sha1 = (text: string) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex");
 
-/**
- * A folder holding `files`, and a Git that answers compareWorktree's questions about it as a clone whose HEAD
- * has `tree` would: `ignored` paths are what check-ignore names; `fail` makes one command fail.
- */
 function world({ files, tree, ignored = [], fail = null }: { files: Record<string, string>; tree: Record<string, string>; ignored?: string[]; fail?: string | null }) {
   const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-tree-")));
   for (const [name, text] of Object.entries(files)) {
@@ -153,7 +105,6 @@ test("the working tree is compared file by file with the commit's tree: changed,
   const changed = world({ files: { ...tree, "src/a.ts": "b\n", "extra.ts": "x\n", "node_modules/x/index.js": "x\n" }, tree, ignored: ["node_modules/"] });
   fs.rmSync(path.join(changed.repo, "README.md"));
   assert.deepEqual(compareWorktree(changed.git, "HEAD"), { refused: null, differs: ["README.md", "extra.ts", "src/a.ts"], outside: ["node_modules/"] });
-  // A symlink where the tree has a file differs, whatever it points at.
   fs.writeFileSync(path.join(changed.repo, "elsewhere"), "r\n");
   fs.symlinkSync(path.join(changed.repo, "elsewhere"), path.join(changed.repo, "README.md"));
   assert.ok(compareWorktree(changed.git, "HEAD").differs.includes("README.md"));
@@ -171,7 +122,6 @@ test("a working tree that can't be compared is refused, never reported as the co
 });
 
 test("listed keys are fingerprinted as ssh-keygen -l prints them, and a placeholder or mistyped key has none", () => {
-  // Both values were checked against `ssh-keygen -lf`: an ed25519 key and a hardware-backed (sk-) ed25519 key.
   const ed25519 = "AAAAC3NzaC1lZDI1NTE5AAAAIPPoNh8EhB1ZC7DHKZJNfF62bRv3Zx0zbWe2xR6txQKp";
   const sk = "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHAAAABHNzaDo=";
   assert.equal(fingerprint("ssh-ed25519", ed25519), "SHA256:bhuFlUFnB8tiLTFqYDDTnrE1U1Dlm+CuQ0H8tP7P+EY");

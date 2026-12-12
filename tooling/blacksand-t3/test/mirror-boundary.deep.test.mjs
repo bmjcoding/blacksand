@@ -121,16 +121,17 @@ function cli(extra = {}) {
   return vm.createContext({
     ...upstream, ...util, runAsBuilder,
     console: { log: quiet }, log: quiet, progress: quiet, emit: quiet,
-    requireBuilder: quiet, CURRENT: "current", readJson: () => ({}), readPending: () => null,
-    pinnedFor: () => pin, appChannel: () => "nightly", blacksandCommit: () => "b".repeat(40),
-    expectedBuild: () => null, isExpectedBuild: () => true,
+    requireBuilder: quiet, CURRENT: "current", LAST_FAILURE: "last-failure", readJson: () => ({}), readPending: () => null,
+    pinnedFor: () => pin, appChannel: () => "nightly", blacksandDigest: () => "b".repeat(40),
+    expectedBuild: () => null, isExpectedBuild: () => true, recordFailure: quiet, clearFailure: quiet,
+    platform: { isRunning: () => false, notify: quiet },
     acquireLock: async () => quiet, process: { exitCode: 0 },
     ...extra,
   });
 }
-const fetchBody = section("async function fetchUpstream()", "/**\n * What a build brings");
+const fetchBody = section("async function fetchUpstream()", "/** Reads `pnpm-lock.yaml`");
 const targetBody = section("function target(opts, current)", "/** Downloads the pricing");
-const updateBody = section("async function update(opts)", "/** Takes the update lock");
+const updateBody = section("async function buildStageVerifyAndActivate(build, current, opts)", "/**\n * Single owner command");
 const choose = async (context, current = {}) => vm.runInContext(`${targetBody}\ntarget({}, ${JSON.stringify(current)})`, context);
 
 after(() => {
@@ -157,8 +158,7 @@ test("fresh pinned update reads the builder-private mirror after a successful pr
   const context = cli({
     chooseTarget: async () => ({ ...await choose(context), held: [] }),
     platform: { isRunning: () => false, notify: quiet }, installConfig: { role: "ui" },
-    verifyHead: async () => { verified++; return { result: "verified", message: "fixture signed pin" }; },
-    buildChanges: () => ({ tag: upstream.previousTag(sha), items: upstream.upstreamCommits(before, sha) }),
+    verifyHead: () => { verified++; return { result: "verified", message: "fixture signed pin" }; },
     buildUpstream: async (...args) => { built = args; throw new Error("fixture build stop"); },
     fs: { rmSync: quiet },
   });
@@ -169,8 +169,7 @@ test("fresh pinned update reads the builder-private mirror after a successful pr
   assert.equal(verified, 1, "metadata doesn't bypass the pin verifier");
   assert.equal(built[0], sha);
   assert.equal(built[1], tag.slice(1));
-  assert.equal(built[2].tag, oldTag);
-  assert.equal(built[2].items[0].title, "After release (#42)");
+  assert.deepEqual(built[2], {});
 });
 
 test("tag, version, soak time, previous release and change details use the production metadata adapter", () => {
@@ -197,14 +196,14 @@ test("offline poll and check target selection cross the boundary; offline reads 
     pollOffer, emit: (event) => events.push(event),
     chooseTarget: async () => ({ ...await choose(context), held: [], verdict: null }),
   });
-  vm.runInContext(section("/** Release notes, led", "/**\n * Reports the release"), context);
+  vm.runInContext(section("function notesFor(", "async function cmdPoll(opts)"), context);
   await vm.runInContext(`${section("async function cmdPoll(opts)", "\nconst waitFor =")}\ncmdPoll({ offline: true, json: true })`, context);
   assert.equal(events[0].update.sha, sha);
   assert.equal(events[0].update.version, tag.slice(1));
   assert.equal(workerFetches, startFetches);
   const checked = [];
   context.runCheck = async (ref) => { checked.push(ref); return { ok: true, skipped: [] }; };
-  await vm.runInContext(`${fetchBody}\n${targetBody}\n${section("async function cmdCheck(opts)", "/** A file at an upstream commit")}\ncmdCheck({})`, context);
+  await vm.runInContext(`${fetchBody}\n${targetBody}\n${section("async function cmdCheck(opts)", "async function cmdPinCheck()")}\ncmdCheck({})`, context);
   assert.deepEqual(checked, [sha]);
   assert.equal(context.process.exitCode, 0);
 });

@@ -253,20 +253,16 @@ test("with --unisolated-build saved, builds may run as you, and status says so",
   assert.match(optedIn.run(["status"]).stdout, /^builds: +as you \(installed with --unisolated-build/m);
 });
 
-test("CI's workflows say BLACKSAND_T3_UNISOLATED_BUILD=1 on every step that checks, builds or evaluates", () => {
-  const workflows = path.join(ROOT, "..", "..", ".github", "workflows");
-  let steps = 0;
-  for (const file of fs.readdirSync(workflows)) {
-    const text = fs.readFileSync(path.join(workflows, file), "utf8");
-    // Each step (from "- name:" to the next) that runs one of them, comments aside.
-    const code = text.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
-    for (const step of code.split(/\n(?=\s+- (?:name|uses|run):)/)) {
-      if (!/node bin\/t3 (check|evaluate|update|smoke|poll)\b/.test(step)) continue;
-      steps++;
-      assert.match(step, /\n\s+BLACKSAND_T3_UNISOLATED_BUILD: "1"\n/, `${file}: ${step.trim().split("\n")[0]}`);
-    }
+test("ci/run sets BLACKSAND_T3_UNISOLATED_BUILD=1 on every step that checks or builds upstream", () => {
+  const ciRun = fs.readFileSync(path.join(ROOT, "..", "..", "ci", "run"), "utf8");
+  const lines = ciRun
+    .split("\n")
+    .filter((line) => !/^\s*#/.test(line))
+    .filter((line) => /node bin\/t3 (check|upgrade|update|smoke|poll)\b/.test(line));
+  assert.ok(lines.length >= 2, "ci/run checks and build both invoke bin/t3 check");
+  for (const line of lines) {
+    assert.match(line, /\bBLACKSAND_T3_UNISOLATED_BUILD=1\b/, line.trim());
   }
-  assert.ok(steps >= 3, "ci.yml's check, build.yml's check --build and evaluate.yml's evaluate");
 });
 
 // ------------------------------------------------------ the build account --

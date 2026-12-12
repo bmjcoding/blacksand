@@ -40,19 +40,6 @@ test("rules replace, write, transform and rewrite inside the checkout", () => {
   assert.equal(fs.readFileSync(path.join(root, "src", "new", "b.ts"), "utf8"), "export {};\n");
 });
 
-test("brand/name renames T3 Code once: text already naming T3 Code (blacksand) stays as it is", () => {
-  const root = scratch();
-  fs.mkdirSync(path.join(root, "src"));
-  fs.writeFileSync(path.join(root, "src", "a.ts"), "'Quit T3 Code'; 'T3 Code (Nightly)'; 'T3 Code (blacksand) collects no usage data'; '/Applications/T3 Code (blacksand).app'\n");
-  const brand = makeRules({ updater: { node: "n", launcher: "l", path: "p" } }).find((rule) => rule.id === "brand/name");
-  const failures = quiet(() => applyRules(root, [{ ...brand, roots: ["src"], minCount: 1 }]));
-  assert.deepEqual(failures, []);
-  const once = fs.readFileSync(path.join(root, "src", "a.ts"), "utf8");
-  assert.equal(once, "'Quit T3 Code (blacksand)'; 'T3 Code (blacksand) (Nightly)'; 'T3 Code (blacksand) collects no usage data'; '/Applications/T3 Code (blacksand).app'\n");
-  assert.equal(quiet(() => applyRules(root, [{ ...brand, roots: ["src"], minCount: 0 }])).length, 0);
-  assert.equal(fs.readFileSync(path.join(root, "src", "a.ts"), "utf8"), once, "a second pass changes nothing");
-});
-
 test("every string anchor has a string replacement", () => {
   for (const rule of makeRules({ updater: { node: "n", launcher: "l", path: "p" } })) {
     for (const edit of rule.edits ?? []) if (typeof edit.find === "string") assert.equal(typeof edit.replace, "string", rule.id);

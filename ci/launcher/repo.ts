@@ -1,24 +1,16 @@
-// A watched repository: a bare mirror fetched with a read-only key, its default tip checked with Blacksand's
-// commit-trust check (src/trust/) from a first commit the site's owner key signed, and the job table read from
-// that verified commit only, so a branch or pull request can't change what runs, where, or with which secret. An
-// unsigned repository is read as it is, and may name no secret. Nothing here runs repository code.
-
+// A watched repository: a bare mirror fetched with a read-only key, its default tip checked with
+// src/trust/ from a first commit the site's owner key signed, and ci/jobs.json read only from that verified commit.
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-
 import { checkHistory } from "../../src/trust/check.ts";
-import { isEvaluator } from "../../src/trust/evaluator.ts";
 import { REGULAR, catBatch, gitEnv, localGit, objectIds, out, type Git } from "../../src/trust/git.ts";
 import { signatureKind } from "../../src/trust/signers.ts";
 import type { Repository } from "./config.ts";
 import { ok, type Exec } from "./exec.ts";
 import { matches, parseTable, type Table } from "./table.ts";
-
 export const TABLE = "ci/jobs.json";
-/** In the mirror's git directory: the last default tip that passed the check here. */
 const VERIFIED = "blacksand-ci-verified";
-/** Beside it: the last commit whose table could be used. */
 const GOOD = "blacksand-ci-table";
 const SHA = /^[0-9a-f]{40}$/;
 
@@ -55,15 +47,18 @@ function anchorProblem(git: Git, root: string, signers: string, dir: string): st
   const file = path.join(dir, "blacksand-ci-owner-signers");
   fs.writeFileSync(file, `${signers.trim()}\n`, { mode: 0o600 });
   const ran = git.text(["-c", "gpg.ssh.program=ssh-keygen", "-c", `gpg.ssh.allowedSignersFile=${file}`, "log", "-1", "--no-show-signature", "--format=%G?%x00%GS", root]);
-  const [status, principal] = ran.stdout.trim().split("\0");
-  return ran.status === 0 && status === "G" && !isEvaluator(principal) ? null : `the first commit, ${root.slice(0, 10)}, isn't signed by an owner key in the site's configuration`;
+  const [status] = ran.stdout.trim().split("\0");
+  return ran.status === 0 && status === "G" ? null : `the first commit, ${root.slice(0, 10)}, isn't signed by an owner key in the site's configuration`;
 }
+
+const onFirstParentChain = (git: Git, commit: string, tip: string) =>
+  (out(git, ["rev-list", "--first-parent", tip]) ?? "").split("\n").includes(commit);
 
 /** Whether `tip` passes the commit-trust check from a first commit an owner key in `signers` signed. A pass is kept, so the next check starts there. */
 export function verifyTip(git: Git, tip: string, signers: string): string | null {
   const record = path.join(git.repo, VERIFIED);
   const last = fs.existsSync(record) ? fs.readFileSync(record, "utf8").trim() : "";
-  const start = SHA.test(last) && git.text(["merge-base", "--is-ancestor", last, tip]).status === 0 ? last : null;
+  const start = SHA.test(last) && onFirstParentChain(git, last, tip) ? last : null;
   const history = checkHistory(git, { tip, start });
   if (!("commits" in history)) return history.message;
   const root = out(git, ["rev-list", "--first-parent", "--max-parents=0", tip]);
@@ -138,7 +133,7 @@ export function changedSince(dir: string, { tip, ref, defaultRef, defaultTip, re
   return { base, files: diff.status === 0 ? diff.stdout.split("\0").filter(Boolean) : null };
 }
 
-export const onMain = (dir: string, commit: string, tip: string | null) => tip !== null && localGit(dir).text(["merge-base", "--is-ancestor", commit, tip]).status === 0; // `tip`'s history passed the trust check
+export const onMain = (dir: string, commit: string, tip: string | null) => tip !== null && onFirstParentChain(localGit(dir), commit, tip); // `tip`'s first-parent history passed the trust check
 /** `commit`'s tree. */
 export const treeOf = (dir: string, commit: string) => out(localGit(dir), ["rev-parse", `${commit}^{tree}`]);
 

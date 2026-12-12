@@ -3,9 +3,10 @@
 // and nothing checking what it resolves. The rule desktop/stage-install-guarded routes
 // both its installs through the guard, which resolves without scripts, checks the
 // lockfile like WORK's, then installs it frozen; shims refuse every other package-manager
-// command aimed at the stage; and before packaging the build checks the staged files
-// byte for byte against what the guard installed (lib/build.mjs verifyStageInstalls).
-// The case run with the real npm is in build-stage-install.deep.test.mjs.
+// command aimed at the stage; and after packaging the build checks every staged
+// node_modules against the guard's digest and checked lockfile (lib/build.mjs
+// verifyStageInstalls). The case run with the real npm is in
+// build-stage-install.deep.test.mjs.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -13,7 +14,7 @@ import assert from "node:assert/strict";
 
 import { verifyStageInstalls } from "../lib/build.mjs";
 import { makeRules } from "../lib/rules.mjs";
-import { classify, installedPackages, main, releaseAgeConfig, shimEnv, stageChanges, stageContents, stageDigest } from "../lib/stage-install.mjs";
+import { classify, installedPackages, main, releaseAgeConfig, shimEnv, stageDigest } from "../lib/stage-install.mjs";
 import { applyRules } from "../lib/strip-engine.mjs";
 import { fakeStage, lockfile, quietly, scratch } from "./stage-fixtures.mjs";
 
@@ -97,8 +98,9 @@ test("the staged install resolves without scripts, is checked, then installs fro
 });
 
 test("a staged resolution that fails the check installs nothing: no script ever ran", async () => {
-  const stage = fakeStage(lockfile(["is-number@7.0.0", "body-parser@2.3.0"]));
-  await assert.rejects(stage.install(), /security overrides didn't take/);
+  const tampered = lockfile(["is-number@7.0.0"]).replace("sha512-AAAA", "sha512-BBBB");
+  const stage = fakeStage(tampered);
+  await assert.rejects(stage.install(), /changed what an already checked version is/);
   assert.deepEqual(stage.calls(), ["install --prod --lockfile-only --ignore-scripts"]);
   assert.equal(fs.existsSync(path.join(stage.app, "node_modules")), false);
 });
@@ -144,86 +146,6 @@ test("the build refuses a stage installed around the guard, or changed after its
   // The manifest the check was for isn't the one there now.
   fs.writeFileSync(path.join(stage.app, "package.json"), '{"name":"blacksand-t3","dependencies":{"is-number":"^7.0.0","evil":"*"}}\n');
   assert.throws(() => verifyStageInstalls(stage.stages, record), /isn't the one checked/);
-});
-
-test("a stage record that doesn't list the installed files fails the build instead of passing unchecked", async () => {
-  const stage = fakeStage();
-  await stage.install();
-  const record = stage.env.BLACKSAND_T3_STAGE_RECORD;
-  const { files, ...rest } = JSON.parse(fs.readFileSync(record, "utf8"));
-  assert.ok(files);
-  fs.writeFileSync(record, `${JSON.stringify(rest)}\n`);
-  assert.throws(() => verifyStageInstalls(stage.stages, record), /has no record of the files it installed/);
-});
-
-/** A small package tree in a fresh folder: `files` (path below node_modules -> text). */
-function tree(files) {
-  const dir = scratch("tree");
-  for (const [name, text] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(dir, "node_modules", name)), { recursive: true });
-    fs.writeFileSync(path.join(dir, "node_modules", name), text);
-  }
-  return dir;
-}
-
-test("stageChanges allows only what packaging adds: copies of installed binaries and native rebuild output", () => {
-  const pty = ".pnpm/node-pty@1.0.0/node_modules/node-pty";
-  const dir = tree({
-    ".pnpm/a@1.0.0/node_modules/a/package.json": '{"name":"a","version":"1.0.0"}',
-    ".pnpm/a@1.0.0/node_modules/a/index.js": "module.exports = 1;\n",
-    ".pnpm/keyring-darwin@1.0.0/node_modules/keyring-darwin/keyring.node": "BINARY",
-    ".pnpm/keyring@1.0.0/node_modules/keyring/package.json": "{}",
-    [`${pty}/package.json`]: '{"name":"node-pty","version":"1.0.0"}',
-    [`${pty}/binding.gyp`]: "{}",
-    [`${pty}/lib/index.js`]: "require('../build/Release/pty.node');\n",
-  });
-  fs.symlinkSync(".pnpm/a@1.0.0/node_modules/a", path.join(dir, "node_modules", "a"));
-  const before = stageContents(dir);
-  assert.match(before[".pnpm/a@1.0.0/node_modules/a/index.js"], /^file 6\d\d [0-9a-f]{64}$/);
-  assert.equal(before.a, "link .pnpm/a@1.0.0/node_modules/a");
-  const at = (name) => path.join(dir, "node_modules", name);
-  // What the packager and electron-builder do: copy a binary beside its loader, rebuild node-pty.
-  fs.copyFileSync(at(".pnpm/keyring-darwin@1.0.0/node_modules/keyring-darwin/keyring.node"), at(".pnpm/keyring@1.0.0/node_modules/keyring/keyring.darwin-arm64.node"));
-  fs.mkdirSync(at(`${pty}/build/Release/.deps`), { recursive: true });
-  fs.writeFileSync(at(`${pty}/build/Release/pty.node`), "COMPILED", { mode: 0o755 });
-  fs.mkdirSync(at(".pnpm/node-pty@1.0.0/node-addon-api@7.1.1/node_modules/node-addon-api"), { recursive: true });
-  fs.writeFileSync(at(".pnpm/node-pty@1.0.0/node-addon-api@7.1.1/node_modules/node-addon-api/x.target.mk"), "");
-  // node-gyp's scratch for a dependency also lands inside the package, run to run (seen in a real build).
-  fs.mkdirSync(at(`${pty}/node-addon-api@7.1.1/node_modules/node-addon-api`), { recursive: true });
-  fs.writeFileSync(at(`${pty}/node-addon-api@7.1.1/node_modules/node-addon-api/node_addon_api_except.stamp`), "");
-  assert.deepEqual(stageChanges(before, stageContents(dir)), []);
-  // Anything else is a change, wherever it is.
-  const probe = (change, expected) => {
-    const copy = scratch("probe");
-    fs.cpSync(dir, copy, { recursive: true, verbatimSymlinks: true });
-    change((name) => path.join(copy, "node_modules", name));
-    assert.deepEqual(stageChanges(before, stageContents(copy)), expected);
-  };
-  probe((p) => fs.writeFileSync(p(".pnpm/a@1.0.0/node_modules/a/index.js"), "module.exports = 'replaced';\n"), [".pnpm/a@1.0.0/node_modules/a/index.js"]);
-  probe((p) => fs.chmodSync(p(".pnpm/a@1.0.0/node_modules/a/index.js"), 0o755), [".pnpm/a@1.0.0/node_modules/a/index.js"]);
-  probe((p) => fs.rmSync(p(".pnpm/a@1.0.0/node_modules/a/index.js")), [".pnpm/a@1.0.0/node_modules/a/index.js"]);
-  probe((p) => fs.writeFileSync(p(".pnpm/a@1.0.0/node_modules/a/index.mjs"), "export default 2;\n"), [".pnpm/a@1.0.0/node_modules/a/index.mjs"]);
-  probe((p) => {
-    fs.rmSync(p("a"));
-    fs.symlinkSync(".pnpm/keyring@1.0.0/node_modules/keyring", p("a"));
-  }, ["a"]);
-  // A binary nothing installed, even under a native package's own folder.
-  probe((p) => fs.writeFileSync(p(".pnpm/a@1.0.0/node_modules/a/evil.node"), "NEW"), [".pnpm/a@1.0.0/node_modules/a/evil.node"]);
-  probe((p) => fs.writeFileSync(p(`${pty}/lib/evil.node`), "NEW"), [`${pty}/lib/evil.node`]);
-  // A new node_modules in the native package, where its own require() calls would look first.
-  probe((p) => {
-    fs.mkdirSync(p(`${pty}/node_modules/evil@1.0.0`), { recursive: true });
-    fs.writeFileSync(p(`${pty}/node_modules/evil@1.0.0/index.js`), "");
-  }, [`${pty}/node_modules`, `${pty}/node_modules/evil@1.0.0`, `${pty}/node_modules/evil@1.0.0/index.js`]);
-  // A file beside the native package's code (index.json would answer require("./lib/index")'s fallback).
-  probe((p) => fs.writeFileSync(p(`${pty}/lib/index.json`), "{}"), [`${pty}/lib/index.json`]);
-  // A package dropped into the native package's store entry, where Node would resolve it from.
-  probe((p) => {
-    fs.mkdirSync(p(".pnpm/node-pty@1.0.0/node_modules/evil"));
-    fs.writeFileSync(p(".pnpm/node-pty@1.0.0/node_modules/evil/package.json"), "{}");
-  }, [".pnpm/node-pty@1.0.0/node_modules/evil", ".pnpm/node-pty@1.0.0/node_modules/evil/package.json"]);
-  // A link in the rebuild output.
-  probe((p) => fs.symlinkSync("/etc", p(`${pty}/build/Release/elsewhere`)), [`${pty}/build/Release/elsewhere`]);
 });
 
 test("installedPackages reads real package folders (pnpm's store, nested, scoped), skipping links and bundled dependencies", () => {

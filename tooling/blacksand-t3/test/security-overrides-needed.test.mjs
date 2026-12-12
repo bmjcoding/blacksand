@@ -40,25 +40,30 @@ test("addOverrides writes the overrides at the top of upstream's overrides map, 
 
 test("the overrides rules write only what the checkout's own lockfile needs, from the file next to it", () => {
   const overrides = readOverrides();
-  const first = overrides[0];
-  const name = first.selector.slice(0, first.selector.lastIndexOf("@"));
-  // Every other override's fix (an outgrown override), and the first one's vulnerable version.
-  const locked = [...new Set([first.selector, ...overrides.slice(1).filter((o) => !o.selector.startsWith(`${name}@`)).map((o) => `${o.selector.slice(0, o.selector.lastIndexOf("@"))}@${o.version}`)])];
   const rules = makeRules({ updater: { node: "/usr/bin/node", launcher: "/opt/t3b/bin/t3", path: "/usr/bin" }, build: null }).filter((r) => r.id.startsWith("deps/security-overrides"));
   assert.equal(rules.length, 2);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bs-overrides-"));
   try {
-    const outgrown = locked.find((pkg) => !pkg.startsWith(`${name}@`));
-    const outgrownName = outgrown.slice(0, outgrown.lastIndexOf("@"));
-    fs.writeFileSync(path.join(root, "pnpm-workspace.yaml"), `catalog:\n  "${name}": ${first.selector.slice(name.length + 1)}\n  "${outgrownName}": ^${outgrown.slice(outgrownName.length + 1)}\noverrides:\n  micromark: 4.0.2\n`);
-    fs.writeFileSync(path.join(root, "pnpm-lock.yaml"), lockWith(locked));
-    assert.deepEqual(applyRules(root, rules), []);
-    const out = fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8");
-    const written = out.split("\n").filter((line) => /^ {2}"[^"]+@>=/.test(line));
-    const sameSpan = overrides.filter((o) => o.selector.startsWith(`${name}@`) && o.version === first.version);
-    assert.deepEqual(written, overrideYamlLines(sameSpan).split("\n"), "only the override the lockfile still needs");
-    assert.match(out, new RegExp(`^ {2}"${name}": ${first.version} # blacksand security override`, "m"), "its catalog entry raised");
-    assert.match(out, new RegExp(`^ {2}"${outgrownName}": \\^${outgrown.slice(outgrownName.length + 1).replaceAll(".", "\\.")}$`, "m"), "an outgrown override's catalog entry left alone");
+    if (overrides.length > 0) {
+      const first = overrides[0];
+      const name = first.selector.slice(0, first.selector.lastIndexOf("@"));
+      const locked = [...new Set([first.selector, ...overrides.slice(1).filter((o) => !o.selector.startsWith(`${name}@`)).map((o) => `${o.selector.slice(0, o.selector.lastIndexOf("@"))}@${o.version}`)])];
+      const outgrown = locked.find((pkg) => !pkg.startsWith(`${name}@`));
+      const outgrownName = outgrown?.slice(0, outgrown.lastIndexOf("@"));
+      fs.writeFileSync(path.join(root, "pnpm-workspace.yaml"), `catalog:\n  "${name}": ${first.selector.slice(name.length + 1)}\n${outgrownName ? `  "${outgrownName}": ^${outgrown.slice(outgrownName.length + 1)}\n` : ""}overrides:\n  micromark: 4.0.2\n`);
+      fs.writeFileSync(path.join(root, "pnpm-lock.yaml"), lockWith(locked));
+      assert.deepEqual(applyRules(root, rules), []);
+      const out = fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8");
+      const written = out.split("\n").filter((line) => /^ {2}"[^"]+@>=/.test(line));
+      const sameSpan = overrides.filter((o) => o.selector.startsWith(`${name}@`) && o.version === first.version);
+      assert.deepEqual(written, overrideYamlLines(sameSpan).split("\n"), "only the override the lockfile still needs");
+      assert.match(out, new RegExp(`^ {2}"${name}": ${first.version} # blacksand security override`, "m"), "its catalog entry raised");
+    } else {
+      fs.writeFileSync(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - apps/*\noverrides:\n  micromark: 4.0.2\n");
+      fs.writeFileSync(path.join(root, "pnpm-lock.yaml"), lockWith(["zod@4.6.6"]));
+      assert.deepEqual(applyRules(root, rules), []);
+      assert.equal(fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8"), "packages:\n  - apps/*\noverrides:\n  micromark: 4.0.2\n");
+    }
     // No lockfile next to it: drift, not a build with every override or none.
     fs.rmSync(path.join(root, "pnpm-lock.yaml"));
     fs.writeFileSync(path.join(root, "pnpm-workspace.yaml"), "overrides:\n  micromark: 4.0.2\n");
