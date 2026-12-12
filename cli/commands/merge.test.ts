@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { runCli } from "../cli.ts";
-import type { Context } from "../../../src/core/command.ts";
-import { fakeClock } from "../../../src/core/clock.ts";
+import type { Context } from "../../src/core/command.ts";
+import { fakeClock } from "../../src/core/clock.ts";
 import {
   defaultPushKey,
   defaultSigningKey,

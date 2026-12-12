@@ -7,7 +7,7 @@
 // import's modules run before any line of this file does. ./blacksand checks
 // too, before it starts Node.
 
-import { EXIT, errorEnvelope } from "../../src/core/envelope.ts";
+import { EXIT, errorEnvelope } from "../src/core/envelope.ts";
 
 /** Prints `text` as --json asked: an error envelope, or a line on stderr. */
 function fail(code: string, text: string) {

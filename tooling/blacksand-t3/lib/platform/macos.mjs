@@ -444,33 +444,6 @@ export default {
     return exec && fs.existsSync(path.join(appPath, "Contents", "Resources", "app.asar")) ? { exec, entry, electron: true } : null;
   },
 
-  /**
-   * The preview's sandbox (lib/preview.mjs): `sandbox-exec` lets the process and
-   * everything it starts reach localhost and nothing else (no DNS either), and
-   * write only under `scratch`. macOS won't run setuid programs in a sandbox, so
-   * `exec` maps the one upstream needs (/bin/ps) to an unprivileged, ad-hoc
-   * signed copy in `scratch`. Returns { wrap(command, args), exec }.
-   */
-  sandbox(scratch) {
-    const profile = [
-      "(version 1)",
-      "(allow default)",
-      "(deny network-outbound)",
-      '(allow network-outbound (remote ip "localhost:*"))',
-      "(deny file-write*)",
-      `(allow file-write* (subpath ${JSON.stringify(scratch)}) (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))`,
-    ].join("\n");
-    const bin = path.join(scratch, "bin");
-    fs.mkdirSync(bin, { recursive: true });
-    const exec = {};
-    for (const program of ["/bin/ps"]) {
-      const copy = path.join(bin, path.basename(program));
-      fs.copyFileSync(program, copy);
-      if (childProcess.spawnSync("codesign", ["--force", "--sign", "-", copy], { stdio: "ignore" }).status === 0) exec[program] = copy;
-    }
-    return { wrap: (command, args) => ["/usr/bin/sandbox-exec", ["-p", profile, command, ...args]], exec };
-  },
-
   /** Whether the desktop app runs from the installed bundle, in any account (servers don't count: lib/platform/app.mjs). */
   isRunning() {
     const processes = childProcess.spawnSync("ps", ["-axww", "-o", "args="], { encoding: "utf8" }).stdout ?? "";

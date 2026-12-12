@@ -6,14 +6,14 @@
 import { isSea } from "node:sea";
 import { fileURLToPath } from "node:url";
 
-import type { Command } from "../../../src/core/command.ts";
-import { EXIT } from "../../../src/core/envelope.ts";
+import type { Command } from "../../src/core/command.ts";
+import { EXIT } from "../../src/core/envelope.ts";
 
-export const T3_CLI = fileURLToPath(new URL("../../../tooling/blacksand-t3/bin/t3", import.meta.url));
+export const T3_CLI = fileURLToPath(new URL("../../tooling/blacksand-t3/bin/t3", import.meta.url));
 
 export const t3: Command = {
   name: "t3",
-  summary: "the T3 package's commands: upgrade, update, check, drift, preview, rollback, …",
+  summary: "the T3 package's commands: upgrade, update, check, drift, rollback, …",
   usage: "blacksand t3 <command> [options]",
   passthrough: true,
   async run(args, ctx) {

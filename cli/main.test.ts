@@ -1,4 +1,4 @@
-// The entry point as a process: tools/cli/main.ts under a preload that refuses and
+// The entry point as a process: cli/main.ts under a preload that refuses and
 // records every filesystem change and child process, and lists the modules
 // that load. It can also make the process look like root (PROBE_UID0) or like
 // a single binary (PROBE_SEA: node:sea becomes a module whose isSea() says yes), neither of which a
@@ -12,8 +12,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const ROOT = fileURLToPath(new URL("../..", import.meta.url));
-const MAIN = join(ROOT, "tools", "cli", "main.ts");
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const MAIN = join(ROOT, "cli", "main.ts");
 
 const PRELOAD = `
 import fs from "node:fs";
@@ -36,7 +36,7 @@ syncBuiltinESMExports();
 process.on("exit", () => fs.writeSync(2, "\\nPROBE " + JSON.stringify({ tried, loaded }) + "\\n"));
 `;
 
-/** Runs tools/cli/main.ts with `args` under the preload, from an empty folder; returns its exit code, output, what it tried and what loaded (paths in this repository). */
+/** Runs cli/main.ts with `args` under the preload, from an empty folder; returns its exit code, output, what it tried and what loaded (paths in this repository). */
 function probe(args: string[], env: Record<string, string> = {}) {
   const away = mkdtempSync(join(tmpdir(), "blacksand-entry-"));
   try {
@@ -61,7 +61,7 @@ test("root is refused before any command's module loads", () => {
     const root = probe(args, { PROBE_UID0: "1", BLACKSAND_T3_ROLE: "builder" });
     assert.equal(root.exit, 4, args.join(" "));
     assert.deepEqual(root.tried, []);
-    assert.deepEqual(root.loaded.sort(), ["package.json", "src/core/envelope.ts", "tools/cli/main.ts"]);
+    assert.deepEqual(root.loaded.sort(), ["package.json", "src/core/envelope.ts", "cli/main.ts"].sort());
   }
   assert.match(probe(["help"], { PROBE_UID0: "1" }).err, /^blacksand: refusing to run as root/);
   assert.equal(JSON.parse(probe(["--json", "help"], { PROBE_UID0: "1" }).out).error.code, "root");

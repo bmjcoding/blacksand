@@ -93,23 +93,10 @@ example, when a self-update landed and its rebuild failed. Neither a restart nor
 The version stamp lists upstream and Blacksand changes and omitted features.
 Optional CLI diagnostics remain available while a build waits:
 
-- **Preview** (`blacksand t3 preview`) opens the waiting build in its own Chrome
-  window. It runs against a copy of your profile, which has your projects, threads
-  and settings but not your secrets. Chrome or Chromium must be installed. On macOS,
-  the preview's server runs in a `sandbox-exec` sandbox:
-  - It can reach localhost and nothing else, not even DNS.
-  - It can write only to its copy of the profile. It can read your projects' files but
-    can't change them.
-  - The agent CLIs show as installed but have no credentials, so they can't send
-    anything.
-  - Closing the window stops the server and deletes the copy.
-
-  Linux has no sandbox for the preview yet, so on Linux it gets an empty profile.
 - `blacksand t3 drift` opens the [build report](upstream-rules.md#the-build-report).
   `blacksand t3 review` gathers the report and every upstream commit since your build
-  for an agent to read. Ask the agent what you'd notice and where to look in the
-  preview. For each feature the build left out, ask whether to re-hook it, retire it
-  or wait.
+  for an agent to read. For each feature the build left out, ask whether to re-hook it,
+  retire it or wait.
 
 ## Hosts
 

@@ -71,8 +71,8 @@ These steps work on Apple silicon or Intel. Run them from your admin account.
    `op whoami` as a check. Under app integration it can say "not signed in" while
    every command works.
 5. **Google Chrome or Chromium.** Install it in `/Applications` on the desktop. A
-   host doesn't need it. Preview and each update's
-   [network check](../building/pipeline.md#the-network-check) use it, and Safari can't
+   host doesn't need it. Each update's
+   [network check](../building/pipeline.md#the-network-check) uses it, and Safari can't
    take its place. Without it, builds still install, but the packaged app isn't
    checked for network calls first.
 6. **GitHub CLI, optional.** Run `brew install gh`, then `gh auth login`. Use it in

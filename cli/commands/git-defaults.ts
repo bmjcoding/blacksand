@@ -7,15 +7,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { GENESIS_ROOT } from "../../../scripts/land-pr.ts";
+import { GENESIS_ROOT } from "../../scripts/land-pr.ts";
 
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const HOMEBREW_SSH_KEYGEN = "/opt/homebrew/bin/ssh-keygen";
 
-/** The clone that owns this CLI (three folders above tools/cli/commands/git-defaults.ts). */
+/** The clone that owns this CLI (two folders above cli/commands/git-defaults.ts). */
 export function cloneRoot(): string {
   return import.meta.url.startsWith("file:")
-    ? path.resolve(fileURLToPath(new URL("../../..", import.meta.url)))
+    ? path.resolve(fileURLToPath(new URL("../..", import.meta.url)))
     : process.cwd();
 }
 

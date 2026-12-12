@@ -1,7 +1,7 @@
-# Blacksand CLI (`tools/cli`)
+# Blacksand CLI (`cli/`)
 
-All `blacksand` (and `bs`) CLI commands live here. The repo root [blacksand](../../blacksand)
-launcher executes `tools/cli/main.ts` directly with Node 24+ (native TypeScript type
+All `blacksand` (and `bs`) CLI commands live here. The repo root [blacksand](../blacksand)
+launcher executes `cli/main.ts` directly with Node 24+ (native TypeScript type
 stripping, zero build step).
 
 ## Commands

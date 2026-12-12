@@ -6,14 +6,14 @@ import * as path from "node:path";
 import { isSea } from "node:sea";
 import { fileURLToPath } from "node:url";
 
-import { emit, usageError, type Command } from "../../../src/core/command.ts";
-import { EXIT, SCHEMA, blacksandInfo, errorEnvelope, type Check, type VerifyEnvelope, type Warning } from "../../../src/core/envelope.ts";
-import { checkHead, type Anchor, type HeadCheck } from "../../../src/trust/check.ts";
-import type { ListedKey } from "../../../src/trust/signers.ts";
-import { localGit } from "../../../src/trust/git.ts";
+import { emit, usageError, type Command } from "../../src/core/command.ts";
+import { EXIT, SCHEMA, blacksandInfo, errorEnvelope, type Check, type VerifyEnvelope, type Warning } from "../../src/core/envelope.ts";
+import { checkHead, type Anchor, type HeadCheck } from "../../src/trust/check.ts";
+import type { ListedKey } from "../../src/trust/signers.ts";
+import { localGit } from "../../src/trust/git.ts";
 
-/** This clone: three folders above tools/cli/commands/verify.ts. */
-const ROOT = path.resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+/** This clone: two folders above cli/commands/verify.ts. */
+const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
 /** How many paths a check's text names. */
 const SHOWN = 5;

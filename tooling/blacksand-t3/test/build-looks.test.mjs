@@ -4,11 +4,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as vm from "node:vm";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { PREFERENCES, bootServer, cdpClient, launchChrome, networkCheck, packagedEgress } from "../lib/looks.mjs";
+import { bootServer, cdpClient, launchChrome, networkCheck, packagedEgress } from "../lib/looks.mjs";
 
 function fakeSocket() {
   const ws = {
@@ -77,15 +76,6 @@ test("booting and stopping a server leaves no timer running", async () => {
   await assert.rejects(bootServer({ exec: process.execPath, entry, electron: false }, home), /server exited with 5/);
   assert.equal(timers(), before);
   fs.rmSync(home, { recursive: true, force: true });
-});
-
-test("the preview's theme is one upstream accepts, set explicitly", () => {
-  const store = new Map();
-  const localStorage = { setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k), getItem: (k) => store.get(k) ?? null };
-  assert.equal(vm.runInNewContext(PREFERENCES, { localStorage }), true);
-  assert.ok(["light", "dark", "system"].includes(store.get("t3code:theme")));
-  assert.equal(store.get("t3code:theme-appearance-mode"), "dark");
-  assert.equal(store.get("t3code:theme-follow-system"), "false");
 });
 
 /** A stand-in HTTP server: listens on loopback, serves CSP, tries `host` (if any), and prints its pairing URL. */

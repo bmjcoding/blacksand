@@ -1,4 +1,4 @@
-// Network tripwire for the update smoke test (and the screenshots and preview),
+// Network tripwire for the update smoke test and packaged network check,
 // loaded via NODE_OPTIONS=--require.
 //
 // Blocks, and appends to $BLACKSAND_T3_TRIPWIRE_LOG, every attempt from this Node
