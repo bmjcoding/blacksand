@@ -52,6 +52,7 @@ test("verify prints the first commit and the listed keys, HEAD's only when they 
   assert.deepEqual(rotated.filter((line) => line.startsWith("HEAD lists: ")), ["HEAD lists: blacksand-recovery ssh-ed25519 SHA256:bhuFlUFnB8tiLTFqYDDTnrE1U1Dlm+CuQ0H8tP7P+EY", "HEAD lists: blacksand-maintainer ssh-ed25519 (unreadable key)"]);
   assert.equal(anchorLines({ roots: [ROOT, HEAD], rootSigners: null, headSigners: null })[0], `first commits: ${ROOT}, ${HEAD} (a single history has one)`);
   assert.match(ANCHOR_NOTE, /can't vouch for itself/);
+  assert.match(ANCHOR_NOTE, /tooling\/blacksand-t3\/docs\/install\/clone\.md/);
 });
 
 test("blacksand verify --json adds the anchor within blacksand.verify/1, and the text names it", async () => {

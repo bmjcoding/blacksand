@@ -51,10 +51,10 @@ cd blacksand
 ./blacksand verify
 ```
 
-`verify` checks that a listed key signed every commit in the clone and that the files on disk
-match the latest commit. It prints the first commit and the keys' fingerprints so you can
-compare them with the verification page. Blacksand doesn't apply configuration yet, so
-`verify` ends with `not verified` (exit 4).
+`verify` checks that a listed key signed the first commit and every later first-parent commit on
+`main`, and that the files on disk match `HEAD`. It prints the first commit and the keys'
+fingerprints so you can compare them with the verification page. Blacksand doesn't apply
+configuration yet, so `verify` ends with `not verified` (exit 4).
 
 ## Quick start
 

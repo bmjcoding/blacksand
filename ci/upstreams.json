@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Every upstream Blacksand tracks (docs/decisions/0003-update-pipeline.md): where its releases are listed, where its pin lives, who may move it, and which client installs it. A pin is { file, json } (a dotted path into a JSON file, with prefix to pick a list entry) or { file, regex } (its first group, on one line); awaiting says what first writes it while it names nothing yet. ci/pipeline/upstreams.test.mjs fails if a pin no longer resolves.",
+  "note": "Historical upstream inventory originally built for the retired update pipeline (docs/decisions/0003-update-pipeline.md, superseded by docs/decisions/0005-signed-pr-adoption.md). Retained as reference metadata; no automated signer moves pins today.",
   "upstreams": [
     { "name": "t3-nightly", "releases": { "kind": "git-tags", "where": "https://github.com/pingdotgg/t3code.git", "pattern": "v*-nightly.*" }, "pin": { "file": "tooling/blacksand-t3/pin.json", "json": "channels.nightly.ref" }, "moves": "signer", "installs": "blacksand-t3: each device's self-update builds it" },
     { "name": "agent-device", "releases": { "kind": "npm", "where": "agent-device" }, "pin": { "file": "tooling/blacksand-t3/pin.json", "json": "deviceTools", "prefix": "agent-device@" }, "moves": "signer", "installs": "blacksand-t3, with a T3 move; a version new to review needs the owner's entry" },

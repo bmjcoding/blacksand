@@ -87,10 +87,10 @@ function world() {
   fs.writeFileSync(published, signers);
   let n = 0;
   /** The block run in a new folder, cloning `url`, with `values` replacing the published ones and `env` added. */
-  const anchor = (values = {}, { url = origin, env = {} } = {}) => {
+  const anchor = (values = {}, { url = origin, env = {}, shell = "sh" } = {}) => {
     const parent = path.join(dir, `run-${n++}`);
     fs.mkdirSync(parent);
-    const ran = spawnSync("sh", ["-c", bootstrap()], { cwd: parent, encoding: "utf8", env: { ...ENV, BLACKSAND_REPO_URL: url, BLACKSAND_ROOT: root, BLACKSAND_CHECKPOINT: checkpoint, BLACKSAND_SIGNERS: published, ...env, ...values } });
+    const ran = spawnSync(shell, ["-c", bootstrap()], { cwd: parent, encoding: "utf8", env: { ...ENV, BLACKSAND_REPO_URL: url, BLACKSAND_ROOT: root, BLACKSAND_CHECKPOINT: checkpoint, BLACKSAND_SIGNERS: published, ...env, ...values } });
     const clone = path.join(parent, "blacksand");
     const files = fs.existsSync(clone) ? fs.readdirSync(clone).filter((name) => name !== ".git") : [];
     return { clone, files, status: ran.status, out: `${ran.stdout}${ran.stderr}`, head: fs.existsSync(clone) ? git(clone, ["rev-parse", "HEAD"]) : null };
@@ -106,6 +106,15 @@ test("the published root, signers and checkpoint anchor a new clone at the check
   assert.deepEqual(run.files.sort(), [".allowed_signers", "README.md"]);
   assert.equal(fs.readFileSync(path.join(run.clone, "README.md"), "utf8"), "2\n", "the checkpoint's files, not the tip's");
   assert.match(run.out, /Good "git" signature for blacksand-maintainer/);
+  assert.match(run.out, new RegExp(`anchored at ${w.checkpoint} in `));
+});
+
+test("the bootstrap block also succeeds under zsh (where $status is read-only)", (t) => {
+  if (!fs.existsSync("/bin/zsh")) return t.skip("/bin/zsh not available");
+  const w = world();
+  const run = w.anchor({}, { shell: "/bin/zsh" });
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.head, w.checkpoint);
   assert.match(run.out, new RegExp(`anchored at ${w.checkpoint} in `));
 });
 

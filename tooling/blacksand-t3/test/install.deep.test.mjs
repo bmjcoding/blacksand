@@ -796,6 +796,27 @@ test("pnpm_installed goes by the binary's bytes, not what it says: the pinned ve
   assert.doesNotMatch(log(true), /install_pnpm/);
 });
 
+test("install.sh can be invoked by relative path from the repository root and preserves non-HOME system PATH entries for as_builder", () => {
+  const repoRoot = path.resolve(ROOT, "../..");
+  // Unknown flag exits 2 *after* SCRIPT_DIR resolution, cd, PNPM_CHECK assignment, and sourcing scripts/host-common.sh.
+  const rel = spawnSync("bash", ["./tooling/blacksand-t3/install.sh", "--unknown-flag-for-test"], { cwd: repoRoot, encoding: "utf8" });
+  assert.equal(rel.status, 2, `relative invocation failed before argument parsing: ${rel.stderr}`);
+  assert.match(rel.stderr, /usage: \.\/install\.sh/);
+
+  // as_builder keeps non-HOME PATH entries (e.g. Nix system profiles) and strips caller HOME paths.
+  const l = layout();
+  const fakeHome = path.join(l.dir, "caller-home");
+  const res = l.fromPrivateHome(
+    `source ${JSON.stringify(path.join(ROOT, "install.sh"))}; ` +
+      `PATH="/run/current-system/sw/bin:$HOME/.local/bin:$PATH" as_builder true`,
+    { HOME: fakeHome },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const [[, args]] = l.starts();
+  assert.match(args, /PATH=\S*\/run\/current-system\/sw\/bin\S*/);
+  assert.doesNotMatch(args, new RegExp(fakeHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
 const REAL = process.env.BLACKSAND_T3_REAL_PNPM;
 test("real pnpm: the pinned binary counts as installed", { skip: !REAL && "set BLACKSAND_T3_REAL_PNPM to the pinned pnpm (<prefix>/lib/node_modules/pnpm/pnpm)" }, () => {
   const prefix = path.resolve(REAL, "..", "..", "..", "..");

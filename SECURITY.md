@@ -21,7 +21,8 @@ There's no bug bounty.
 
 Everything in this repository is in scope:
 
-- the `blacksand` command and its commit trust checks (`src/`, `.allowed_signers`);
+- the `blacksand` CLI, core library, and commit trust checks (`cli/`, `src/`, `.allowed_signers`);
+- the agent gateway (`services/gateway/`);
 - the Kubernetes sandbox, including its proxy, manifests, node egress floor, and run records
   (`substrates/kubernetes/`);
 - blacksand-t3:
@@ -31,8 +32,9 @@ Everything in this repository is in scope:
     `tooling/blacksand-t3/lib/`);
   - self-update and the pin trust rules (`tooling/blacksand-t3/lib/selfupdate.mjs`);
   - the setup scripts (`tooling/blacksand-t3/install.sh`, `tooling/blacksand-t3/scripts/`);
-- the CI workflows and their scripts (`.github/`) and CI on owned machines (`ci/`), including
-  the job table, launcher, guest startup script, image scripts, and signer;
+- repository rulesets and landing hooks (`.github/rulesets.json`, `.githooks/`, `scripts/`) and
+  CI on owned machines (`ci/`), including the job table, launcher, guest startup script, and
+  image scripts;
 - instructions in a README or `docs/` folder that would weaken a machine's security if
   followed as written.
 
@@ -70,8 +72,9 @@ Out of scope:
 
 ## Checking what you run
 
-Every release is a commit on `main` with an SSH signature from a key in `.allowed_signers`.
-The repository's first commit is the genesis root. It lists two keys, each with full authority.
+Every release is a first-parent commit on `main` (typically a `--no-ff` merge of a signed pull
+request) with an SSH signature from a key in `.allowed_signers`. The repository's first commit
+is the genesis root. It lists two keys, each with full authority.
 
 - `blacksand-maintainer`, held on the maintainer's hardware security key, which signs
   commits, pins and tags;

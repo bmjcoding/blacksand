@@ -1,8 +1,9 @@
 # Blacksand CLI (`cli/`)
 
-All `blacksand` (and `bs`) CLI commands live here. The repo root [blacksand](../blacksand)
-launcher executes `cli/main.ts` directly with Node 24+ (native TypeScript type
-stripping, zero build step).
+The `blacksand` (and `bs`) CLI entry point, command registry, and core commands live here
+(`k8s` is registered here from [substrates/kubernetes/](../substrates/kubernetes/README.md)).
+The repo root [blacksand](../blacksand) launcher executes `cli/main.ts` directly with Node 24+
+(native TypeScript type stripping, zero build step).
 
 ## Commands
 
