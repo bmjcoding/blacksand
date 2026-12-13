@@ -1,5 +1,7 @@
-// Reading the proxy's audit back: is it all there, and what did it carry?
-// The proxy numbers every line from 1, opens with `start`, and closes with a
+// Reading the service proxy's audit back (src/service.ts verifies each sealed
+// segment with this): is it all there, and what did it carry? Runs no longer
+// have a proxy of their own: their evidence is the gateway's receipt
+// (gateway.ts). The proxy numbers every line from 1, opens with `start`, and closes with a
 // `sealed` marker that counts every line. Each accepted tunnel, model
 // request or intranet call has one `end`. Anything else (a gap, a cut-off tail, a missing
 // marker, an accept with no end, a full audit) means the evidence is

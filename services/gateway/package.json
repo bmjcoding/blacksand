@@ -2,7 +2,7 @@
   "name": "@blacksand/gateway",
   "version": "0.1.0",
   "private": true,
-  "description": "The Blacksand gateway: one service between agents and the tools and models they use, with a tool policy, a Kill Switch, an audit, and the model provider key held on the agents' behalf.",
+  "description": "The Blacksand gateway: one service per installation between sandboxed agents and the vendors, tools and intranet services they use. It holds the owner's approved logins, relays the genuine CLIs' native requests, meters usage into one hash-chained record stream, and keeps kills, taint and flags in one journal.",
   "license": "MIT",
   "type": "module",
   "engines": {

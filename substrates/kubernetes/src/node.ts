@@ -1,15 +1,15 @@
 // The egress floor: a node's own default-drop for sandbox Pods, in place
 // before any Pod starts, whatever the NetworkPolicy controller is doing.
 //
-// Sandbox Pods (RuntimeClass blacksand-sandbox: gVisor) and proxy Pods
+// Sandbox Pods (RuntimeClass blacksand-sandbox: gVisor) and the gateway
 // (blacksand-proxy: runc) each get their own network on the node, through
 // containerd's per-runtime CNI config: a bridge and an address range of their
 // own. Static nftables rules then let traffic from the sandbox bridge reach
-// only TCP 3128 and 8080 on the proxy range, and nothing on the node itself;
-// IPv6, other Pods, Services, DNS, the API server and the internet are
-// dropped. NetworkPolicy still narrows a sandbox to its own proxy, and the
-// run token stops a sandbox using any other run's proxy, but neither is what
-// holds a new Pod in its first instants: the floor is.
+// only TCP 3128 and 8080 on the gateway's range, and nothing on the node
+// itself; IPv6, other Pods, Services, DNS, the API server and the internet
+// are dropped. NetworkPolicy still narrows a sandbox to the gateway's Pod,
+// and the run key stops a sandbox acting as any other run, but neither is
+// what holds a new Pod in its first instants: the floor is.
 //
 // `blacksand k8s node-setup` prints the root script that installs it on a k3s
 // node, labels the node with the floor's digest, and makes k3s require it at
@@ -161,10 +161,12 @@ export const EKS = {
   candidate: { floor: "blacksand-floor-candidate", pool: "blacksand-egress-candidate" },
   taint: { sandbox: "blacksand-sandbox", egress: "blacksand-egress" },
   /**
-   * The cluster's own networking DaemonSets (cluster.yaml's add-ons), the only Pods besides run proxies an egress node may
-   * hold. They use the node's own address, on ports other than the proxy's (none listens on 3128 or 8080).
+   * The cluster's own DaemonSets, the only Pods besides the gateway an egress node may hold, and whether each runs on the
+   * node's network: the networking add-ons (cluster.yaml) on the node's own address, and the EBS CSI driver's node plugin,
+   * which the state volume's ReadWriteOncePod class needs, on a Pod address in the proxy range. A run refuses one that
+   * declares a floor port (3128 or 8080), which the floor admits there.
    */
-  daemons: ["aws-node", "kube-proxy", "eks-pod-identity-agent"],
+  daemons: { "aws-node": { hostNetwork: true }, "kube-proxy": { hostNetwork: true }, "ebs-csi-node": { hostNetwork: false } },
   /** gVisor release-20261026.0 for arm64 (Graviton), the lab's; its published .sha512, fetched 2026-11-01. */
   gvisor: {
     url: "https://storage.googleapis.com/gvisor/releases/release/20261026.0/aarch64/gvisor.tar.zstd",

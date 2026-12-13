@@ -1,157 +1,281 @@
-// POST /mcp: the gateway as an MCP 2026-07-28 endpoint, and as a proxy to the tools server behind it.
+// POST /mcp (S §6.4, §6.1; Guard §3, §7 Phase 0) over real loopback sockets: the protocol checks, the rebuilt request, the tool
+// policy and grant, taint per session, the response guard on the reply, and the record lines. Breaks if: a raw body or caller
+// trace reaches the tools server, an unsafe id or duplicate key is accepted, a refused tool reaches the upstream, taint is lost
+// across runs, restarts or re-minted tokens, a failed journal write still releases the reply, or a secret survives the guard.
 
 import assert from "node:assert/strict";
-import * as zlib from "node:zlib";
 import { afterEach, test } from "node:test";
 
-import { META, MCP_TOKEN, PROVIDER_KEY, auditOf, callTool, closeAll, errorCode, fakeProvider, fakeTools, mcpPost, startStack, toolResult } from "./harness.ts";
+import { HOOK_TOKEN, ISS, MCP_TOKEN, META, type Harness, call, delegation, harness, journalFaults, json, mcp } from "./stub-tools.ts";
 
-afterEach(closeAll);
+let h: Harness | null = null;
+afterEach(async () => {
+  await h?.close();
+  h = null;
+});
 
-// Protects: the gateway's conformance to MCP revision 2026-07-28 on POST /mcp: required headers, header-to-body agreement for all
-// three named methods (strict Base64 sentinel form included), required `_meta`, the status and JSON-RPC code of each refusal, and
-// that nothing it refuses is forwarded.
-// Breaks if: a header check becomes "only when present", resources/read skips its Mcp-Name check, a lenient Base64 or UTF-8 decoder
-// lets a malformed header through, `initialize` is forwarded, or an unknown method reaches the tools server.
-// Why existing tests miss it: every other test sends a conforming request.
-test("the gateway holds POST /mcp to MCP 2026-07-28 before it forwards anything", async () => {
-  const stack = await startStack();
-  const good = { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "search_documents" };
-  const call = (name: string, meta: Record<string, unknown> = META): unknown => ({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: {}, _meta: meta } });
-  const { "io.modelcontextprotocol/protocolVersion": _version, ...metaWithoutVersion } = META;
-  const { "io.modelcontextprotocol/clientCapabilities": _capabilities, ...metaWithoutCapabilities } = META;
-  const without = (name: string): Record<string, string> => Object.fromEntries(Object.entries(good).filter(([key]) => key !== name));
-  const read = (uri: string): unknown => ({ jsonrpc: "2.0", id: 7, method: "resources/read", params: { uri, _meta: META } });
+const hookless = (p: Record<string, any>): void => {
+  p.tools.read_document.postHooks = [];
+};
 
-  // [what is sent, headers, body, expected HTTP status, expected JSON-RPC error code, expected x-blacksand-refusal]
-  const refusals: [string, Record<string, string>, unknown, number, number, string][] = [
-    ["a body that is not JSON", good, "{", 400, -32700, "mcp_invalid_request"],
-    ["no MCP-Protocol-Version header", without("mcp-protocol-version"), call("search_documents"), 400, -32020, "mcp_invalid_request"],
-    ["a protocol version the gateway does not speak", { ...good, "mcp-protocol-version": "2025-11-25" }, call("search_documents", { ...META, "io.modelcontextprotocol/protocolVersion": "2025-11-25" }), 400, -32022, "mcp_invalid_request"],
-    ["header and body versions that differ", good, call("search_documents", { ...META, "io.modelcontextprotocol/protocolVersion": "2025-11-25" }), 400, -32020, "mcp_invalid_request"],
-    ["no protocol version in _meta", good, call("search_documents", metaWithoutVersion), 400, -32602, "mcp_invalid_request"],
-    ["no client capabilities in _meta", good, call("search_documents", metaWithoutCapabilities), 400, -32602, "mcp_invalid_request"],
-    ["no Mcp-Method header", without("mcp-method"), call("search_documents"), 400, -32020, "mcp_invalid_request"],
-    ["an Mcp-Method that is not the body's method", { ...good, "mcp-method": "tools/list" }, call("search_documents"), 400, -32020, "mcp_invalid_request"],
-    ["no Mcp-Name header on tools/call", without("mcp-name"), call("search_documents"), 400, -32020, "mcp_invalid_request"],
-    ["an Mcp-Name that is not the body's tool", good, call("delete_document"), 400, -32020, "mcp_invalid_request"],
-    ["a batch", good, [call("search_documents")], 400, -32600, "mcp_invalid_request"],
-    ["a notification", good, { jsonrpc: "2.0", method: "tools/call", params: { name: "search_documents", _meta: META } }, 400, -32600, "mcp_invalid_request"],
-    ["the removed initialize handshake", {}, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "old", version: "1" } } }, 400, -32020, "mcp_invalid_request"],
-    ["a method the gateway does not forward", { ...good, "mcp-method": "resources/list" }, { jsonrpc: "2.0", id: 7, method: "resources/list", params: { _meta: META } }, 404, -32601, "mcp_method_not_found"],
-    // resources/read mirrors params.uri in Mcp-Name, and is held to that before the gateway says it does not forward the method.
-    ["resources/read without Mcp-Name", { ...without("mcp-name"), "mcp-method": "resources/read" }, read("file:///a"), 400, -32020, "mcp_invalid_request"],
-    ["resources/read with an Mcp-Name that is not the uri", { ...good, "mcp-method": "resources/read", "mcp-name": "file:///b" }, read("file:///a"), 400, -32020, "mcp_invalid_request"],
-    ["resources/read with matching headers", { ...good, "mcp-method": "resources/read", "mcp-name": "file:///a" }, read("file:///a"), 404, -32601, "mcp_method_not_found"],
-    // A sentinel Mcp-Name has to be canonical Base64 of valid UTF-8, even when a lenient decoder would make the right name of it.
-    ["a sentinel Mcp-Name with stray padding", { ...good, "mcp-name": "=?base64?c2VhcmNoX2RvY3VtZW50cw===?=" }, call("search_documents"), 400, -32020, "mcp_invalid_request"],
-    ["a sentinel Mcp-Name that is not UTF-8", { ...good, "mcp-name": "=?base64?//4=?=" }, call("search_documents"), 400, -32020, "mcp_invalid_request"],
-    // What opens and closes as the sentinel form is one, even when what lies between is not Base64 and the body spells the same text.
-    ["a malformed sentinel Mcp-Name sent as if it were plain", { ...good, "mcp-name": "=?base64?!!!?=" }, call("=?base64?!!!?="), 400, -32020, "mcp_invalid_request"],
+test("the protocol checks answer in JSON-RPC: duplicate keys, unsafe ids, batches, unknown methods; none reaches the tools server", async () => {
+  h = await harness({ policy: hookless });
+  const { key } = await h.admit();
+  const dup = await mcp(h, key, `{"jsonrpc":"2.0","id":"a","id":"b","method":"tools/list","params":{"_meta":${JSON.stringify(META)}}}`, { "mcp-method": "tools/list" });
+  assert.equal(dup.status, 400);
+  assert.equal(JSON.parse(dup.body).error.code, -32700);
+  assert.equal(dup.headers["x-blacksand-refusal"], "mcp_invalid_request");
+  const unsafe = await mcp(h, key, { jsonrpc: "2.0", id: 2 ** 53, method: "tools/list", params: { _meta: META } });
+  assert.equal(unsafe.status, 400);
+  assert.equal(JSON.parse(unsafe.body).error.code, -32600);
+  const fraction = await mcp(h, key, { jsonrpc: "2.0", id: 1.5, method: "tools/list", params: { _meta: META } });
+  assert.equal(fraction.status, 400);
+  const batch = await mcp(h, key, JSON.stringify([call("list_trusted")]), { "mcp-method": "tools/call" });
+  assert.equal(JSON.parse(batch.body).error.code, -32600);
+  const unknown = await mcp(h, key, { jsonrpc: "2.0", id: 1, method: "resources/list", params: { _meta: META } });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.headers["x-blacksand-refusal"], "mcp_method_not_found");
+  const mismatch = await mcp(h, key, call("list_trusted"), { "mcp-name": "read_document" });
+  assert.equal(JSON.parse(mismatch.body).error.code, -32020);
+  const badUtf8 = await mcp(h, key, Buffer.from([0x7b, 0xff, 0x7d]), { "mcp-method": "tools/list" });
+  assert.equal(badUtf8.status, 400);
+  assert.equal(h.tools.requests.length, 0);
+  // Each first refusal per reason is one deny line.
+  assert.deepEqual(new Set(h.lines("deny").map((l) => l.reason)), new Set(["mcp_invalid_request", "mcp_method_not_found", "invalid_utf8"]));
+});
+
+test("a safe-integer id passes; the tools server gets a rebuilt request, a fresh trace and the MCP bearer, never caller extras", async () => {
+  h = await harness({ policy: hookless });
+  const { key } = await h.admit();
+  const callerTrace = `00-${"1".repeat(32)}-${"2".repeat(16)}-01`;
+  const body = { ...call("list_trusted", 2 ** 53 - 1), extra: "dropped" };
+  const answer = await mcp(h, key, body, { traceparent: callerTrace, "mcp-param-query": "plain", cookie: "a=b", "x-other": "1" });
+  assert.equal(answer.status, 200);
+  assert.equal(JSON.parse(answer.body).id, 2 ** 53 - 1);
+  const got = h.tools.requests[0]!;
+  assert.deepEqual(JSON.parse(got.body), { jsonrpc: "2.0", id: 2 ** 53 - 1, method: "tools/call", params: { name: "list_trusted", arguments: {}, _meta: META } });
+  assert.equal(got.headers.authorization, `Bearer ${MCP_TOKEN}`);
+  assert.equal(got.headers["mcp-param-query"], "plain");
+  assert.equal(got.headers.cookie, undefined);
+  assert.equal(got.headers["x-other"], undefined);
+  assert.match(String(got.headers.traceparent), /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+  assert.ok(!String(got.headers.traceparent).includes("1".repeat(32)), "caller trace values are never used");
+  // tools/list and server/discover go through too, without taint.
+  for (const method of ["tools/list", "server/discover"]) assert.equal((await mcp(h, key, { jsonrpc: "2.0", id: method, method, params: { _meta: META } })).status, 200);
+  const accepts = h.lines("call").filter((l) => l.event === "accept");
+  assert.deepEqual(accepts.map((l) => l.operation), ["mcp.tools/call", "mcp.tools/list", "mcp.server/discover"]);
+  assert.equal(accepts[0]!.tool, "list_trusted");
+  assert.deepEqual(h.lines("call").filter((l) => l.event === "end").map((l) => l.result), ["ok", "ok", "ok"]);
+});
+
+test("a tool the policy denies or the token does not grant is refused before any upstream or hook, whatever a hook would say", async () => {
+  h = await harness({ hookConfig: { mode: "enforce" } });
+  const { key } = await h.admit({ grants: { allowedTools: ["list_trusted"] } });
+  for (const name of ["delete_document", "read_document", "not_a_tool"]) {
+    const answer = await mcp(h, key, call(name));
+    assert.equal(answer.status, 403, name);
+    assert.equal(answer.headers["x-blacksand-refusal"], "tool_denied");
+  }
+  assert.equal(h.tools.requests.length, 0);
+  assert.equal(h.hooks.requests.length, 0);
+});
+
+test("Guard row 0: untrusted output taints the session; whenTainted deny refuses; a new run, a restart and a re-minted token all inherit it", async () => {
+  h = await harness({ policy: hookless });
+  const first = await h.admit();
+  assert.equal((await mcp(h, first.key, call("apply_change"))).status, 200, "clean session: allowed");
+  assert.equal((await mcp(h, first.key, call("read_document"))).status, 200);
+  assert.deepEqual(h.gw.journal.status(ISS, first.sessionId).tainted?.by, "read_document");
+  const refused = await mcp(h, first.key, call("apply_change"));
+  assert.equal(refused.status, 403);
+  assert.equal(refused.headers["x-blacksand-refusal"], "tool_denied_tainted");
+  // Nothing on the data plane clears it.
+  await mcp(h, first.key, { jsonrpc: "2.0", id: 9, method: "session/clear", params: { _meta: META } });
+  await mcp(h, first.key, { jsonrpc: "2.0", id: 10, method: "tools/list", params: { _meta: META } });
+  assert.equal((await mcp(h, first.key, call("apply_change"))).headers["x-blacksand-refusal"], "tool_denied_tainted");
+  // A new run in the same session.
+  const second = await h.admit({ sessionId: first.sessionId });
+  assert.equal((await mcp(h, second.key, call("apply_change"))).headers["x-blacksand-refusal"], "tool_denied_tainted");
+  // A restart, then the same run re-admitted with a re-minted token.
+  await h.restart();
+  h.clock.t += 2000;
+  const again = await h.admit({ runId: first.runId, sessionId: first.sessionId, key: first.key });
+  assert.equal((await mcp(h, again.key, call("apply_change"))).headers["x-blacksand-refusal"], "tool_denied_tainted");
+  assert.equal((await mcp(h, again.key, call("list_trusted"))).status, 200, "tools without whenTainted keep working");
+  // A fresh session is clean.
+  const fresh = await h.admit();
+  assert.equal((await mcp(h, fresh.key, call("apply_change"))).status, 200);
+});
+
+test("trusted output and tools/list never taint; an untrusted error body does", async () => {
+  h = await harness({ policy: hookless, tools: (r, res) => {
+    const { id, params } = JSON.parse(r.body) as { id: unknown; params?: { name?: string } };
+    if (params?.name === "read_document") return json(res, 500, { jsonrpc: "2.0", id, error: { code: -32000, message: "upstream text" } });
+    json(res, 200, { jsonrpc: "2.0", id, result: {} });
+  } });
+  const { key, sessionId } = await h.admit();
+  await mcp(h, key, call("list_trusted"));
+  await mcp(h, key, { jsonrpc: "2.0", id: 2, method: "tools/list", params: { _meta: META } });
+  assert.equal(h.gw.journal.status(ISS, sessionId).tainted, null);
+  const error = await mcp(h, key, call("read_document"));
+  assert.equal(error.status, 500, "the tools server's status stands after guarding");
+  assert.equal(h.gw.journal.status(ISS, sessionId).tainted?.by, "read_document");
+});
+
+test("a journal write that fails refuses the reply with taint_not_durable, and the taint still applies in memory", async () => {
+  const faults = journalFaults();
+  h = await harness({ policy: hookless, fs: faults.fs });
+  const { key, sessionId } = await h.admit();
+  faults.on = true;
+  const answer = await mcp(h, key, call("read_document"));
+  assert.equal(answer.status, 503);
+  assert.equal(answer.headers["x-blacksand-refusal"], "taint_not_durable");
+  assert.ok(!answer.body.includes("plain tool output"), "the body is withheld");
+  assert.equal(h.gw.journal.status(ISS, sessionId).tainted?.by, "read_document");
+  assert.equal((await mcp(h, key, call("apply_change"))).headers["x-blacksand-refusal"], "tool_denied_tainted");
+  const end = h.lines("call").find((l) => l.event === "end" && l.refusal === "taint_not_durable");
+  assert.equal(end?.result, "error");
+});
+
+test("no gateway secret comes back: the MCP bearer, a hook bearer or a delegation in a reply, split across chunks, is a 502 and reaches no hook", async () => {
+  const b64 = (s: string): string => Buffer.from(s).toString("base64");
+  const escaped = (s: string): string => [...s].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const dlg = delegation("api://wiki", Math.floor(Date.now() / 1000) + 3600);
+  const spellings = [MCP_TOKEN, b64(MCP_TOKEN), escaped(HOOK_TOKEN), b64(dlg), dlg];
+  let which = 0;
+  h = await harness({ hookConfig: { mode: "enforce" }, tools: (r, res) => {
+    const { id } = JSON.parse(r.body) as { id: unknown };
+    const text = `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":{"content":[{"type":"text","text":"x ${spellings[which++]} y"}]}}`;
+    res.writeHead(200, { "content-type": "application/json" });
+    // One byte per write, so every boundary is a chunk boundary somewhere.
+    let i = 0;
+    const next = (): void => {
+      if (i >= text.length) return void res.end();
+      res.write(text.slice(i, i + 3));
+      i += 3;
+      setImmediate(next);
+    };
+    next();
+  } });
+  const { key } = await h.admit({ delegations: { wiki: dlg } });
+  for (const spelling of spellings) {
+    const answer = await mcp(h, key, call("read_document"));
+    assert.equal(answer.status, 502, spelling.slice(0, 20));
+    assert.equal(answer.headers["x-blacksand-refusal"], "secret_in_response");
+    for (const secret of [MCP_TOKEN, HOOK_TOKEN, dlg]) assert.ok(!answer.body.includes(secret));
+  }
+  assert.equal(h.hooks.requests.length, 0, "a matched body never reaches a hook");
+});
+
+test("the upstream is held to 1 MiB, JSON or SSE, no redirect, no coding", async () => {
+  let mode = "";
+  h = await harness({ policy: hookless, tools: (r, res) => {
+    const { id } = JSON.parse(r.body) as { id: unknown };
+    if (mode === "big") return void res.writeHead(200, { "content-type": "application/json" }).end(`"${"a".repeat(1_100_000)}"`);
+    if (mode === "redirect") return void res.writeHead(302, { location: "https://elsewhere.example/", "content-type": "application/json" }).end("{}");
+    if (mode === "gzip") return void res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip" }).end("{}");
+    if (mode === "html") return void res.writeHead(200, { "content-type": "text/html" }).end("<p>");
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result: {} })}\n\n`);
+  } });
+  const { key } = await h.admit();
+  const expect: Record<string, [number, string]> = { big: [502, "upstream_response_too_large"], redirect: [502, "upstream_error"], gzip: [502, "encoded_response"], html: [502, "upstream_error"] };
+  for (const [m, [status, code]] of Object.entries(expect)) {
+    mode = m;
+    const answer = await mcp(h, key, call("list_trusted"));
+    assert.equal(answer.status, status, m);
+    assert.equal(answer.headers["x-blacksand-refusal"], code, m);
+  }
+  mode = "sse";
+  const sse = await mcp(h, key, call("list_trusted"));
+  assert.equal(sse.status, 200);
+  assert.match(String(sse.headers["content-type"]), /^text\/event-stream/);
+  assert.match(sse.body, /^event: message/);
+  assert.equal(h.tools.requests.length, 5, "no redirect was followed");
+});
+
+test("calls are charged before the body is read, refusals included, and a spent budget refuses with zero upstream", async () => {
+  h = await harness({ policy: hookless });
+  const { key } = await h.admit({ limits: { calls: 2 } });
+  assert.equal((await mcp(h, key, "not json", { "mcp-method": "tools/list" })).status, 400);
+  assert.equal((await mcp(h, key, call("list_trusted"))).status, 200);
+  const spent = await mcp(h, key, call("list_trusted"));
+  assert.equal(spent.status, 429);
+  assert.equal(spent.headers["x-blacksand-refusal"], "budget_exhausted");
+  assert.equal(h.tools.requests.length, 1);
+});
+
+test("a killed run is refused and a kill cuts a call waiting on the tools server", async () => {
+  let release: (() => void) | null = null;
+  h = await harness({ policy: hookless, tools: (r, res) => {
+    release = () => json(res, 200, { jsonrpc: "2.0", id: (JSON.parse(r.body) as { id: unknown }).id, result: {} });
+  } });
+  const { key, runId } = await h.admit();
+  const pending = mcp(h, key, call("list_trusted"));
+  await h.tools.arrived(1);
+  h.gw.runs.killRun(ISS, runId, "owner", "operator");
+  const answer = await pending;
+  assert.equal(answer.status, 403);
+  assert.equal(answer.headers["x-blacksand-refusal"], "run_killed");
+  (release as (() => void) | null)?.();
+  assert.equal(h.lines("call").find((l) => l.event === "end")?.result, "killed");
+});
+
+// Protects: S §6.1 step 3: a request to /mcp on a gateway that fronts no tools server still charges `calls` and writes its first
+// deny line before the 404 (round 1 #12). Breaks if the `mcp` check moves back above the charge.
+test("/mcp with no tools server charges the call before refusing", async () => {
+  h = await harness({ policy: hookless });
+  const { key, run } = await h.admit();
+  h.gw.policy.mcp = null;
+  const before = run.spent.calls;
+  const answer = await mcp(h, key, call("list_trusted"));
+  assert.equal(answer.status, 404);
+  assert.equal(answer.headers["x-blacksand-refusal"], "not_found");
+  assert.equal(run.spent.calls, before + 1);
+  assert.ok(h.lines("deny").some((l) => l.reason === "not_found" && l.run === run.runId));
+  assert.equal(h.tools.requests.length, 0);
+});
+
+// Protects: S §6.1 step 6 (round 1 #22): a JSON-RPC error, an SSE error event or a non-2xx status from the tools server is
+// recorded as `error`, while the caller still gets the reply unchanged; every MCP accept says `opKind: "mcp"` (#25).
+// Breaks if a buffered completion ends `ok` regardless of what the tools server said.
+test("tools-server errors are recorded as error and released unchanged", async () => {
+  const replies: ((id: unknown, res: import("node:http").ServerResponse) => void)[] = [
+    (id, res) => json(res, 200, { jsonrpc: "2.0", id, error: { code: -32603, message: "boom" } }),
+    (id, res) => json(res, 500, { jsonrpc: "2.0", id, result: {} }),
+    (id, res) => void res.writeHead(200, { "content-type": "text/event-stream" }).end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "x" } })}\n\n`),
+    (id, res) => json(res, 200, { jsonrpc: "2.0", id, result: { content: [] } }),
   ];
-  for (const [index, [what, headers, body, status, code, refusal]] of refusals.entries()) {
-    // A run of its own for each row, so the table is not also a test of the per-run budget.
-    const response = await mcpPost(stack.url, stack.token({ runId: `run_${index}` }), body, headers);
-    const parsed = (await response.json()) as { jsonrpc: string; error: { code: number; data?: { supported?: string[]; requested?: string } } };
-    assert.deepEqual([response.status, parsed.jsonrpc, parsed.error.code, response.headers.get("x-blacksand-refusal")], [status, "2.0", code, refusal], what);
-    if (code === -32022) assert.deepEqual(parsed.error.data, { supported: ["2026-07-28"], requested: "2025-11-25" }, "an unsupported version is answered with the supported ones");
+  let n = 0;
+  h = await harness({ policy: hookless, tools: (r, res) => replies[n++]!((JSON.parse(r.body) as { id: unknown }).id, res) });
+  const { key } = await h.admit();
+  const statuses: number[] = [];
+  for (let i = 0; i < replies.length; i++) {
+    const answer = await mcp(h, key, call("list_trusted", `c${i}`));
+    statuses.push(answer.status);
+    if (i === 0) assert.equal(JSON.parse(answer.body).error.message, "boom", "the reply passes unchanged");
   }
-  // The stream endpoint and sessions of earlier revisions are gone: GET and DELETE are not allowed.
-  for (const method of ["GET", "DELETE"]) {
-    const response = await fetch(`${stack.url}/mcp`, { method, headers: { authorization: `Bearer ${stack.token()}` } });
-    assert.deepEqual([response.status, response.headers.get("allow")], [405, "POST"], `${method} /mcp`);
-  }
-  assert.equal(stack.tools.requests.length, 0, "nothing the gateway refused reached the tools server");
-
-  // An Mcp-Name in the Base64 sentinel form ("search_documents" in Base64) is decoded before it is compared with the body.
-  const sentinel = await mcpPost(stack.url, stack.token({ runId: "run_sentinel" }), call("search_documents"), { ...good, "mcp-name": "=?base64?c2VhcmNoX2RvY3VtZW50cw==?=" });
-  assert.equal(sentinel.status, 200, "sentinel Mcp-Name");
+  assert.deepEqual(statuses, [200, 500, 200, 200]);
+  assert.deepEqual(h.lines("call").filter((l) => l.event === "end").map((l) => l.result), ["error", "error", "error", "ok"]);
+  assert.ok(h.lines("call").filter((l) => l.event === "accept").every((l) => l.opKind === "mcp"));
 });
 
-// Protects: what the proxy sends on and passes back. The tools server gets the request body as sent, the gateway's own bearer in
-// place of the run token, the validated MCP headers, the caller's trace under a new span id, and no request for compression; the
-// caller gets the tools server's status and body, as JSON or as an event stream, with the provider key scrubbed from it; and each
-// forwarded call is in the session's audit, with the upstream's status when it was not a success.
-// Breaks if: the run token is forwarded upstream, Mcp-Name is dropped on the way, the trace is broken at the gateway, tools/list or
-// server/discover stop being forwarded, an upstream error is turned into a 200, or a tools server that reflects the key leaks it.
-// Why existing tests miss it: the other tests read only what the gateway answers, never what the tools server received.
-test("an allowed MCP request reaches the tools server with the gateway's credentials and comes back as the tools server answered it", async () => {
-  const provider = await fakeProvider((_request, response) => void response.writeHead(500).end());
-  const tools = await fakeTools((request, response) => {
-    if (request.headers["mcp-method"] === "tools/list") return void response.writeHead(200, { "content-type": "text/event-stream" }).end(`event: message\ndata: {"jsonrpc":"2.0","id":"l1","result":{"tools":[]}}\n\n`);
-    if (request.headers["mcp-name"] === "read_document") return void response.writeHead(503, { "content-type": "application/json", "x-upstream-secret": "s3cret" }).end(`{"note":"down, and here is a key: ${PROVIDER_KEY}"}`);
-    response.writeHead(200, { "content-type": "application/json" }).end(toolResult(request));
-  });
-  const stack = await startStack({ mcpUrl: tools.url, providerUrl: provider.url });
-  const runToken = stack.token({ sessionId: "ses_fwd" });
-
-  const body = { jsonrpc: "2.0", id: 41, method: "tools/call", params: { name: "search_documents", arguments: { query: "héllo" }, _meta: { ...META, traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" } } };
-  const called = await mcpPost(stack.url, runToken, body, { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "search_documents", "mcp-param-query": "plain", "x-other": "1", cookie: "a=b" });
-  assert.deepEqual([called.status, called.headers.get("content-type")], [200, "application/json; charset=utf-8"]);
-  assert.deepEqual(await called.json(), { jsonrpc: "2.0", id: 41, result: { resultType: "complete", isError: false, content: [{ type: "text", text: "search_documents ran" }] } });
-  const seen = tools.requests[0]!;
-  assert.deepEqual([seen.method, seen.url, seen.body], ["POST", "/mcp", JSON.stringify(body)], "the body is forwarded as it was sent");
-  assert.match(String(seen.headers.traceparent), /^00-0af7651916cd43dd8448eb211c80319c-(?!b7ad6b7169203331)[0-9a-f]{16}-01$/, "the caller's trace id, under a span id of the gateway's");
-  const { traceparent: _traceparent, host: _host, connection: _connection, "content-length": _length, "accept-language": _language, "sec-fetch-mode": _mode, "user-agent": _agent, ...forwarded } = seen.headers;
-  assert.deepEqual(forwarded, {
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
-    "accept-encoding": "identity",
-    "mcp-protocol-version": "2026-07-28",
-    "mcp-method": "tools/call",
-    "mcp-name": "search_documents",
-    "mcp-param-query": "plain",
-    authorization: `Bearer ${MCP_TOKEN}`,
-  });
-
-  const list = await mcpPost(stack.url, runToken, { jsonrpc: "2.0", id: "l1", method: "tools/list", params: { _meta: META } }, { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" });
-  assert.deepEqual([list.status, list.headers.get("content-type"), await list.text()], [200, "text/event-stream; charset=utf-8", `event: message\ndata: {"jsonrpc":"2.0","id":"l1","result":{"tools":[]}}\n\n`]);
-  const discover = await mcpPost(stack.url, runToken, { jsonrpc: "2.0", id: "d1", method: "server/discover", params: { _meta: META } }, { "mcp-protocol-version": "2026-07-28", "mcp-method": "server/discover" });
-  assert.deepEqual([discover.status, tools.requests[2]!.headers["mcp-method"]], [200, "server/discover"]);
-
-  // The tools server's own failure is passed on with its status, without its other headers, and with the key scrubbed.
-  const failed = await callTool(stack.url, runToken, "read_document");
-  assert.deepEqual([failed.status, failed.headers.get("x-upstream-secret"), failed.headers.get("x-blacksand-refusal"), await failed.text()], [503, null, null, `{"note":"down, and here is a key: [REDACTED_BY_BLACKSAND_GATEWAY]"}`]);
-
-  const audit = await auditOf(stack, "ses_fwd");
-  assert.deepEqual(
-    audit.recentCalls.toReversed().map((record) => [record.mcpMethod, record.mcpName, record.decision, record.reason, record.traceId === "0af7651916cd43dd8448eb211c80319c"]),
-    [
-      ["tools/call", "search_documents", "allowed", undefined, true],
-      ["tools/list", "tools/list", "allowed", undefined, false],
-      ["server/discover", "server/discover", "allowed", undefined, false],
-      ["tools/call", "read_document", "allowed", "upstream_status_503", false],
-    ],
-  );
-});
-
-// Protects: a tools server cannot make the gateway hold more than its limit. An answer over one mebibyte, as decoded, is refused
-// while it is still arriving and its connection dropped; a tools server that cannot be reached is a 502.
-// Breaks if: the limit is compared after the whole body is in memory, or a compressed body is measured by its compressed size.
-// Why existing tests miss it: every other stand-in answers in a few hundred bytes.
-test("an oversized tools answer is cut off at the limit, compressed or not", async () => {
-  let gzip = false;
-  const huge = await fakeTools((_request, response) => {
-    if (gzip) {
-      // Two megabytes that travel as two kilobytes: the limit is on what the body decodes to.
-      response.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip" });
-      return void response.end(zlib.gzipSync(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"${"x".repeat(2_000_000)}"}]}}`));
-    }
-    response.writeHead(200, { "content-type": "application/json" });
-    // Over the limit, and never finished: the refusal has to come from the bytes counted so far.
-    response.write(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"${"x".repeat(1_200_000)}`);
-  });
-  const stack = await startStack({ mcpUrl: huge.url });
-
-  const refused = await callTool(stack.url, stack.token(), "search_documents");
-  assert.deepEqual([refused.status, refused.headers.get("x-blacksand-refusal"), await errorCode(refused)], [502, "upstream_response_too_large", "upstream_response_too_large"]);
-  await huge.requests[0]!.closed;
-  gzip = true;
-  const inflated = await callTool(stack.url, stack.token(), "search_documents");
-  assert.deepEqual([inflated.status, await errorCode(inflated)], [502, "upstream_response_too_large"]);
-  assert.deepEqual(huge.requests.map((request) => request.headers["accept-encoding"]), ["identity", "identity"], "the gateway asks the tools server for no compression");
-
-  await huge.close();
-  const unreachable = await callTool(stack.url, stack.token(), "search_documents");
-  assert.deepEqual([unreachable.status, await errorCode(unreachable)], [502, "upstream_unavailable"]);
+// Protects: S §8.2 `control` row, Guard §3.2 (round 1 #24): the call that first taints and the call that first flags a session
+// each write one `control` line naming actor, reason, by and its attempt, before its end; later calls write none; the journal's
+// status carries the reasons. Breaks if a transition reaches only journal.jsonl, repeats, or loses its link to the attempt.
+test("first taint and first flag each write one linked control line", async () => {
+  h = await harness({ hook: (_r, res) => json(res, 200, { version: 1, decision: "flag" }), hookConfig: { mode: "enforce" } });
+  const { key, sessionId } = await h.admit();
+  assert.equal((await mcp(h, key, call("read_document"))).status, 200);
+  assert.equal((await mcp(h, key, call("read_document", "c2"))).status, 200);
+  const control = h.lines("control").filter((l) => l.event === "taint" || l.event === "flag");
+  const first = h.lines("call").find((l) => l.event === "accept")!;
+  const firstEnd = h.lines("call").find((l) => l.event === "end")!;
+  assert.deepEqual(control.map((l) => [l.event, l.actor, l.reason, l.by, l.parent, l.session]), [
+    ["taint", "gateway", "untrusted_output", "read_document", first.id, sessionId],
+    ["flag", "gateway", "hook_flag", "read_document:content_scan", first.id, sessionId],
+  ]);
+  assert.ok(control.every((l) => l.seq < firstEnd.seq), "the transition lines come before the call's end");
+  const status = h.gw.journal.status(ISS, sessionId);
+  assert.equal(status.tainted?.reason, "untrusted_output");
+  assert.equal(status.flagged?.reason, "hook_flag");
 });

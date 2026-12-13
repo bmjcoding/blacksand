@@ -13,8 +13,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { SERVICE_VERSION } from "../src/telemetry.ts";
-
 const SERVICE = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const ROOT = path.dirname(path.dirname(SERVICE));
 
@@ -25,8 +23,6 @@ function main(argv: string[]): void {
   if (!fs.existsSync(tsc)) throw new Error("run npm ci at the repository root first (the package is compiled with its TypeScript)");
 
   const manifest = JSON.parse(fs.readFileSync(path.join(SERVICE, "package.json"), "utf8")) as { name: string; version: string; scripts?: unknown };
-  // The version is written in two places: the package's, and the one the service reports in its spans.
-  if (manifest.version !== SERVICE_VERSION) throw new Error(`package.json says ${manifest.version} and src/telemetry.ts says ${SERVICE_VERSION}; they are one version`);
 
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-gateway-pack-"));
   try {
