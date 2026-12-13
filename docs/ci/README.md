@@ -1,9 +1,14 @@
 # CI on owned machines
 
 > **Applies to:** `ci/` (the job commands, the job table, the launcher, the guests'
-> start-up script, the image scripts and the signer). The decision is
-> [0002](../decisions/0002-ci-engine.md). The GitHub Actions workflows keep running
-> until an operator turns each one off as its job is accepted.
+> start-up script, and the image scripts). The original engine design is
+> [0002](../decisions/0002-ci-engine.md).
+>
+> **Note ([decision 0005](../decisions/0005-signed-pr-adoption.md)):** GitHub Actions
+> workflows, the automated pin signer (`ci/signer/sign.sh`), and the `report` / `evaluate` /
+> `evaluate-check` update pipeline have been retired. `ci/jobs.json` currently defines
+> `checks`, `deep`, and `build` for `linux-x64`; references below to Actions workflows,
+> `ci/signer/`, and the update pipeline are historical context from decision 0002.
 
 Every CI result is advice. Each Mac checks and builds a pin itself before it installs it.
 The one lasting effect of CI, a pin move, is a fast-forward onto one exact commit. So

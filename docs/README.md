@@ -7,23 +7,27 @@ Start with the README next to the component's code. It links to the component's 
 - The [threat model](security/threat-model.md) describes what Blacksand protects, who can
   threaten it, and where its protections end.
 
+## CLI
+
+- [Blacksand CLI](../cli/README.md) documents the `blacksand` / `bs` commands (`status`, `plan`,
+  `verify`, `t3`, `merge`, `push`, `k8s`) and global shell shims.
+
 ## Tools
 
 - [blacksand-t3](../tooling/blacksand-t3/README.md) builds T3 Code from upstream source and
   removes telemetry and other calls home. Its guides are in
   [`tooling/blacksand-t3/docs/`](../tooling/blacksand-t3/docs/README.md).
 
-## CI
+## Decisions & CI
 
-- [CI on owned machines](ci/README.md) explains how to set up a deployment and covers the
-  job table, launcher, guests, and signer. The design is recorded in
-  [decision 0002](decisions/0002-ci-engine.md).
-  The [decision records](decisions/README.md) list every architecture decision.
-- [The update pipeline](ci/update-pipeline.md) covers the nightly evaluation, the hourly watch,
-  its morning message, and `blacksand updates`.
-  [Decision 0003](decisions/0003-update-pipeline.md) covers the pipeline.
-  [Decision 0004](decisions/0004-morning-message-and-machine-reports.md) covers the message sender
-  and machine reports.
+- The [decision records](decisions/README.md) list every architecture decision, including
+  [decision 0005](decisions/0005-signed-pr-adoption.md) (signed pull requests, hardware-signed
+  merges to `main`, and retiring the automated update signer).
+- [CI on owned machines](ci/README.md) explains the owned CI launcher, job table, guests, and
+  images ([decision 0002](decisions/0002-ci-engine.md)).
+- *Historical (superseded by [0005](decisions/0005-signed-pr-adoption.md)):*
+  [the update pipeline](ci/update-pipeline.md) ([0003](decisions/0003-update-pipeline.md),
+  [0004](decisions/0004-morning-message-and-machine-reports.md)) and [the signer](ci/signer.md).
 
 ## Environments
 

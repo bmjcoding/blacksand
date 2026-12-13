@@ -37,13 +37,15 @@
 #   status says so), until ./install.sh runs again with sudo.
 
 set -euo pipefail
-cd "$(dirname "$0")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Only change directory when executed directly; tests source install.sh from their own scratch cwd.
+[[ "${BASH_SOURCE[0]}" != "$0" ]] || cd "$SCRIPT_DIR"
 # lib/pnpm-cli.mjs (lib/pnpm.mjs's commands): the pinned pnpm, and the checks of root's build tools and their lock.
-PNPM_CHECK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/pnpm-cli.mjs"
+PNPM_CHECK="$SCRIPT_DIR/lib/pnpm-cli.mjs"
 
 # Output and the legacy install refusal (shared with the setup scripts).
 # shellcheck source=scripts/host-common.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/host-common.sh"
+source "$SCRIPT_DIR/scripts/host-common.sh"
 # Builds as root would run upstream's dependency and build scripts as root, and
 # leave root-owned files your own runs can't update.
 ((EUID != 0)) || die "run ./install.sh as yourself, not as root or with sudo; it asks for sudo when it needs it"
@@ -606,9 +608,22 @@ builder_home() {
 
 # Runs a command as the build account, with its own tools first on PATH, from /:
 # the folder you're in (the clone) is in your home, which it can't open.
+# Mirrors lib/util.mjs's builderPath(): build-account bins first, then non-HOME
+# directories from PATH (e.g. Nix system profiles and Homebrew), plus standard bins.
 as_builder() {
+  local extra="" dir
+  local IFS=:
+  for dir in ${PATH:-}; do
+    [[ -n "$dir" && "$dir" != "$HOME" && "$dir" != "$HOME"/* ]] || continue
+    case ":$extra:" in *":$dir:"*) continue ;; esac
+    extra="${extra:+$extra:}$dir"
+  done
+  for dir in /opt/homebrew/bin /usr/local/bin /usr/bin /bin; do
+    case ":$extra:" in *":$dir:"*) continue ;; esac
+    extra="${extra:+$extra:}$dir"
+  done
   (cd / && sudo -n -u "$BUILDER" -H env HOME="$BUILDER_HOME" \
-    PATH="$BUILDER_HOME/node/bin:$BUILDER_HOME/.local/bin:$BUILDER_HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" "$@")
+    PATH="$BUILDER_HOME/node/bin:$BUILDER_HOME/.local/bin:$BUILDER_HOME/.cargo/bin:$extra" "$@")
 }
 
 # Whether the build account can be set up: it needs sudo once. Where it can't,

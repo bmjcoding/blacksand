@@ -1,8 +1,10 @@
-# The signer
+# The signer *(historical — retired)*
 
-> **Applies to:** `ci/signer/sign.sh`. Tests: `ci/signer/sign.deep.test.ts`. Decisions:
-> [0002](../decisions/0002-ci-engine.md), and [0004](../decisions/0004-morning-message-and-machine-reports.md)
-> for the machines' reports.
+> **Superseded by [decision 0005](../decisions/0005-signed-pr-adoption.md).** The automated
+> signer (`ci/signer/sign.sh`) and evaluator pin-moving flow were removed; upstream upgrades
+> now land through signed pull requests and local hardware-signed merges (`blacksand merge`).
+> This page is retained as historical design context for [0002](../decisions/0002-ci-engine.md)
+> and [0004](../decisions/0004-morning-message-and-machine-reports.md).
 
 The signer is the only thing that can move a pin. It's `evaluate.yml`'s commit job as a
 script of its own, with only the source of its secrets changed: Parameter Store

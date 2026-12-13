@@ -28,7 +28,6 @@ Blacksand doesn't protect against.
 | A hostile repository or input | the task's repository, including its `.git`, or a command's input files |
 | Someone with write access to the GitHub repository | can push commits, but doesn't hold the maintainer's or the recovery signing key |
 | Someone who publishes a lookalike repository | can sign a whole history with keys of their own |
-| A compromised evaluator key | can sign commits as the CI evaluator. None is listed at launch; this applies once one is |
 
 Blacksand assumes a prompt injection can succeed. Its controls limit what the agent can
 reach and keep afterwards, whatever the agent was told to do.
@@ -54,10 +53,8 @@ are in `substrates/kubernetes/test/`. Paths that start with `src/trust/` or
 | A record claims more than happened | A record can't say "complete" without the evidence that earns it. The agent, proxy and tools images must be pinned by digest. | `src/record.ts` | `record.test.ts` |
 | A lost runner leaves a sandbox running | Pod deadlines, the proxy's expiry, the Sandbox's shutdown time, and cleanup on the next `setup` or `run`. Cleanup deletes only objects it can tell are a run's, each by its UID. | `src/lifecycle.ts`, `src/run.ts` | `run.test.ts`, `journey.deep.test.ts` |
 | A new clone isn't this repository's history | Before any of its code runs, system `git` and `ssh-keygen` check that the checkpoint's only first commit is the published genesis root, that the root's `.allowed_signers` is the published file, and that a key in it signed the root ([cloning](../../tooling/blacksand-t3/docs/install/clone.md#put-it-at-the-commit-you-trust)). The values are published at verify.blacksand.run, a site with its own login. | `tooling/blacksand-t3/docs/install/clone.md` | `tooling/blacksand-t3/test/clone-bootstrap.deep.test.mjs` |
-| A bad commit reaches `main` | Before every push the maintainer runs `scripts/verify-history.ts` from trusted code: the one genesis root, every signature, the working tree and a valid pin. CI runs it again on `main` after the push, as detection, with the verifier at a published checkpoint (`BLACKSAND_VERIFIER_COMMIT`) rather than the pushed copy; that's as independent as the reviewed workflow that runs it. Repository rules allow pushes only by one deploy key, keep `main`'s history and tags immutable, require signatures, and allow no other branch. | `scripts/verify-history.ts`, `scripts/push-main.ts`, `.github/workflows/ci.yml` | `scripts/verify-history.deep.test.ts`, `scripts/push-main.deep.test.ts`, `scripts/ci-workflow.test.ts` |
-| A pull request's workflow run reads a secret | No workflow a pull request runs has a secret. `ci.yml` and `build.yml` have `contents: read`; `codeql.yml` has `contents: read` and `security-events: write`, to upload its results. Runs from outside collaborators wait for the maintainer's approval. | `.github/workflows/`; the repository's Actions settings | the workflow files by review; the approval setting by hand |
-| You run a clone that isn't signed code | When you run it, `blacksand verify` checks that every commit is signed by a key in its first parent's `.allowed_signers`. The first commit is checked against its own list. This check doesn't stop the CLI from running. blacksand-t3's updater has its own check before it builds. | `src/trust/history.ts`, `src/trust/check.ts` | `tooling/blacksand-t3/test/commit-trust.deep.test.mjs` |
-| A compromised evaluator key changes code | An evaluator commit may change only the pin file, only forward | `src/trust/evaluator.ts` | `src/trust/trust.test.ts`, `tooling/blacksand-t3/test/commit-trust.deep.test.mjs` |
+| A bad commit reaches `main` | Every PR branch commit is signed with a day-to-day SSH key (never a hardware key in `.allowed_signers`) with a DCO trailer. Before landing on `main`, `blacksand merge` (`scripts/land-pr.ts`) and `scripts/push-main.ts` verify the single genesis root, every first-parent hardware signature, two-key custody, an evil-merge tree check (`git diff --exit-code <pr-head> HEAD`), the working tree, and a valid `pin.json`. `.githooks/pre-push` checks two-key custody, shell scripts, types, and fast tests locally; `.github/rulesets.json` restricts `main` pushes to the dedicated deploy key, keeps `main`'s history and tags immutable, and requires signed commits. There are no GitHub Actions workflows. | `scripts/land-pr.ts`, `scripts/verify-history.ts`, `scripts/push-main.ts`, `.githooks/pre-push`, `.github/rulesets.json` | `scripts/land-pr.deep.test.ts`, `scripts/verify-history.deep.test.ts`, `scripts/push-main.deep.test.ts`, `scripts/check-github.test.ts` |
+| You run a clone that isn't signed code | When you run it, `blacksand verify` checks that the first commit and every later first-parent commit on `main` is signed by a key in its first parent's `.allowed_signers`. The first commit is checked against its own list. This check doesn't stop the CLI from running. blacksand-t3's updater has its own check before it builds. | `src/trust/history.ts`, `src/trust/check.ts` | `tooling/blacksand-t3/test/commit-trust.deep.test.mjs`, `src/trust/trust.test.ts` |
 | Files on disk aren't the verified commit's | `blacksand verify` compares every tracked file with the commit, by bytes and executable mode, and flags extra files that aren't ignored. Ignored files are listed but not checked. | `src/trust/worktree.ts` | `src/trust/trust.test.ts` |
 | Git settings or the environment change what the check reads | Git runs with none of the environment's settings, agents or prompts, and sees no replaced or grafted commits | `src/trust/git.ts` | `src/trust/trust.test.ts` |
 
@@ -83,9 +80,11 @@ are in `substrates/kubernetes/test/`. Paths that start with `src/trust/` or
 
 ## Limits of what's built
 
-- The egress floor works on one k3s node only. It uses node-local networking and
+- The egress floor is qualified on one k3s node only. It uses node-local networking and
   k3s-specific configuration, and the node label it relies on is ordinary metadata that
-  a cluster admin can set. Several nodes and EKS aren't supported.
+  a cluster admin can set. An EKS profile (`substrates/kubernetes/eks/`) and service/intranet
+  proxy paths exist in the tree, but multi-node clusters and EKS aren't supported until tested
+  on a real cluster.
 - Receipts prevent a second launch only within one receipts root. Keep that root on
   durable disk across retries. Separate roots, on one runner or several, don't
   coordinate.
@@ -98,4 +97,5 @@ are in `substrates/kubernetes/test/`. Paths that start with `src/trust/` or
 - blacksand-t3: [threat model](../../tooling/blacksand-t3/docs/security/threat-model.md)
 - The Kubernetes environment:
   [what it protects against](../../substrates/kubernetes/README.md#what-it-protects-against)
+- The agent gateway: [gateway README](../../services/gateway/README.md)
 - CI on owned machines: [what it doesn't protect against](../ci/README.md#what-it-doesnt-protect-against)

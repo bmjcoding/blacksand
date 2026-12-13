@@ -1,10 +1,10 @@
-# The update pipeline
+# The update pipeline *(historical — retired)*
 
-> **Applies to:** `ci/upstreams.json`, `ci/pipeline/`, the `report`, `evaluate` and
-> `evaluate-check` rows of `ci/jobs.json` and `ci/run`, and `blacksand updates`. The
-> decisions are [0003](../decisions/0003-update-pipeline.md) and
-> [0004](../decisions/0004-morning-message-and-machine-reports.md) (the morning message's
-> sender, and the machines' reports). It runs on the [CI engine](README.md).
+> **Superseded by [decision 0005](../decisions/0005-signed-pr-adoption.md).** The automated
+> `ci/pipeline/` jobs, `blacksand updates`, and automated signer were retired in favor of
+> on-demand `blacksand t3 upgrade` and signed pull requests merged locally with `blacksand merge`.
+> This page is retained as historical design context for [0003](../decisions/0003-update-pipeline.md)
+> and [0004](../decisions/0004-morning-message-and-machine-reports.md).
 
 Every upstream is evaluated once a night; an hourly watch lets a security fix skip the
 wait; and each morning a fixed-text message tells the maintainer what was released, what's

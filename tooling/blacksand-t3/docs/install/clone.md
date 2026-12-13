@@ -102,8 +102,8 @@ Then, from the folder the clone goes in (it makes `blacksand`, which mustn't exi
   # Only now are files written: the checkpoint's.
   g checkout --quiet -B main "$BLACKSAND_CHECKPOINT"
   test "$(g rev-parse HEAD)" = "$BLACKSAND_CHECKPOINT"
-  status=$(g status --porcelain --untracked-files=all)
-  test -z "$status"
+  clone_status=$(g status --porcelain --untracked-files=all)
+  test -z "$clone_status"
   rm -rf "$work"
   echo "anchored at $BLACKSAND_CHECKPOINT in $(pwd)"
 )

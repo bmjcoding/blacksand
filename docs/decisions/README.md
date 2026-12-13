@@ -6,9 +6,10 @@ replaces.
 
 | Record | Decision |
 |---|---|
-| [0002](0002-ci-engine.md) | Run CI with a small launcher we own, on a Mac site and in a cloud account |
-| [0003](0003-update-pipeline.md) | Evaluate every upstream once a day, under one 24-hour rule, with a morning message |
-| [0004](0004-morning-message-and-machine-reports.md) | Send the morning message through a webhook routine, and hold provider moves until every machine reports |
+| [0002](0002-ci-engine.md) | Run CI with a small launcher we own, on a Mac site and in a cloud account *(signer role superseded by [0005](0005-signed-pr-adoption.md))* |
+| [0003](0003-update-pipeline.md) | Evaluate every upstream once a day, under one 24-hour rule, with a morning message *(superseded by [0005](0005-signed-pr-adoption.md))* |
+| [0004](0004-morning-message-and-machine-reports.md) | Send the morning message through a webhook routine, and hold provider moves until every machine reports *(superseded by [0005](0005-signed-pr-adoption.md))* |
+| [0005](0005-signed-pr-adoption.md) | Use signed pull requests with hardware-signed merges to `main`, and retire the automated update signer |
 
 The numbers start at 0002: 0001 recorded a deployment decision about services outside
 Blacksand, and isn't part of this repository.

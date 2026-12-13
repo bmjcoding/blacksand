@@ -42,7 +42,7 @@ const NO_ANCHOR =
 
 /** Said beside the anchor lines: they're the clone's own word. */
 export const ANCHOR_NOTE =
-  "compare the first commit and keys with the published ones before you trust a clone; this clone can't vouch for itself (docs/install/clone.md)";
+  "compare the first commit and keys with the published ones before you trust a clone; this clone can't vouch for itself (tooling/blacksand-t3/docs/install/clone.md)";
 
 const keyLine = (key: ListedKey) => `${key.principals} ${key.type || "(no key type)"} ${key.fingerprint ?? "(unreadable key)"}`;
 

@@ -3,15 +3,16 @@
 # builds (its systemd unit or LaunchDaemon runs this once):
 #   a guest: a Tart VM given a ci-in folder, or an EC2 instance whose user data
 #     has no role (the launcher wrote it): ci/guest/start.sh runs the one job;
-#   the cloud launcher, or the signer: an EC2 instance whose user data (from its
-#     launch template, written from the operator's infrastructure configuration) is
-#     {"role": "launcher" | "signer", "bucket", "region", "deadlineSeconds",
+#   the cloud launcher: an EC2 instance whose user data (from its launch
+#     template, written from the operator's infrastructure configuration) is
+#     {"role": "launcher", "bucket", "region", "deadlineSeconds",
 #      "program": {"key": "bootstrap/<name>.tar.gz", "sha256": "<hex>"}, "config": {...}}.
 #     It fetches the program (a `git archive` of a commit the owner verified:
 #     ci/ and src/trust/) from the bucket, refuses it unless its SHA-256 is the
 #     one the launch template names, and runs it as the unprivileged user ci.
 #     When that ends, however it ends, it sets its own group to 0, so a crash
 #     never leaves a machine running.
+#     (The automated signer role was retired in docs/decisions/0005-signed-pr-adoption.md.)
 set -euo pipefail
 umask 077
 # Only its tests set BLACKSAND_CI_TEST: a folder whose bin/ stands in for the machine's programs, and whose home/ is
@@ -29,7 +30,7 @@ fi
 role=$(jq -r '.role // "guest"' "$data")
 case "$role" in
   guest) exec "$here/start.sh" ;;
-  launcher | signer) ;;
+  launcher) ;;
   *) echo "unknown role: $role" >&2; exit 1 ;;
 esac
 
@@ -38,7 +39,7 @@ AWS_REGION=$(jq -er .region "$data")
 bucket=$(jq -er .bucket "$data")
 program=$(jq -er .program.key "$data")
 want=$(jq -er .program.sha256 "$data")
-group=$(jq -er 'if .role == "launcher" then .config.ec2.group else .config.group end' "$data")
+group=$(jq -er '.config.ec2.group' "$data")
 # The watchdog: however the program stalls, it's stopped after this long, and the group goes to 0 below.
 deadline=$(jq -er '.deadlineSeconds' "$data")
 [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "the launch template names no program digest" >&2; exit 1; }
@@ -63,13 +64,9 @@ chmod 700 "$home/state"
 chmod 600 "$home/config.json"
 chmod -R a+rX "$home/program"
 cd "$home/program"
-# Root's timeout runs the program as ci, sends it TERM at the deadline (the signer revokes its token on TERM), and
+# Root's timeout runs the program as ci, sends it TERM at the deadline, and
 # KILL 30 seconds later; then this script sets the group to 0 (trap off).
 status=0
-if [ "$role" = launcher ]; then
-  timeout --kill-after=30 "$deadline" runuser -u ci -- node ci/launcher/main.ts run --config "$home/config.json" || status=$?
-else
-  timeout --kill-after=30 "$deadline" runuser -u ci -- bash ci/signer/sign.sh "$home/config.json" || status=$?
-fi
+timeout --kill-after=30 "$deadline" runuser -u ci -- node ci/launcher/main.ts run --config "$home/config.json" || status=$?
 [ "$status" != 124 ] || echo "$role ran past its deadline of ${deadline}s and was stopped" >&2
 exit "$status"
