@@ -6,6 +6,15 @@ the JWT itself). Parts 2 and 3 are designs with lab gates. Generic by constructi
 behind SSO", "an identity provider (IdP)", "a cluster" (k3s locally, EKS in production). The
 intranet, its endpoints and its identity claims are illustrative, not any organization's.
 
+**2026-12-12: one gateway replaces the per-run proxy.** Every run now goes through the
+installation's one gateway (`services/gateway`, spec "One Blacksand gateway" v2.1): the runner
+admits each run over a private control plane with a short-lived Ed25519 token and the user's
+tokens as `delegations`, the sandbox holds only a random run key, and the run's evidence is its
+frozen receipt in the gateway's hash-chained record stream. Below, "the gateway" is that process.
+Where a row's evidence label came from the per-run proxy (its sealed audit, its Pod, its Secret),
+the label stays as history and the gateway's own suite and the disposable-cluster gate re-earn it;
+nothing here claims the gateway has passed a native run yet.
+
 Evidence labels used throughout:
 - **native**: observed on real infrastructure (a real cluster, IdP or host);
 - **synthetic**: shown by tests against stand-ins (loopback servers, fake tokens, a scripted kubectl);
@@ -16,14 +25,14 @@ Evidence labels used throughout:
 
 | # | Decision | Why |
 |---|---|---|
-| 1 | The agent never holds a user credential. Intranet endpoints are HTTP routes on the run's proxy, which adds the user's token per request. | Anything inside a full-access sandbox is assumed hostile; a credential it can read is a credential it has. The proxy already does this for model keys. |
+| 1 | The agent never holds a user credential. Intranet endpoints are HTTPS routes on the gateway, which adds the user's token per request. | Anything inside a full-access sandbox is assumed hostile; a credential it can read is a credential it has. The gateway already does this for the owner's model logins. |
 | 2 | Tokens are short-lived JWTs, one per endpoint, bound to that endpoint's audience (`aud`), checked before the run starts and again before every request. | "Short-lived" and "audience-scoped" become checkable facts, not hopes. A token for one endpoint is useless at another. |
-| 3 | First build: the user's desktop mints the tokens at run creation (it's already signed in through SSO). Production: a broker exchanges a user token at the IdP (RFC 8693 or the IdP's on-behalf-of flow). The proxy is identical in both. | The first build creates no new standing privilege anywhere. The broker adds one well-understood privilege in exchange for IdP policy on every exchange, per-use IdP logs and runs longer than one token. |
+| 3 | First build: the user's desktop mints the tokens at run creation (it's already signed in through SSO). Production: a broker exchanges a user token at the IdP (RFC 8693 or the IdP's on-behalf-of flow). The gateway is identical in both. | The first build creates no new standing privilege anywhere. The broker adds one well-understood privilege in exchange for IdP policy on every exchange, per-use IdP logs and runs longer than one token. |
 | 4 | Each endpoint has a fixed operation table: method, path template, query allowed or not. Read-only tables by default. | With full access in the pod, the operation table is the real authorization boundary, whatever tools the agent uses. |
 | 5 | No Kerberos delegation from a service identity (S4U2Self/S4U2Proxy) as a general mechanism. Kerberos-only endpoints sit behind an IdP-integrated gateway. | A service that can do protocol transition plus constrained delegation can impersonate any non-sensitive user, with power its own specification compares to the KDC's (sourced: MS-SFU §5.1). |
-| 6 | MCP servers that need the user's identity run inside the pod with no credentials; the proxy authenticates their HTTP calls. | The only token holder is one small, tested component. MCP servers (often third-party) never become confused deputies. |
+| 6 | MCP servers that need the user's identity run inside the pod with no credentials; the gateway authenticates their HTTP calls. | The only token holder is one small, tested component. MCP servers (often third-party) never become confused deputies. |
 | 7 | Interactive remote agents: the T3 server runs inside the pod; the desktop is a pure client that opens the connection. | T3 already assumes server, agent and workspace are on one machine. The pod gets no path back to the user's machine. |
-| 8 | Remote iOS simulator: a pool of always-on cloud Mac hosts, one fresh macOS VM per run, reachable only through the run's proxy. | macOS hosts have a 24-hour minimum allocation, so per-run hosts don't work; a per-run VM is the isolation unit. |
+| 8 | Remote iOS simulator: a pool of always-on cloud Mac hosts, one fresh macOS VM per run, reachable only through the gateway. | macOS hosts have a 24-hour minimum allocation, so per-run hosts don't work; a per-run VM is the isolation unit. |
 
 ## System context and trust boundaries
 
@@ -34,18 +43,18 @@ Evidence labels used throughout:
  │  mints per-endpoint tokens (A)       │◄─tokens───────│ policy, sign-in logs  │
  │  or a broker-audience token (B)      │               └──────────▲────────────┘
  └───┬───────────────────────┬──────────┘                          │ (B) token exchange
-     │ kubectl: create run,  │ port-forward (part 2)               │
-     │ token Secret by stdin │ desktop opens it; pod can't         │
+     │ kubectl + control     │ port-forward (part 2)               │
+     │ plane (delegations)   │ desktop opens it; pod can't         │
  ════╪═══════════════════════╪═══════════════ CLUSTER BOUNDARY ════╪══════════════════
      ▼                       ▼                                     │
  ┌─────────────────────────────────────┐   ┌───────────────────────┴──────┐
- │ egress namespace: proxy Pod (per run)│   │ broker (B only; shared)      │
- │  run token check · operation table   │◄──│ workload identity, no secret │
- │  per-endpoint token (Secret, 0400)   │   └──────────────────────────────┘
- │  sealed, numbered audit              │
+ │ egress namespace: the gateway (one)  │   │ broker (B only; shared)      │
+ │  run key + admission · op table      │◄──│ workload identity, no secret │
+ │  delegations in memory, per run      │   └──────────────────────────────┘
+ │  hash-chained records, receipts      │
  └───▲──────────────────┬───────────────┘
-     │ plain HTTP, run  │ TLS (pinned CA), user's token added here
-     │ token only       ▼
+     │ HTTPS to its     │ TLS (pinned CA), user's token added here
+     │ name, run key    ▼
  ┌───┴───────────────────────────┐      INTRANET (trusted for its own data; content untrusted)
  │ runs namespace: Sandbox (gVisor)│      ┌──────────────────────────────────────┐
  │  agent, full access             │      │ wiki · CI/CD · ticketing · MCP servers│
@@ -58,10 +67,11 @@ Boundaries, and what crosses each:
 
 | Boundary | Crosses | Doesn't cross |
 |---|---|---|
-| Sandbox → proxy | Plain HTTP with the run token; CONNECT to allowlisted hosts | Any user token, model key, DNS, any other destination (node floor + NetworkPolicy, native on k3s) |
-| Proxy → intranet | TLS to the configured origin, one operation from the table, the endpoint's own token | The agent's `Authorization`, `Cookie`, `Proxy-*`, `X-Forwarded-*` headers; any other origin; redirects |
-| Intranet → proxy → agent | Status, an allowlist of headers, the body (byte-capped) | `Set-Cookie`, `Location`, any token |
-| User's machine → cluster | Run creation, the per-run token Secret on kubectl's stdin, a port-forward the desktop opens | Refresh tokens, Kerberos tickets, passwords, the SSO session |
+| Sandbox → gateway | HTTPS to the gateway's fixed name (verified against the installation CA) with the run key; CONNECT over TLS to granted destinations | Any user token, model login, DNS, any other destination (node floor + NetworkPolicy) |
+| Gateway → intranet | TLS to the configured origin, one operation from the table, the endpoint's own token | The agent's `Authorization`, `Cookie`, `Proxy-*`, `X-Forwarded-*` headers; any other origin; redirects |
+| Intranet → gateway → agent | Status, an allowlist of headers, the body (byte-capped, guarded) | `Set-Cookie`, `Location`, any token |
+| Runner → gateway (control) | Admission and renewal: a signed run token, the run key's digest, the user's tokens as delegations; close; receipt pages | The run key itself; the signing key |
+| User's machine → cluster | Run creation (kubectl), a port-forward the desktop opens | Refresh tokens, Kerberos tickets, passwords, the SSO session, the user's tokens (they go to the gateway only) |
 | Cluster → user's machine | Nothing initiated by the cluster | Everything |
 
 ## Threat model
@@ -206,53 +216,57 @@ tried and what was refused.
 2. The desktop gets one token per endpoint for that audience from the IdP, silently through the
    existing SSO session (the same way local tools on a managed laptop already do), and hands
    each to the runner by process substitution, so no token file exists on disk.
-3. The runner checks every token (JWT, `aud` contains the audience, `exp` not past and not later
-   than the run's deadline + 1 h), records only `sub`, `iss`, `jti`, `exp` and the audience, and
-   creates a per-run Secret in the egress namespace through kubectl's stdin.
-4. The proxy Pod mounts that Secret read-only (0400). The Sandbox gets
-   `BLACKSAND_INTRANET_URL` and a description of the endpoints, never a token.
-5. The agent calls `$BLACKSAND_INTRANET_URL/<endpoint>/<path>` with its run token. The proxy
-   checks the run token, matches the operation, reads the endpoint's token, re-checks it, adds
-   `Authorization: Bearer`, opens TLS (pinned to the internal CA where given), streams the answer
-   back through a header allowlist, and audits the call.
-6. The run ends: the proxy seals, the audit is read back and checked, the Secret is deleted, and
-   the record lists each endpoint's token facts and every call by operation id.
+3. The runner checks every token (JWT, `exp` not past and not later than the run's deadline +
+   1 h), records only `sub`, `iss`, `jti`, `exp` and the audience, and sends them in the run's
+   admission (`PUT`) to the gateway as `delegations`, over the private control plane. The gateway
+   keeps them in memory for that run only; they never reach the cluster.
+4. The Sandbox gets `BLACKSAND_INTRANET_URL` (on the gateway's fixed name) and the endpoint
+   names, never a token.
+5. The agent calls `$BLACKSAND_INTRANET_URL/<endpoint>/<path>` with its run key. The gateway
+   checks the run's admission, matches the operation in its signed policy, checks the
+   delegation's audience and expiry, adds `Authorization: Bearer`, opens TLS (pinned to the
+   internal CA where given), streams the answer back through a header allowlist and the response
+   guard, and records the call.
+6. The run ends: the runner closes it at the gateway (its delegations dropped), reads back and
+   verifies its receipt, and the record lists each endpoint's token facts and every call.
 
 ### Production (B): what changes
 
 - The desktop sends one token whose audience is the broker (narrow scope, lifetime ≈ the run,
   no refresh token) with the run request.
 - The broker exchanges it at the IdP for each endpoint's audience, with delegation semantics
-  (`act`, or `azp` = broker), and writes the proxy's token Secret; it re-exchanges before
-  expiry. The proxy reads the token per request, so rotation needs no proxy change.
+  (`act`, or `azp` = broker), and hands each to the gateway as the run's delegation; it
+  re-exchanges before expiry, and a renewal `PUT` replaces the delegations.
 - The broker authenticates to the IdP with **workload identity, never a secret**: on EKS, Pod
   Identity plus an AWS-issued identity token as a client assertion where the IdP accepts it;
   locally, a projected service-account token with the IdP as its audience.
 - IdP policy decides which audiences the broker may obtain, per exchange, and logs each one.
   Join keys across logs: run id → token `jti` → IdP token identifier → endpoint log.
-- Tokens become minutes-long and, where endpoints support it, bound to the proxy's key (DPoP).
+- Tokens become minutes-long and, where endpoints support it, bound to the gateway's key (DPoP).
 - A Shared Signals (CAEP) receiver can end runs when the user's session is revoked.
 
 ### Revocation and the kill switch
 
-Fastest first: seal the run's proxy (refuses new work, ends what's open); delete the token
-Secret (the proxy reads it per request); in B, stop exchanging for the run; revoke at the IdP
-(RFC 7009, or the user's sessions) where needed. Teardown backstops still apply (Pod deadlines,
-proxy expiry, Sandbox shutdown time, the next run's reconcile).
+Fastest first: kill the run or its session at the gateway (`POST /control/v1/runs/:id/kill`, or
+the owner's admin plane): admission closes, delegations are dropped, and open streams, uploads
+and tunnels are cut; the kill is journaled and permanent. In B, stop exchanging for the run;
+revoke at the IdP (RFC 7009, or the user's sessions) where needed. Backstops still apply: the
+token's ≤ 600 s life, the run's absolute deadline at the gateway, the Pod deadline, the Sandbox's
+shutdown time, and the next run's reconcile. A kill cannot undo bytes already sent.
 
 ### Consent and step-up
 
 - Per-run consent: the desktop shows the run's endpoints, operations, scopes and duration
   before minting anything. The user approves once per run.
 - Step-up (RFC 9470): an endpoint's `insufficient_user_authentication` challenge is recorded and
-  surfaced to the user; the proxy never answers it itself.
-- Approval for writes (next step): operations marked for approval are held by the proxy until the
+  surfaced to the user; the gateway never answers it itself.
+- Approval for writes (next step): operations marked for approval are held by the gateway until the
   user approves in the desktop app, which mints a write-scoped token for that one call (A) or
   sends a fresh subject token (B), after re-authentication if policy requires it.
 
 ### MCP servers
 
-Inside the pod, configured with the endpoint's proxy URL and the run token. They hold nothing.
+Inside the pod, configured with the endpoint's gateway URL and the run key. They hold nothing.
 A remote MCP server is just another endpoint whose audience is the MCP server; it must validate
 `aud` and must not pass the token through (sourced: the MCP authorization specification's
 token-passthrough and confused-deputy guidance). Tool-level allowlisting inside MCP JSON-RPC is
@@ -269,10 +283,11 @@ service principals only, approved by the directory owners. Never inside the agen
 
 | Piece | k3s lab | EKS |
 |---|---|---|
-| Isolation | gVisor + node nftables floor + NetworkPolicy (native) | gVisor on a dedicated, tainted sandbox node group whose nftables floor (in its user data, required by the kubelet) lets pod interfaces reach only the proxy ports in the egress node group's subnet, which the sandbox nodes' own subnet may not be or overlap (each read from AWS, with the cluster and Region as inputs, never constants); VPC CNI network policy in strict mode; the protected `node-restriction.kubernetes.io/` label applied by an admin after the node joins (`eks-label`), since a kubelet can't set it; the proxy Pod owned by its ConfigMap, since AWS warns policy may not hold on a Pod with no owner (built; synthetic; native gate not yet run) |
-| Token Secret | Kubernetes Secret, 0400, proxy Pod only | Same; EKS 1.28 and later envelope-encrypt Secrets at rest by default (sourced) |
+| Isolation | gVisor + node nftables floor + NetworkPolicy (native) | gVisor on a dedicated, tainted sandbox node group whose nftables floor (in its user data, required by the kubelet) lets pod interfaces reach only the floor's two ports in the egress node group's subnet, which the sandbox nodes' own subnet may not be or overlap (each read from AWS, with the cluster and Region as inputs, never constants); VPC CNI network policy in strict mode; the protected `node-restriction.kubernetes.io/` label applied by an admin after the node joins (`eks-label`), since a kubelet can't set it; the gateway's Pod owned by its StatefulSet (built; synthetic; native gate not yet run) |
+| User tokens | In the gateway's memory, per admitted run; never a Secret | Same |
+| Gateway state | Retained `ReadWriteOnce` volume on k3s's local-path storage on a one-node cluster (the installer refuses another provisioner or more nodes); the StatefulSet's one Pod identity on that node is the fence | Retained `ReadWriteOncePod` CSI volume, so the cluster refuses a second writer; the installer refuses a class whose driver isn't verified for `ReadWriteOncePod` by the cluster overlap test (none is yet, so EKS installs are refused); the run's census admits the EBS CSI node plugin on egress nodes (built; synthetic; native gate not yet run; the CSI driver's AWS identity is an open owner decision) |
 | Internal CA | ConfigMap file | Same |
-| Model credential | Secret in the egress namespace | Pod Identity on the proxy's own service account; SigV4 to `bedrock-runtime`, which serves the Messages and Responses shapes and runs no server-side tools; the grant stays in first-party model ids, and each run names each granted model's inference profile (`--backend-model`), which also fixes the Regions that may serve it (built; synthetic, the signer against AWS's test vectors; native gate not yet run) |
+| Model credential | The owner's subscription grants in the gateway's private state | Same: no AWS identity on any Pod, no Bedrock (decision 2026-12-10) |
 | Broker identity (B) | Projected SA token as client assertion | Pod Identity + AWS outbound identity token as client assertion (sourced) |
 
 ## Part 2: hosting interactive remote agents
@@ -355,8 +370,8 @@ after a host reboot; private-framework tools pinned and re-tested on each Xcode 
    real model; one node; no encryption at rest.
 2. **Next:** write approvals; the broker (B) with workload identity; DPoP where endpoints support
    it; part 2's lab gates, then the session mode.
-3. **Then:** EKS gate (Pod Identity for the proxy, SigV4 to `bedrock-runtime`, VPC CNI strict mode,
-   the floor on a dedicated sandbox node group, the admin-applied protected label), with models
-   whose data retention can be set to none: built and fast-tested (the README's "EKS and Amazon
-   Bedrock" has the stand-up and the acceptance checks); its native run is next. Then part 3's
-   pool, behind its gates.
+3. **Then:** the one-gateway disposable-cluster gate (`test/gateway-cluster.deep.test.ts`), and the
+   EKS gate (VPC CNI strict mode, the floor on a dedicated sandbox node group, the admin-applied
+   protected label, the gateway on a `ReadWriteOncePod` CSI volume): built and fast-tested (the
+   README's "EKS" has the stand-up and the acceptance checks); their native runs are next. Then
+   part 3's pool, behind its gates.

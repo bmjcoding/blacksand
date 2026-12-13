@@ -89,8 +89,9 @@ export function validateMcpRequest(headers: IncomingHttpHeaders, body: unknown):
   }
   const rawId = message.id;
   if (rawId === undefined) return refuse(400, null, MCP_ERROR.invalidRequest, "Invalid request: this endpoint accepts no notifications");
-  if (!(typeof rawId === "string" || (typeof rawId === "number" && Number.isInteger(rawId)))) {
-    return refuse(400, null, MCP_ERROR.invalidRequest, "Invalid request: id must be a string or an integer");
+  // A safe integer only: a larger one does not survive a round trip through a double, so the answer could name another request.
+  if (!(typeof rawId === "string" || (typeof rawId === "number" && Number.isSafeInteger(rawId)))) {
+    return refuse(400, null, MCP_ERROR.invalidRequest, "Invalid request: id must be a string or a safe integer");
   }
   const id: JsonRpcId = rawId;
   const method = message.method;
@@ -137,27 +138,4 @@ export function validateMcpRequest(headers: IncomingHttpHeaders, body: unknown):
 
 export function jsonRpcErrorBody(id: JsonRpcId | null, error: JsonRpcError): string {
   return JSON.stringify({ jsonrpc: "2.0", ...(id === null ? {} : { id }), error });
-}
-
-/**
- * A response body as text, read no further than `maxBytes` of decoded body (after any content encoding fetch has undone). Null
- * when the body is longer: reading stops at the chunk that crosses the limit and the connection is dropped, so no more than the
- * limit and one chunk is ever held.
- */
-export async function readCapped(response: Response, maxBytes: number): Promise<string | null> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
 }

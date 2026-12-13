@@ -206,7 +206,7 @@ test("whole-call deadline, request budget and audit byte exhaustion remain finit
   assert.equal((await h.request()).status, 429);
   h.config.limits.requests_total = 100;
   // The smallest budget configuration allows (it serves a first call), plus a little: calls succeed, then the audit fills.
-  h.config.limits.audit_bytes = auditFloor(h.config.limits, true) + 2048;
+  h.config.limits.audit_bytes = auditFloor(h.config.limits) + 2048;
   assert.equal((await h.request()).status, 200);
   for (let i = 0; i < 40; i++) { if ((await h.request()).status === 0) break; }
   await h.service.close();
@@ -224,7 +224,7 @@ test("a service's intranet calls draw on its one request budget, however large: 
   const upstream = https.createServer(identity, (req, res) => { req.resume(); req.on("end", () => { forwarded++; res.writeHead(200, { "content-type": "application/json" }).end("{}"); }); });
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
   const config = parseServiceConfig({ schema: "run.blacksand.service-proxy/1", service: "ledger", listen: { host: "127.0.0.1", port: 0, authority: "proxy.test", cert_file: tls.cert, key_file: tls.key }, control_file: path.join(dir, "epoch.json"), audit_dir: path.join(dir, "audit"), max_segments: 1, limits: { requests_total: 1001, request_seconds: 10 }, models: [], endpoints: [{ name: "api", url: `https://localhost:${(upstream.address() as import("node:net").AddressInfo).port}/`, private: true, ca_file: tls.cert, auth: { kind: "public" }, operations: [{ id: "read", method: "GET", path: "/value" }] }] });
-  const proxy = await startProxy({ run: "ledger", expires_at: Date.now() + 600_000, token_sha256: createHash("sha256").update("capability").digest("hex"), limits: config.limits, connect: { port: 0, allow: [] }, model: { port: 0, routes: [] }, intranet: { endpoints: config.endpoints } }, { host: "127.0.0.1", service: { authority: "proxy.test", tls: identity, context: {} }, record: () => {} });
+  const proxy = await startProxy({ run: "ledger", expires_at: Date.now() + 600_000, token_sha256: createHash("sha256").update("capability").digest("hex"), limits: config.limits, model: { port: 0, routes: [] }, intranet: { endpoints: config.endpoints } }, { host: "127.0.0.1", service: { authority: "proxy.test", tls: identity, context: {} }, record: () => {} });
   t.after(async () => { await proxy.seal("test"); upstream.closeAllConnections(); upstream.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const statuses: Record<number, number> = {};
   for (let i = 0; i < 1002; i++) { const { status } = await call(proxy.ports.model, tls.cert, "capability", "/intranet/api/value", null, { method: "GET" }); statuses[status] = (statuses[status] ?? 0) + 1; }

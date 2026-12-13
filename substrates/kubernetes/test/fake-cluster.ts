@@ -1,20 +1,54 @@
 // A scripted stand-in for kubectl: answers the calls a run makes, records
 // every argv and stdin, and lets a test change any answer. The repository,
 // its bundle and the workspace export are real, so the patch is made by the
-// real collector.
+// real collector. The cluster has the gateway's install in place: its one
+// Pod, Ready, in the floor's range, on its pinned image, and its policies.
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import type { GatewaySettings } from "../src/gateway.ts";
 import type { Kubectl, KubectlOptions, KubectlResult } from "../src/kubectl.ts";
-import { DEADLINE, LABEL, NS } from "../src/manifests.ts";
+import { DEADLINE, LABEL, NS, POLICY_NAMES, sandboxPolicy } from "../src/manifests.ts";
 import { FLOOR, FLOOR_ID } from "../src/node.ts";
+import { PORTS } from "../src/policy.ts";
 import type { RunSpec } from "../src/run.ts";
+import { GATEWAY_IMAGE, POLICY_SHA256, releaseOf } from "./fixtures/fake-gateway.ts";
 
+export { GATEWAY_IMAGE };
 export const AGENT_IMAGE = "docker.io/library/node@sha256:e7add2a490bb17d97b485b8641bd88455fff7839ade0f5eba493c3508124d413";
-export const PROXY_IMAGE = "docker.io/library/node@sha256:8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85";
+export const TRIPWIRE_IMAGE = "docker.io/library/node@sha256:8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85";
+export const GATEWAY_IP = "10.247.1.9";
+
+/** The gateway's one Pod as the API lists it, by its stable selector. */
+export const gatewayPods = (ip = GATEWAY_IP, image = GATEWAY_IMAGE, ready = true, uid = "gateway-pod-uid") => ({
+  items: [{ metadata: { uid }, spec: { nodeName: "node-a" }, status: { podIPs: [{ ip }], containerStatuses: [{ imageID: image }], conditions: [{ type: "Ready", status: ready ? "True" : "False" }] } }],
+});
+
+/**
+ * The gateway's StatefulSet as gateway-install renders it for the fake gateway's release (written out here, not rendered by
+ * the code under test), with `change` applied to its container.
+ */
+export const gatewaySet = (change: (container: Obj) => void = () => {}) => {
+  const container: Obj = {
+    name: "gateway",
+    image: GATEWAY_IMAGE,
+    env: [
+      { name: "BLACKSAND_POLICY_FILE", value: "/etc/blacksand/policy/policy.json" },
+      { name: "BLACKSAND_POLICY_SHA256", value: POLICY_SHA256 },
+      { name: "BLACKSAND_STATE_DIR", value: "/var/lib/blacksand/state" },
+      { name: "BLACKSAND_IMAGE_DIGEST", value: GATEWAY_IMAGE.split("@")[1] },
+      { name: "BLACKSAND_TLS_CERT_FILE", value: "/etc/blacksand/tls/tls.crt" },
+      { name: "BLACKSAND_TLS_KEY_FILE", value: "/etc/blacksand/tls/tls.key" },
+    ],
+    imagePullPolicy: "IfNotPresent",
+    terminationMessagePath: "/dev/termination-log",
+  };
+  change(container);
+  return { kind: "StatefulSet", metadata: { name: "gateway", namespace: NS.egress }, spec: { template: { spec: { containers: [container] } } } };
+};
 
 export interface Call {
   args: string[];
@@ -45,22 +79,6 @@ export function fakeRepo() {
   return { root, repo, head, exportTar };
 }
 
-/** The audit a sealed proxy writes for one allowed tunnel, one denied host and one model call, then any `extra` entries. */
-export function sealedAudit(run: string, extra: Record<string, unknown>[] = []): string {
-  const entries: Record<string, unknown>[] = [
-    { event: "start" },
-    { kind: "connect", op: "connect", authority: "example.com:443", id: 1, event: "accept" },
-    { kind: "connect", op: "connect", authority: "example.com:443", id: 1, event: "end", result: "ok" },
-    { kind: "connect", op: "connect", authority: "example.org:443", id: 2, event: "deny", reason: "not-allowlisted", status: 403 },
-    { kind: "model", op: "anthropic.messages", model: "claude-opus-5-5", destination: "https://model.test", id: 3, event: "accept" },
-    { kind: "model", op: "anthropic.messages", model: "claude-opus-5-5", destination: "https://model.test", id: 3, event: "end", result: "ok", status: 200, returned_model: "claude-opus-5-5-20261001" },
-    ...extra,
-  ];
-  const lines = entries.map((e, i) => JSON.stringify({ seq: i + 1, t: "2026-11-01T00:00:00.000Z", run, ...e }));
-  lines.push(JSON.stringify({ seq: lines.length + 1, t: "2026-11-01T00:00:01.000Z", run, event: "sealed", reason: "stopped", entries: lines.length + 1, audit_full: false, unfinished: 0 }));
-  return `${lines.join("\n")}\n`;
-}
-
 type Obj = Record<string, any>;
 let uids = 0;
 
@@ -89,7 +107,6 @@ export function fakeCluster(head: string, exportTar: string, overrides: Record<s
   const calls: Call[] = [];
   /** Everything in the cluster, as the API server would list it. */
   const objects: Obj[] = existing.flatMap(stored);
-  let run = "";
   const PATH = /^\/apis?\/[^/]+(?:\/[^/]+)?\/namespaces\/([^/]+)\/(sandboxes|pods|configmaps|networkpolicies|secrets)\/([^/]+)$/;
   const KINDS: Record<string, string> = { sandboxes: "Sandbox", pods: "Pod", configmaps: "ConfigMap", networkpolicies: "NetworkPolicy", secrets: "Secret" };
   const answers: Record<string, Answer> = {
@@ -99,31 +116,30 @@ export function fakeCluster(head: string, exportTar: string, overrides: Record<s
     "get deployment": { status: 1, stderr: "not found" },
     "get networkpolicy": (call) => {
       const ns = call.args[call.args.indexOf("-n") + 1];
-      const items = [...(ns === NS.runs ? [{ metadata: { name: "default-deny" }, spec: { podSelector: {} } }] : []), ...objects.filter((o) => o.kind === "NetworkPolicy" && o.metadata.namespace === ns)];
-      return json({ items });
+      const installed = (ns === NS.runs ? POLICY_NAMES.runs : POLICY_NAMES.egress).map((name) => (name === "sandbox-egress" ? sandboxPolicy({ data: PORTS.model, connect: PORTS.connect }) : { metadata: { name }, spec: { podSelector: {} } }));
+      return json({ items: [...installed, ...objects.filter((o) => o.kind === "NetworkPolicy" && o.metadata.namespace === ns)] });
     },
+    "get pods": json(gatewayPods()),
+    "get statefulset": json(gatewaySet()),
     "get service": json({ spec: { clusterIP: "10.43.0.10" } }),
     create: (call) => {
       const items = (JSON.parse(call.stdin) as { items: Obj[] }).items;
       objects.push(...items.flatMap(stored));
-      run = String(items[0]?.metadata?.labels?.[LABEL.run] ?? run);
       return {};
     },
     "get configmap": (call) => json(objects.find((o) => o.kind === "ConfigMap" && o.metadata.name === call.args[2]) ?? { metadata: { uid: "configmap-uid" } }),
     wait: {},
     "get pod": (call) => {
-      const proxy = (call.args[2] ?? "").startsWith("p");
       const sandbox = objects.find((o) => o.kind === "Sandbox" && o.metadata.name === call.args[2]);
       return json({
-        metadata: { uid: proxy ? "proxy-pod-uid" : "sandbox-pod-uid", ownerReferences: proxy ? [] : [{ kind: "Sandbox", uid: sandbox?.metadata.uid ?? "sandbox-uid" }] },
+        metadata: { uid: "sandbox-pod-uid", ownerReferences: [{ kind: "Sandbox", uid: sandbox?.metadata.uid ?? "sandbox-uid" }] },
         spec: { nodeName: "node-a" },
-        status: { podIPs: [{ ip: "10.247.1.9" }], containerStatuses: [{ imageID: proxy ? PROXY_IMAGE : AGENT_IMAGE, ...(proxy ? { state: { terminated: { exitCode: 0 } } } : {}) }] },
+        status: { podIPs: [{ ip: "10.247.0.9" }], containerStatuses: [{ imageID: AGENT_IMAGE }] },
       });
     },
     "get sandbox": (call) => json({ metadata: { uid: objects.find((o) => o.kind === "Sandbox" && o.metadata.name === call.args[2])?.metadata.uid ?? "sandbox-uid" } }),
     "get node": json({ metadata: { labels: { [FLOOR.label]: FLOOR_ID } }, status: { nodeInfo: { osImage: "Ubuntu 24.04", kernelVersion: "6.8.0", containerRuntimeVersion: "containerd://2.3", architecture: "arm64" } } }),
     "logs tripwire": { stdout: Buffer.from('{"canary":"10.43.0.10:53","reached":false,"error":"timeout"}\n') },
-    "logs proxy": () => ({ stdout: Buffer.from(sealedAudit(run)) }),
     "exec receive": {},
     "exec prepare": { stdout: Buffer.from(`base=${head}\nuid=1000\nkernel=4.19.0-gvisor\ndmesg=[   0.000000] Starting gVisor...\n`) },
     "exec agent": { stdout: Buffer.from('{"done":true}\n'), stderr: "working\n" },
@@ -138,7 +154,6 @@ export function fakeCluster(head: string, exportTar: string, overrides: Record<s
       if (options.stdoutFile) fs.copyFileSync(exportTar, options.stdoutFile);
       return {};
     },
-    "exec kill": {},
     "list runs": (call) => {
       const ns = call.args[call.args.indexOf("-n") + 1];
       const [key, value] = (call.args[call.args.indexOf("-l") + 1] ?? "").split("=");
@@ -206,23 +221,27 @@ export function workspaceTar(files: Record<string, string>, extra: (dir: string)
 export const ATTEMPT = Buffer.from("print('attempt')\n");
 export const CASE = Buffer.from([0, 1, 2, 255]);
 
-/** A command run with frozen inputs: a staged program and a binary input, no route. */
-export function commandSpec(out: string, change: Partial<RunSpec> = {}): RunSpec {
-  return {
+/** A command run with frozen inputs: a staged program and a binary input, no model grant. */
+export function commandSpec(out: string, gateway: GatewaySettings, change: Partial<RunSpec> = {}): RunSpec {
+  const spec: Omit<RunSpec, "release"> = {
     repo: null,
     prompt: "",
     agent: "command",
     model: null,
     models: [],
-    routes: [],
+    operations: [],
+    billing: [],
+    tools: [],
     allow: [],
     image: AGENT_IMAGE,
     toolsImage: null,
-    proxyImage: PROXY_IMAGE,
+    tripwireImage: TRIPWIRE_IMAGE,
+    gateway,
     timeoutSeconds: 60,
     key: null,
     out,
     command: { argv: ["python3", "-I", "inputs/refunds/attempt.py"], inputs: { "refunds/attempt.py": ATTEMPT, "case.bin": CASE } },
     ...change,
   };
+  return { release: releaseOf(spec), ...spec };
 }

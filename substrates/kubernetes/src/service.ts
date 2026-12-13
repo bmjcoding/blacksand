@@ -179,7 +179,7 @@ export async function startService(config: ServiceConfig, options: { poll_ms?: n
     };
     try {
       publish(path.join(config.audit_dir, "segments.json"), { allocated: segment });
-      proxy = await startProxy({ run, expires_at: value.expires_at, token_sha256: value.token_sha256, limits: config.limits, connect: { port: 0, allow: [] }, model: { port: config.listen.port, routes: config.models }, intranet: { endpoints: config.endpoints } }, {
+      proxy = await startProxy({ run, expires_at: value.expires_at, token_sha256: value.token_sha256, limits: config.limits, model: { port: config.listen.port, routes: config.models }, intranet: { endpoints: config.endpoints } }, {
         host: config.listen.host, now, record,
         service: { authority: config.listen.authority, tls: { key: fs.readFileSync(config.listen.key_file), cert: fs.readFileSync(config.listen.cert_file) }, context: { config_sha256: sha256(canonical(config)), service: config.service, epoch: value.epoch, segment, previous_sha256: evidence.at(-1)?.sha256 ?? null } },
         onSealed: close,

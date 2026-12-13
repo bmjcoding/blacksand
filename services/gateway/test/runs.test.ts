@@ -1,0 +1,477 @@
+// One run lifecycle (spec §2.2, §10 second bullet): admission, renewal, carriers, kills, restore, DELETE and restart replay, on
+// real record and journal files with an injected clock.
+// Breaks if: a duplicate PUT recharges or resets, a stale or widening renewal is accepted, a carrier resolves a run that is not
+// live, a restart gives fresh authority or allowance, or a closed ID can be admitted again.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { usagePage } from "../src/control.ts";
+import { REFUSAL_CODES, Refusal } from "../src/http.ts";
+import { sha256 } from "../src/policy.ts";
+import { RecordsUnavailable } from "../src/records.ts";
+import { AtomicError } from "../src/atomic.ts";
+import { resolveRestore } from "../src/runs.ts";
+import { openState } from "../src/state.ts";
+import { GRANTS, IMAGE, POLICY_SHA, openRegistry, runFor, signer, stateDir, testPolicy } from "./fixture.ts";
+
+const T0 = 1_800_000_000;
+const refusal = (code: string) => (e: unknown) => e instanceof Refusal && e.code === code;
+const bearer = (value: string) => ({ authorization: [`Bearer ${value}`] });
+
+test("two issuers with equal local IDs are two runs; carriers resolve only their own", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const ops = signer("ops");
+  const policy = testPolicy({ lab, ops });
+  const g = await openRegistry(stateDir(), policy, () => now);
+  const a = runFor(lab, T0, { random: "0123456789abcdef" });
+  const b = runFor(ops, T0, { random: "0123456789abcdef" });
+  const aToken = a.token();
+  await g.runs.admit("lab", a.runId, a.body(aToken));
+  await g.runs.admit("ops", b.runId, b.body());
+  assert.equal((await g.runs.authenticate(bearer(a.runKey), false)).iss, "lab");
+  assert.equal((await g.runs.authenticate(bearer(b.runKey), false)).iss, "ops");
+  // An issuer cannot admit under another's prefix.
+  await assert.rejects(g.runs.admit("lab", b.runId, b.body()), refusal("invalid_id"));
+  // The JWT carrier must be the latest admitted token exactly.
+  assert.equal((await g.runs.authenticate(bearer(aToken), false)).runId, a.runId);
+  now += 1000;
+  await assert.rejects(g.runs.authenticate(bearer(a.token({ nowSeconds: T0 + 1 })), false), refusal("run_unknown"));
+  // Exactly one carrier: mixed, duplicate or x-api-key where not allowed.
+  // R2-F4 (k3s run 2): Grok Build repeats its key in `x-api-key` beside the Bearer. Byte-equal, it is the same carrier, on any
+  // route; any other value beside a Bearer (another run's key, a case or whitespace change, two values) stays mixed.
+  for (const allow of [false, true]) {
+    assert.equal((await g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`], "x-api-key": [a.runKey] }, allow)).runId, a.runId, "R2-F4 repeated carrier");
+    for (const other of [[b.runKey], [a.runKey.toUpperCase()], [` ${a.runKey}`], [a.runKey, a.runKey]]) {
+      await assert.rejects(g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`], "x-api-key": other }, allow), refusal("unauthorized"), `R2-F4 mixed ${allow}`);
+    }
+  }
+  await assert.rejects(g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`, `Bearer ${a.runKey}`] }, false), refusal("unauthorized"));
+  await assert.rejects(g.runs.authenticate({ "x-api-key": [a.runKey] }, false), refusal("unauthorized"));
+  assert.equal((await g.runs.authenticate({ "x-api-key": [a.runKey] }, true)).runId, a.runId);
+  g.close();
+});
+
+test("duplicate PUT returns the prior success; stale, conflicting and widening renewals fail; narrowing works", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const r = runFor(lab, T0);
+  const first = r.token();
+  const answer = await g.runs.admit("lab", r.runId, r.body(first));
+  const head = g.records.head.seq;
+  assert.deepEqual(await g.runs.admit("lab", r.runId, r.body(first)), answer);
+  assert.equal(g.records.head.seq, head, "a repeated PUT writes nothing");
+  const run = g.runs.find("lab", r.runId)!;
+  assert.ok(g.runs.charge(run, "modelCalls"));
+  now += 10_000;
+  const newer = r.token({ nowSeconds: T0 + 10 });
+  await g.runs.admit("lab", r.runId, r.body(newer));
+  assert.equal(run.spent.calls, 1, "renewal does not reset spend");
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body(first)), refusal("run_conflict")); // older issuance
+  await assert.rejects(g.runs.admit("lab", r.runId, { ...r.body(newer), runKeySha256: sha256("other") }), refusal("run_conflict")); // changed key
+  now += 1000;
+  const narrower = r.token({ nowSeconds: T0 + 11, grants: { ...GRANTS, allowedTools: [] } });
+  await g.runs.admit("lab", r.runId, r.body(narrower));
+  assert.deepEqual(run.effective!.grants.allowedTools, []);
+  now += 1000;
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body(r.token({ nowSeconds: T0 + 12 }))), refusal("run_conflict")); // widening back
+  g.close();
+});
+
+test("kill cuts work and refuses both carriers; a session kill needs an admin restore and a new admission", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const r = runFor(lab, T0);
+  const token = r.token();
+  await g.runs.admit("lab", r.runId, r.body(token));
+  const run = g.runs.find("lab", r.runId)!;
+  let cut: Refusal | null = null;
+  run.track({ abort: (reason) => (cut = reason), allowed: () => true });
+  assert.ok(g.runs.killSession("lab", r.sessionId, "issuer", "operator"));
+  assert.equal(cut!.code, "run_killed");
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("run_unknown"));
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body(token)), refusal("run_killed"));
+  g.runs.restoreSession("lab", r.sessionId);
+  await g.runs.admit("lab", r.runId, r.body(token));
+  assert.equal((await g.runs.authenticate(bearer(r.runKey), false)).runId, r.runId);
+  // A run kill is permanent.
+  assert.ok(g.runs.killRun("lab", r.runId, "issuer", "operator"));
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("run_killed"));
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body(token)), refusal("run_killed"));
+  g.close();
+});
+
+test("DELETE freezes one receipt; a repeat returns it; the ID never comes back", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const r = runFor(lab, T0);
+  await g.runs.admit("lab", r.runId, r.body());
+  const run = g.runs.find("lab", r.runId)!;
+  g.runs.charge(run, "modelCalls");
+  const attempt = g.runs.accept(run, "call", { operation: "messages" }, { inputBytes: 10, outputTokens: 100, model: true });
+  const closing = g.runs.close("lab", r.runId, "delete");
+  attempt.end("ok", { output_tokens: 7, usage: { basis: "messages", native: {} } });
+  const receipt = await closing;
+  assert.deepEqual(await g.runs.close("lab", r.runId, "delete"), receipt);
+  const page = g.runs.receiptPage("lab", r.runId, 0, 500);
+  assert.equal(page.lines.length, receipt.rows);
+  assert.equal(sha256(page.lines.map((l) => `${l}\n`).join("")), receipt.digest);
+  assert.ok(page.lines.every((l) => JSON.parse(l).run === r.runId));
+  assert.deepEqual(page.lines.map((l) => `${JSON.parse(l).kind}/${JSON.parse(l).event}`), ["control/admit", "control/budget", "control/budget", "call/accept", "call/end", "control/closing", "control/end"]);
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body()), refusal("run_conflict"));
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("run_unknown"));
+  // DELETE overtaking the first PUT closes the ID for good.
+  const early = runFor(lab, T0);
+  const empty = await g.runs.close("lab", early.runId, "delete");
+  assert.equal(empty.rows, 2);
+  await assert.rejects(g.runs.admit("lab", early.runId, early.body()), refusal("run_conflict"));
+  // An expired ID is rejected before any lookup.
+  assert.throws(() => g.runs.checkId("lab", `lab-${T0 - 1}.0123456789abcdef`), refusal("expired"));
+  g.close();
+});
+
+test("a restart rebuilds bindings and spend, gives no authority until a full PUT, and charges what a crash left", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  const token = r.token();
+  await g.runs.admit("lab", r.runId, r.body(token));
+  const run = g.runs.find("lab", r.runId)!;
+  g.runs.charge(run, "modelCalls");
+  g.runs.accept(run, "call", { operation: "messages" }, { inputBytes: 10, outputTokens: 100, model: true }); // a call left open by a crash
+  g.close();
+
+  now += 5_000;
+  const h = await openRegistry(dir, policy, () => now);
+  await assert.rejects(h.runs.authenticate(bearer(r.runKey), false), refusal("run_unknown"));
+  await h.runs.admit("lab", r.runId, r.body(token)); // the same full PUT reattaches
+  const back = h.runs.find("lab", r.runId)!;
+  assert.equal(back.spent.calls, 8, "unused block tails count as spent");
+  assert.equal(back.outputTokens, 100, "an orphaned attempt keeps its whole reservation");
+  assert.equal((await h.runs.authenticate(bearer(r.runKey), false)).runId, r.runId);
+  await assert.rejects(h.runs.admit("lab", r.runId, { ...r.body(token), runKeySha256: sha256("x") }), refusal("run_conflict"));
+  h.close();
+
+  // A clock behind the last record refuses to start.
+  await assert.rejects(openRegistry(dir, policy, () => T0 * 1000), /behind the last record/);
+});
+
+test("a duplicate live run key is refused; budgets saturate and never allocate past the limit", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }, (p) => (p.principals.lab.limits.usageCalls = 3)), () => now);
+  const a = runFor(lab, T0);
+  const b = runFor(lab, T0);
+  await g.runs.admit("lab", a.runId, a.body());
+  await assert.rejects(g.runs.admit("lab", b.runId, { ...b.body(), runKeySha256: a.body().runKeySha256 }), refusal("run_conflict"));
+  const run = g.runs.find("lab", a.runId)!;
+  for (let i = 0; i < 3; i++) assert.ok(g.runs.charge(run, "usageCalls"));
+  assert.equal(g.runs.charge(run, "usageCalls"), false);
+  assert.equal(run.allocated.usageCalls, 3);
+  assert.throws(() => g.runs.accept(run, "call", { operation: "messages" }, { inputBytes: run.effective!.limits.inputBytes + 1, outputTokens: 1, model: true }), refusal("budget_exhausted"));
+  g.close();
+});
+
+// ---- Round 1 review fixes ----
+
+// Protects (review N3, item 2): a restore whose completion line cannot commit keeps the kill and blocks service; a restart with
+// the journal loosened but no completion line refuses to start. Breaks if: the kill lifts before `control/restore` is durable.
+test("a restore keeps the kill until its completion line commits, and a restart refuses an unfinished one", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  const token = r.token();
+  await g.runs.admit("lab", r.runId, r.body(token));
+  g.runs.killSession("lab", r.sessionId, "owner", "operator");
+  // The completion line fails: the intent and the journal change go through, the restore line does not.
+  const append = g.records.append.bind(g.records);
+  g.records.append = (input) => {
+    if (input.event === "restore") throw new RecordsUnavailable("injected");
+    return append(input);
+  };
+  assert.throws(() => g.runs.restoreSession("lab", r.sessionId), RecordsUnavailable);
+  assert.equal(g.runs.sessionKilled("lab", r.sessionId), true, "still killed here");
+  assert.equal(g.runs.blocked, true);
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body(token)), refusal("state_unavailable"), "blocked: nothing is admitted");
+  g.close();
+  await assert.rejects(openRegistry(dir, policy, () => now), /resolve-restore/);
+});
+
+// Protects (review N7, item 4): a clock behind the last record stops service at runtime. Breaks if: admission or a carrier
+// still works after the clock steps back.
+test("a clock stepped back behind the last record stops admission and carriers", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const r = runFor(lab, T0);
+  await g.runs.admit("lab", r.runId, r.body());
+  now -= 60_000;
+  assert.equal(g.runs.clockBehind(), true);
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("state_unavailable"));
+  const other = runFor(lab, T0 - 60);
+  await assert.rejects(g.runs.admit("lab", other.runId, other.body()), (e: unknown) => e instanceof Refusal || e instanceof RecordsUnavailable);
+  g.close();
+});
+
+// Protects (review N2, item 5): a run's deadline must fit the issuer's runSeconds. Breaks if: a year-long run is admitted.
+test("a first PUT whose deadline is past runSeconds is refused", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }, (p) => (p.principals.lab.limits.runSeconds = 60)), () => now);
+  const r = runFor(lab, T0, { deadline: T0 + 365 * 86_400 });
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body()), refusal("policy_denied"));
+  const ok = runFor(lab, T0, { deadline: T0 + 60 });
+  await g.runs.admit("lab", ok.runId, ok.body());
+  g.close();
+});
+
+// Protects (review N11, A1, items 6 and 14): receipts export the query projection, survive a restart unchanged, a repeated DELETE
+// writes nothing, and a run past its deadline still reads its frozen receipt within the grace. Breaks if: an export carries
+// keyHash/subject/payload, or a repeat close after restart appends lines.
+test("receipts: exported projection, unchanged after restart, idempotent DELETE, readable past the deadline", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0, { deadline: T0 + 120 });
+  await g.runs.admit("lab", r.runId, r.body());
+  const first = await g.runs.close("lab", r.runId, "delete");
+  const page = g.runs.receiptPage("lab", r.runId, 0, 500);
+  assert.ok(page.lines.every((l) => !/"(keyHash|subject|payload)"/.test(l)), "no private digests in an export");
+  assert.equal(sha256(page.lines.map((l) => `${l}\n`).join("")), first.digest);
+  g.close();
+  now += 1000;
+  const h = await openRegistry(dir, policy, () => now);
+  const head = h.records.head.seq;
+  assert.deepEqual(await h.runs.close("lab", r.runId, "delete"), first);
+  assert.equal(h.records.head.seq, head, "a repeat DELETE after restart writes nothing");
+  now = (T0 + 130) * 1000; // past the deadline, inside the grace
+  assert.deepEqual(h.runs.receiptPage("lab", r.runId, 0, 500).receipt, first);
+  h.close();
+});
+
+// Protects (review A9, N17, item 20): concurrent identical first PUTs both succeed; a dormant run's key cannot be claimed by
+// another run after a restart. Breaks if: the second PUT conflicts, or two runs share one key hash.
+test("concurrent identical first PUTs agree; a dormant run's key stays bound", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  const body = r.body();
+  const both = await Promise.allSettled([g.runs.admit("lab", r.runId, body), g.runs.admit("lab", r.runId, body)]);
+  assert.deepEqual(both.map((x) => x.status), ["fulfilled", "fulfilled"]);
+  g.close();
+  const h = await openRegistry(dir, policy, () => now);
+  const thief = runFor(lab, T0);
+  await assert.rejects(h.runs.admit("lab", thief.runId, { ...thief.body(), runKeySha256: body.runKeySha256 }), refusal("run_conflict"));
+  h.close();
+});
+
+// Protects (review A10, N6, item 19): tunnels are a concurrency cap held in memory; a restart has none open, and a non-model
+// orphan is not treated as an uncapped model attempt. Breaks if: sequential tunnels exhaust the cap, or a restart wedges it.
+test("tunnel slots are concurrent and in memory; a non-model orphan does not block model calls", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  const token = r.token();
+  await g.runs.admit("lab", r.runId, r.body(token));
+  const run = g.runs.find("lab", r.runId)!;
+  const cap = run.effective!.limits.tunnels;
+  for (let i = 0; i < cap + 3; i++) {
+    assert.ok(g.runs.charge(run, "tunnels"));
+    g.runs.releaseTunnel(run);
+  }
+  for (let i = 0; i < cap; i++) assert.ok(g.runs.charge(run, "tunnels"));
+  assert.equal(g.runs.charge(run, "tunnels"), false, "the cap is on tunnels open at once");
+  g.runs.accept(run, "call", { operation: "connect", opKind: "tunnel" }, { inputBytes: 0, outputTokens: null, model: false });
+  g.close();
+  const h = await openRegistry(dir, policy, () => now);
+  await h.runs.admit("lab", r.runId, r.body(token));
+  const back = h.runs.find("lab", r.runId)!;
+  assert.equal(back.openTunnels, 0);
+  assert.ok(h.runs.charge(back, "tunnels"));
+  assert.equal(back.uncappedUnknown, false, "a tunnel orphan is not an uncapped model attempt");
+  assert.equal(h.runs.orphans.size, 1);
+  h.close();
+});
+
+// Protects (review A15, item 23): the usage view shows a crash orphan as unknown, normalizes usage at query time, and keeps the
+// requested model when none came back. Breaks if: an orphan disappears from the view or a limit reply shows model null.
+test("usage view: orphans as unknown, normalized usage, requested model kept", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  const token = r.token();
+  await g.runs.admit("lab", r.runId, r.body(token));
+  const run = g.runs.find("lab", r.runId)!;
+  g.runs.accept(run, "call", { operation: "messages", model: "demo-model" }, { inputBytes: 1, outputTokens: 10, model: true })
+    .end("limit", { usage: null, model: "demo-model", returned_model: null });
+  const ended = g.runs.accept(run, "call", { operation: "messages", model: "demo-model" }, { inputBytes: 1, outputTokens: 10, model: true });
+  ended.end("ok", { usage: { basis: "messages", native: { input_tokens: 3, cache_read_input_tokens: 2, cache_creation_input_tokens: 1, output_tokens: 4 } }, output_tokens: 4, model: "demo-model", returned_model: "demo-model" });
+  g.runs.accept(run, "call", { operation: "messages", model: "demo-model" }, { inputBytes: 1, outputTokens: 10, model: true }); // left by a crash
+  g.close();
+  const h = await openRegistry(dir, policy, () => now);
+  const view = usagePage(h.records, { after: 0, through: undefined, limit: 100 }, (x) => x.run === r.runId, h.runs.orphans).usage;
+  assert.deepEqual(view.map((u) => [u.result, u.model]), [["limit", "demo-model"], ["ok", "demo-model"], ["unknown", "demo-model"]]);
+  assert.equal(view[1]!.normalized!.inputTotal, 6);
+  h.close();
+});
+
+// Protects (review A8, A19, items 18 and 29): an attempt's linked observation lines and its end are reserved at accept, so they
+// commit after ordinary space has run out; a run's first denials use lines reserved at admission. Breaks if: an accepted attempt
+// can be stranded without its end, or a first denial needs fresh ordinary space.
+test("reserved lines: linked observations, the end and first denials commit when ordinary claims fail", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const r = runFor(lab, T0);
+  await g.runs.admit("lab", r.runId, r.body());
+  const run = g.runs.find("lab", r.runId)!;
+  const attempt = g.runs.accept(run, "call", { operation: "messages", opKind: "usage" }, { inputBytes: 0, outputTokens: null, model: false, linkedLines: 2 });
+  g.records.claim = () => null; // the volume is now at its reserve
+  attempt.linked({ kind: "quota", event: "observation", quota: { window: "primary" } });
+  attempt.linked({ kind: "quota", event: "observation", quota: { window: "secondary" } });
+  assert.throws(() => attempt.linked({ kind: "quota", event: "observation" }), /no reserved line/);
+  attempt.end("ok", { usage: null });
+  g.runs.deny(run, "policy_denied", 403, "messages");
+  assert.equal(run.denials.get("policy_denied"), 1);
+  assert.throws(() => g.runs.charge(run, "modelCalls") && g.runs.charge(run, "modelCalls"), RecordsUnavailable, "ordinary lines stop at the reserve");
+  const kinds = [...g.records.replay()].map((x) => `${x.record.kind}/${x.record.event}`).slice(-4);
+  assert.deepEqual(kinds, ["quota/observation", "quota/observation", "call/end", "deny/deny"]);
+  g.close();
+});
+
+// ---- Round 2 review fixes ----
+
+// Protects (round 2 N1, item 1; F14, item 3): an uncertain journal restore leaves the intent unpaired, blocks now and refuses
+// restart; the offline recovery pairs only the exact outstanding intent, by what the journal holds, once.
+// Breaks if: `restore-failed` is written after an uncertain journal write, or recovery writes for a typo or a second call.
+test("uncertain restore stays unpaired; resolve-restore pairs only the outstanding intent, once", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  await g.runs.admit("lab", r.runId, r.body());
+  g.runs.killSession("lab", r.sessionId, "owner", "operator");
+  const real = g.journal.restoreSession.bind(g.journal);
+  g.journal.restoreSession = (iss, session) => {
+    real(iss, session); // the kill leaves the file…
+    Object.defineProperty(g.journal, "blocked", { get: () => true, configurable: true }); // …but the directory sync was uncertain
+    throw new AtomicError(true, "injected");
+  };
+  assert.throws(() => g.runs.restoreSession("lab", r.sessionId), AtomicError);
+  assert.equal(g.runs.stateBlocked(), true);
+  const events = [...g.records.replay()].map((x) => x.record.event);
+  assert.ok(events.includes("restore-intent") && !events.includes("restore-failed"), "the intent stays unpaired");
+  g.close();
+  await assert.rejects(openRegistry(dir, policy, () => now), /resolve-restore/);
+
+  const state = openState(dir, { ...policy.records, now: () => now });
+  const start = { kind: "start" as const, event: "offline", volume: state.volumeId, image: IMAGE, policy: POLICY_SHA, torn: state.records.torn ?? null };
+  assert.throws(() => resolveRestore(state.records, state.journal, "lab", "lab-typo", start), /no unfinished restore/);
+  assert.equal(resolveRestore(state.records, state.journal, "lab", r.sessionId, start), "restore", "the journal no longer holds the kill");
+  assert.throws(() => resolveRestore(state.records, state.journal, "lab", r.sessionId, start), /no unfinished restore/, "a second call writes nothing");
+  // An intent whose kill is still journaled is paired as failed.
+  state.journal.killSession("lab", "lab-s2", "owner", "operator");
+  state.records.append({ kind: "control", event: "restore-intent", iss: "lab", session: "lab-s2", actor: "owner" });
+  assert.equal(resolveRestore(state.records, state.journal, "lab", "lab-s2", start), "restore-failed");
+  state.records.close();
+  (await openRegistry(dir, policy, () => now)).close();
+});
+
+// Protects (round 2 F10, item 13; F12, item 12): every catalogue reason's first denial commits from the admission reserve; a
+// credential attempt a crash left without an end shows as unknown in the usage view.
+test("first denials for the whole catalogue commit from the reserve; a crashed credential attempt shows as unknown", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  await g.runs.admit("lab", r.runId, r.body());
+  const run = g.runs.find("lab", r.runId)!;
+  g.records.claim = () => null; // no ordinary space left
+  for (const code of REFUSAL_CODES) g.runs.deny(run, code, 400, null);
+  assert.equal([...g.records.replay()].filter((x) => x.record.kind === "deny").length, REFUSAL_CODES.length);
+  g.close();
+  const h = await openRegistry(dir, policy, () => now);
+  h.runs.write({ kind: "credential", event: "accept", id: "c0000000000000001", provider: "openai", label: "main", generation: 1, action: "quota-check", actor: "owner" });
+  h.close();
+  const k = await openRegistry(dir, policy, () => now);
+  const view = usagePage(k.records, { after: 0, through: undefined, limit: 500 }, () => true, k.runs.orphans).usage;
+  assert.ok(view.some((u) => u.id === "c0000000000000001" && u.result === "unknown"));
+  k.close();
+});
+
+// Protects (round 2 F3, item 15): an early close re-arms one expiry at deadline plus grace, so the frozen receipt stays readable
+// through the grace without a restart. Breaks if: the original deadline timer discards the receipt at the deadline.
+test("an early close keeps the receipt readable until deadline plus grace (real timers, mocked)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: T0 * 1000 });
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => Date.now());
+  const r = runFor(lab, T0, { deadline: T0 + 2 });
+  await g.runs.admit("lab", r.runId, r.body());
+  const receipt = await g.runs.close("lab", r.runId, "delete");
+  t.mock.timers.tick(2_100);
+  await Promise.resolve();
+  assert.deepEqual(g.runs.receiptPage("lab", r.runId, 0, 500).receipt, receipt, "readable past the deadline, inside the grace");
+  t.mock.timers.tick(600_000);
+  await Promise.resolve();
+  assert.equal(g.runs.find("lab", r.runId), undefined, "discarded once, at deadline plus grace");
+  g.close();
+});
+
+// Protects (round 2 F4, item 16): a DELETE that overtook admission replays with the same release pins.
+test("a close before admission keeps its pins after a restart", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  const first = await g.runs.close("lab", r.runId, "delete");
+  assert.equal(first.imageDigest, IMAGE);
+  g.close();
+  const h = await openRegistry(dir, policy, () => now);
+  assert.deepEqual(await h.runs.close("lab", r.runId, "delete"), first);
+  h.close();
+});
+
+// Protects (round 1 item 5, noted untested in round 2): a deadline past the 2^31−1 ms timer cap is not closed early: the timer
+// re-arms until the deadline really passes.
+test("a deadline beyond the timer cap closes at the deadline, not at the cap", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: T0 * 1000 });
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }, (p) => (p.principals.lab.limits.runSeconds = 40 * 86_400)), () => Date.now());
+  const r = runFor(lab, T0, { deadline: T0 + 30 * 86_400 });
+  await g.runs.admit("lab", r.runId, r.body());
+  t.mock.timers.tick(2 ** 31 - 1 + 1_000);
+  await Promise.resolve();
+  assert.notEqual(g.runs.find("lab", r.runId)!.state, "ended", "still open at the timer cap (~24.9 days)");
+  t.mock.timers.tick(30 * 86_400_000 - (2 ** 31 - 1 + 1_000) + 1_000);
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(g.runs.find("lab", r.runId)!.state, "ended", "closed once the deadline passed");
+  g.close();
+});

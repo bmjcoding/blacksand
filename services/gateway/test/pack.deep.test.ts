@@ -14,35 +14,34 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 
 const CONSUMER = `
-import { startBlacksandGateway, loadGatewayPolicy, toolDeniedMessage } from "@blacksand/gateway";
-import type { BlacksandGatewayAuditSnapshot, BlacksandGatewayOptions, BlacksandGatewayUsage, GatewayAuditRecord, GatewayPolicy, GatewaySpan } from "@blacksand/gateway";
-import { loadGatewayPolicy as fromPolicyEntry } from "@blacksand/gateway/policy";
-import { createEd25519Authority, verifyCapabilityWithJwks, DEFAULT_AUDIENCE } from "@blacksand/gateway/ed25519-jwt";
-import type { RunCapabilityClaims } from "@blacksand/gateway/ed25519-jwt";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { loadGatewayPolicy, readConfig, startGateway, initState, validatePolicy } from "@blacksand/gateway";
+import type { GatewayConfig, GatewayPolicy, GatewayServer, LoadContext, Receipt, StartOptions } from "@blacksand/gateway";
+import { loadGatewayPolicy as fromPolicyEntry } from "@blacksand/gateway/policy";
+import { createEd25519Authority, newRunId, parseJwks, verifyRunJwt } from "@blacksand/gateway/ed25519-jwt";
+import type { RunClaims, RunGrants } from "@blacksand/gateway/ed25519-jwt";
 
-const policy: GatewayPolicy = loadGatewayPolicy(fileURLToPath(import.meta.resolve("@blacksand/gateway/policy.example.json")));
-// A caller reads its key and its tools server's bearer from an environment that may not set them.
-const authority = createEd25519Authority({ issuer: "consumer-api", privateKeyPem: process.env.CONSUMER_UNSET || undefined });
-const options: BlacksandGatewayOptions = { upstreamMcpUrl: "http://127.0.0.1:9", controlToken: "consumer-control-token", policy, authority, upstreamMcpToken: process.env.CONSUMER_UNSET || undefined };
-const gateway = await startBlacksandGateway(options);
-const token = authority.signCapability({ runId: "run_1", sessionId: "ses_1", allowedTools: [], allowedModels: [] });
-const claims: RunCapabilityClaims = verifyCapabilityWithJwks(token, authority.jwks(), { issuer: "consumer-api", audience: DEFAULT_AUDIENCE });
-const control = { headers: { authorization: "Bearer consumer-control-token" } };
-const health = (await (await fetch(gateway.url + "/healthz")).json()) as { policyId: string };
-const audit = (await (await fetch(gateway.url + "/control/v1/audit?sessionId=ses_1", control)).json()) as BlacksandGatewayAuditSnapshot;
-const usage = (await (await fetch(gateway.url + "/control/v1/sessions/ses_1/usage", control)).json()) as BlacksandGatewayUsage;
-const records: GatewayAuditRecord[] = audit.recentCalls;
-const spans: GatewaySpan[] = audit.recentSpans;
-await gateway.close();
-console.log(JSON.stringify([health.policyId, claims.iss, claims.aud, records.length, spans.length, usage.models.length, fromPolicyEntry === loadGatewayPolicy, toolDeniedMessage("x", undefined)]));
+const file = fileURLToPath(import.meta.resolve("@blacksand/gateway/policy.example.json"));
+const sha = createHash("sha256").update(readFileSync(file)).digest("hex");
+const ctx: LoadContext = { imageDigest: "sha256:" + "a".repeat(64), hookTokenEnv: new Set(["BLACKSAND_HOOK_CONTENT_SCAN_TOKEN"]), mcpToken: true };
+const policy: GatewayPolicy = loadGatewayPolicy(file, sha, ctx).policy;
+// A caller reads its key from an environment that may not set it.
+const authority = createEd25519Authority({ issuer: "lab", audience: "lab.gateway", privateKeyPem: process.env.CONSUMER_UNSET || undefined });
+const grants: RunGrants = { allowedTools: [], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false };
+const now = Math.floor(Date.now() / 1000);
+const token = authority.sign({ runId: newRunId("lab-", now + 600), sessionId: "lab-s1", deadline: now + 600, subject: "agent", grants });
+const claims: RunClaims = verifyRunJwt(token, parseJwks(authority.jwks()), { issuer: "lab", audience: "lab.gateway", prefix: "lab-", nowSeconds: now });
+const unused: [typeof startGateway, typeof readConfig, typeof initState, typeof validatePolicy, GatewayConfig | null, GatewayServer | null, StartOptions | null, Receipt | null] = [startGateway, readConfig, initState, validatePolicy, null, null, null, null];
+console.log(JSON.stringify([policy.policyId, claims.iss, claims.aud, fromPolicyEntry === loadGatewayPolicy, unused.length]));
 `;
 
 // Protects: what a vendoring repository gets from the tarball: the gateway, the policy loader and the Ed25519 module under their
 // three import names, running as plain JavaScript from node_modules (where Node runs no TypeScript), with type declarations a
 // strict consumer compiles against, and the example policy at a path it can resolve.
 // Breaks if: an entry in package.json's exports names a file the build no longer writes, a compiled module still imports a .ts
-// file, an exported type is dropped from the index, or an option stops accepting an unset value under exactOptionalPropertyTypes.
+// file, an exported type is dropped from the index, or the shipped example policy stops loading.
 // Why existing tests miss it: every other test imports src/*.ts from this repository, which never goes through the package.
 test("the packed tarball installs as a package a strict TypeScript consumer can import, compile against and run", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-gateway-consumer-"));
@@ -70,7 +69,7 @@ test("the packed tarball installs as a package a strict TypeScript consumer can 
     // failure here shows them.
     execFileSync(path.join(ROOT, "node_modules", ".bin", "tsc"), ["-p", dir], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
     const ran = execFileSync(process.execPath, [path.join(dir, "use.ts")], { cwd: dir, encoding: "utf8" });
-    assert.deepEqual(JSON.parse(ran), ["example-readonly", "consumer-api", "blacksand-mcp-gateway", 0, 0, 0, true, 'Tool "x" is not in this run\'s allowed tools']);
+    assert.deepEqual(JSON.parse(ran), ["lab-claude", "lab", "lab.gateway", true, 8]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

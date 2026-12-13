@@ -1,77 +1,13 @@
-// Native-test fixtures in a real cluster: the fake model backend (its own Pod,
-// Secret and ingress policy in the egress namespace, reachable only from run
-// proxies), and the cluster reached through BLACKSAND_KUBECTL.
-
-import { randomBytes } from "node:crypto";
-import * as fs from "node:fs";
+// Native-test fixtures in a real cluster: probe Pods that try connections and
+// report what opened, and the cluster reached through BLACKSAND_KUBECTL. The
+// vendor stub a lab gateway's policy points at is the lab's own (fake-model.ts
+// can serve as one behind TLS); these tests reach it only through the gateway.
 
 import { getJson, kubectlPrefix, must, processKubectl, type Kubectl } from "../../src/kubectl.ts";
-import { LABEL, NS, UID, list } from "../../src/manifests.ts";
+import { UID, list } from "../../src/manifests.ts";
 import { FLOOR } from "../../src/node.ts";
 
-export const FAKE_MODEL = { name: "fakemodel", secret: "fake-model-key" } as const;
-
 export const labKubectl = (): Kubectl => processKubectl(kubectlPrefix(process.env.BLACKSAND_KUBECTL));
-
-/** Deploys the fake model backend with a fresh key; returns its URL and the key (the test checks it never reaches a sandbox). */
-export async function deployFakeModel(kubectl: Kubectl, image: string): Promise<{ upstream: string; ipv6: string; key: string }> {
-  const key = `fake-${randomBytes(24).toString("hex")}`;
-  const labels = { [LABEL.role]: "fake-model" };
-  const meta = { name: FAKE_MODEL.name, namespace: NS.egress, labels };
-  const security = { runAsNonRoot: true, runAsUser: UID, runAsGroup: UID, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] }, seccompProfile: { type: "RuntimeDefault" } };
-  const objects = [
-    { apiVersion: "v1", kind: "Secret", metadata: { ...meta, name: FAKE_MODEL.secret }, stringData: { key } },
-    { apiVersion: "v1", kind: "ConfigMap", metadata: meta, data: { "fake-model.ts": fs.readFileSync(new URL("fake-model.ts", import.meta.url), "utf8") } },
-    {
-      apiVersion: "v1",
-      kind: "Pod",
-      metadata: meta,
-      spec: {
-        automountServiceAccountToken: false,
-        enableServiceLinks: false,
-        restartPolicy: "Never",
-        terminationGracePeriodSeconds: 1,
-        securityContext: { runAsNonRoot: true, seccompProfile: { type: "RuntimeDefault" } },
-        containers: [
-          {
-            name: "model",
-            image,
-            command: ["node", "/code/fake-model.ts", "/key/key"],
-            // The fake logs each request's headers and body, so tests can see exactly what an agent sends.
-            env: [{ name: "FAKE_MODEL_BODIES", value: "1" }],
-            securityContext: security,
-            readinessProbe: { tcpSocket: { port: 8080 }, periodSeconds: 1 },
-            volumeMounts: [
-              { name: "code", mountPath: "/code", readOnly: true },
-              { name: "key", mountPath: "/key", readOnly: true },
-            ],
-          },
-        ],
-        volumes: [
-          { name: "code", configMap: { name: FAKE_MODEL.name } },
-          { name: "key", secret: { secretName: FAKE_MODEL.secret } },
-        ],
-      },
-    },
-    {
-      apiVersion: "networking.k8s.io/v1",
-      kind: "NetworkPolicy",
-      metadata: meta,
-      spec: { podSelector: { matchLabels: labels }, policyTypes: ["Ingress"], ingress: [{ from: [{ podSelector: { matchLabels: { [LABEL.role]: "proxy" } } }], ports: [{ protocol: "TCP", port: 8080 }] }] },
-    },
-  ];
-  await removeFakeModel(kubectl);
-  await must(kubectl, ["create", "-f", "-"], { stdin: JSON.stringify(list(objects)) });
-  await must(kubectl, ["wait", "--for=condition=Ready", `pod/${FAKE_MODEL.name}`, "-n", NS.egress, "--timeout=180s"], { timeoutMs: 190_000 });
-  const pod = await getJson<{ status: { podIPs: { ip: string }[] } }>(kubectl, ["get", "pod", FAKE_MODEL.name, "-n", NS.egress]);
-  const ip = pod.status.podIPs.map((p) => p.ip).find((a) => !a.includes(":"));
-  const ipv6 = pod.status.podIPs.map((p) => p.ip).find((a) => a.includes(":")) ?? "";
-  return { upstream: `http://${ip}:8080`, ipv6, key };
-}
-
-export async function removeFakeModel(kubectl: Kubectl): Promise<void> {
-  await must(kubectl, ["delete", "pod,configmap,secret,networkpolicy", "-n", NS.egress, "-l", `${LABEL.role}=fake-model`, "--ignore-not-found", "--wait=true", "--timeout=60s"], { timeoutMs: 70_000 });
-}
 
 export interface ProbeResult {
   target: string;

@@ -5,107 +5,152 @@ the Sandbox down. You get:
 
 - the patch;
 - the agent's output;
-- every connection the agent tried to make;
-- a run record (`blacksand.run/1`) that says what ran, where, and under which policy.
+- the run's own lines from the gateway's record stream, with the frozen receipt
+  that proves they are whole;
+- a run record (`blacksand.run/2`) that says what ran, where, and under which policy.
+
+Every run goes through the installation's one **gateway** (`services/gateway`): a
+single Node process that holds the owner's approved subscription grants and relays
+the agent's native model calls, its CONNECT tunnels and its intranet calls. The
+sandbox holds one random run key and nothing else secret.
 
 The cluster needs:
 
 - [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) v1beta1;
 - gVisor;
 - a NetworkPolicy controller that enforces policies;
-- this component's egress floor on every node that runs sandboxes. The floor is a
-  default-deny nftables rule set, described under [Setup](#setup).
+- this component's egress floor on every node that runs sandboxes, a default-deny
+  nftables rule set ([Setup](#setup));
+- the gateway, installed once per cluster ([Install the gateway](#install-the-gateway)).
 
-It runs on k3s locally, or on EKS with the model on Amazon Bedrock ([below](#eks-and-amazon-bedrock): built
-and tested against stand-ins, not yet run on AWS).
+It runs on k3s locally, or on EKS ([below](#eks): built and tested against
+stand-ins, not yet run on AWS).
 
-[DESIGN.md](DESIGN.md) has the design and threat model for agents that act as
-their user (delegated auth), how it answers prompt injection, and the designs
-for hosting interactive remote agents and a remote iOS simulator.
+[DESIGN.md](DESIGN.md) has the design and threat model for agents that act as their
+user, how it answers prompt injection, and the designs for hosting interactive
+remote agents and a remote iOS simulator.
 
-The `command` adapter runs a fixed command instead of an agent, and returns the files
+The `command` adapter runs a fixed command instead of an agent and returns the files
 it wrote. With a caller's `--key`, the output directory is a durable receipt, so one
 key never launches twice.
 
 ## What a run is
 
 ```
-caller (blacksand, outside the cluster)
+runner (blacksand, outside the cluster)
   │ kubectl only: argv, manifests and the repository bundle on stdin, its own kubeconfig
+  │ control plane: HTTPS to the gateway's control port (issuer bearer, Ed25519-signed run token)
   ▼
-blacksand-egress namespace                   blacksand-runs namespace
-  Pod p<id> (proxy network): the run's proxy  ◄─  Sandbox s<id> (sandbox network, gVisor, UID 1000)
-   - CONNECT: run token, then allowlist  3128      ├ init: tripwire (reports; stops the run if it gets out)
-   - one model operation, granted models 8080      ├ /workspace, /tmp, /home/agent: empty, this run only
-     and local tools only, body rebuilt;           ├ /run/blacksand/inputs: prompt, steps, read-only
-     the key is added here
-   - intranet operations, if any         8080
-     as the user: their token added here
-   - sealed, numbered audit; expires              └ /opt/agent-tools: agent binaries, read-only image
+blacksand-egress namespace                         blacksand-runs namespace
+  StatefulSet gateway (one Pod, proxy network)  ◄─  Sandbox s<id> (sandbox network, gVisor, UID 1000)
+   - data, HTTPS 8080: native model routes,         ├ hostAliases: <gateway name> → the checked Pod IP
+     POST /mcp, /intranet/<endpoint>/…              ├ init: tripwire (reports; stops the run if it gets out)
+   - CONNECT, HTTPS proxy 3128: run key, grants     ├ /workspace, /tmp, /home/agent: empty, this run only
+   - control (runner only), admin (127.0.0.1)       ├ /run/blacksand/inputs: prompt, steps, CA, read-only
+   - ReadWriteOncePod volume: journal, grants,      └ /opt/agent-tools: agent binaries, read-only image
+     hash-chained records
   │
-  ▼                     node egress floor: the sandbox network reaches only TCP 3128/8080 on the proxy network
-allowlisted hosts · model backend · intranet    NetworkPolicy: only its own proxy; no DNS
+  ▼                     node egress floor: the sandbox network reaches only TCP 3128/8080 on the gateway's range
+vendor APIs · allowlisted hosts · intranet       NetworkPolicy: only the gateway's two ports; no DNS
 ```
 
-1. **Preflight.** Blacksand deletes runs past their deadline, which is what a lost
-   runner leaves behind. It deletes only objects it can tell belong to a run, by kind,
-   name, role and owner, and each one by its UID. Anything else that carries a run
-   label, it reports and leaves alone. It checks that both RuntimeClasses require the
-   egress floor, and that a node has the floor. It refuses to run beside a
-   NetworkPolicy it didn't create, because NetworkPolicies combine: another policy
-   could allow traffic this one denies.
-2. **Bundle.** Outside the cluster, Blacksand makes a git bundle of the repository's
-   HEAD. Given a URL, it first makes a bare clone, also outside. The sandbox never needs
-   to reach the git host.
-3. **Proxy.** The proxy runs in its own Pod, on its own network. It gets the run's
-   allowlist, its model route if it has one, its model grant, limits and expiry. Only this run's sandbox may connect to it, and only with the run token.
-4. **Sandbox.** The sandbox gets the proxy's address and nothing else. The node's floor
-   applies from the sandbox's first instruction. A tripwire tries cluster DNS once. If
-   the lookup works, the floor is missing, and the tripwire stops the run.
-5. **Clone and agent.** The sandbox clones the bundle. `agent.sh` runs with the prompt
-   on stdin. A command run makes no bundle and clones nothing. Its argv runs in
-   `/workspace`, with stdin empty.
-6. **Freeze, export, seal.** Blacksand kills every agent process. It exports the
-   workspace's files as a tar, without `.git`. Hard links are dereferenced, so every
-   name carries its bytes. Then it seals the proxy, which closes the proxy's audit log.
-7. **Teardown.** Teardown always runs, after a cancellation too. If the runner is lost,
-   four backstops remain: both Pods' `activeDeadlineSeconds`, the proxy's own expiry,
-   the Sandbox's `shutdownTime`, and the next `setup` or `run`, which deletes expired
-   runs.
-8. **Patch and record.** Outside the cluster, a git the agent never touched makes the
-   patch, from the original base and the export. Blacksand checks the whole audit log:
-   every entry numbered, the log sealed, and every request ended. For a command run,
-   Blacksand instead copies the files out of the export, each with its digest.
+1. **Preflight.** The runner deletes runs past their deadline (what a lost runner
+   leaves behind): only objects it can tell are a run's (its Sandbox, inputs and the
+   controller's Pod, by kind, name, role and owner), each by its UID. Anything else
+   carrying a run label is reported and left alone, an older version's per-run proxy
+   included. It checks that both RuntimeClasses require the egress floor and a node
+   has it, that each namespace holds exactly the install's NetworkPolicies (they
+   combine: another could widen what reaches the gateway or a sandbox), that the
+   sandboxes' policy is the one for the gateway's ports, and that there is exactly one
+   gateway Pod: Ready, its IPv4 address in the range the floor admits, running its
+   pinned image.
+2. **Bundle.** Outside the cluster, the runner makes a git bundle of the repository's
+   HEAD (a URL is cloned bare, also outside). The sandbox never reaches the git host.
+3. **Admission.** The runner signs a short-lived token (at most 600 s, never past the
+   run's deadline) for the run's grants and `PUT`s it with the run key's SHA-256 to
+   the gateway. The gateway checks the token against the issuer's keys and ceiling
+   and answers with its loaded policy digest and image digest; either differing from
+   the pins stops the run before any sandbox exists.
+4. **Renewal.** One loop per run re-sends the full `PUT` every 240 s with a fresh
+   token. A `401 run_unknown` (the gateway restarted and has no live authority) is
+   answered at once with another full `PUT`. The clock is read before every `PUT`:
+   none goes at or past the run's deadline. Each round also re-reads the gateway Pod:
+   if its address changed, the sandbox can no longer reach it. A refusal, a moved
+   gateway or the deadline ends the loop and cuts the run's work at once (its agent
+   step is aborted, never left running without authority); the run is incomplete and
+   never replayed, and close, receipt and teardown still run.
+5. **Sandbox.** The sandbox gets the gateway's fixed name, mapped to the checked Pod IP
+   with `hostAliases` (it has no DNS), the installation CA, and the run key. The
+   floor applies from its first instruction; the tripwire tries cluster DNS once and
+   stops the run if it gets through.
+6. **Clone and agent.** The sandbox clones the bundle and runs `agent.sh` with the
+   prompt on stdin. A command run clones nothing; its argv runs in `/workspace`.
+7. **Freeze, export.** The runner kills every agent process, then exports the
+   workspace's files as a tar without `.git`, hard links dereferenced.
+8. **Close and receipt.** The runner stops renewal and `DELETE`s the run at the
+   gateway, which closes its admission, drains its work and freezes its receipt. The
+   runner reads every receipt page and checks it: the run's identity and pins, the
+   count, the digest of the exact lines, strictly rising sequence numbers (gaps are
+   other runs' lines), admission first and end last, and one end for every accepted
+   attempt. The lines are the gateway's query projection, so a line carrying a private
+   admission field (`keyHash`, `subject`, `payload`) is refused; `headAtEnd` is the
+   raw global head, checked for form only. It keeps the lines as `gateway.jsonl`
+   (`shasum -a 256` of it is the receipt's digest) and the receipt as
+   `gateway-receipt.json`, outside the gateway. The record's `egress` summary sorts
+   each ended attempt by the operation kind its accept line persists (`opKind`):
+   `model_calls` holds inference only; tool, usage and side operations, and any
+   accept without a known kind, are listed apart.
+9. **Teardown.** Always, after a cancellation too, and never the gateway. If the
+   runner is lost: the Pod's `activeDeadlineSeconds`, the gateway's own deadline on
+   the run's admission, the Sandbox's `shutdownTime`, and the next `setup` or `run`.
+10. **Patch and record.** Outside the cluster, a git the agent never touched makes the
+    patch from the original base and the export (a command run's files are copied
+    out with their digests instead). `record.json` is published last; missing,
+    unknown or unverifiable evidence makes the run incomplete.
 
 ## Agents have full access inside the sandbox
 
 The sandbox is the security boundary, so agents run without an inner sandbox or
-approval prompts:
+approval prompts: Codex with `sandbox_mode = "danger-full-access"` and
+`approval_policy = "never"`, Claude Code and Grok with
+`--permission-mode bypassPermissions`. The record keeps each adapter's settings under
+`agent.settings`. Codex's own sandbox (bubblewrap) needs user namespaces, which a
+gVisor Pod doesn't grant; granting them would weaken the Pod.
 
-- Codex runs with `sandbox_mode = "danger-full-access"` and
-  `approval_policy = "never"`.
-- Claude Code runs with `--permission-mode bypassPermissions`.
+What is switched off is the vendor-run side: provider web search and fetch (Claude
+Code's `WebSearch` and `WebFetch`, Codex's `web_search`, Grok's backend search and web
+fetch, Muse's web tools), updaters, telemetry, feedback and remote discovery. The
+gateway refuses provider tools anyway.
 
-The run record keeps each agent's settings under `agent.settings`.
+Full access is safe only because every sandbox Pod is locked down: the gVisor
+RuntimeClass, which schedules only onto floor nodes; non-root containers with
+privilege escalation off and every capability dropped; no service-account token or
+account, no hostPath, no host namespaces; no Secret by volume or environment.
+`test/full-access.test.ts` checks both halves for every registered adapter.
 
-Codex's own sandbox, bubblewrap, needs user namespaces. A gVisor Pod doesn't grant them,
-and granting them would weaken the Pod.
+| Adapter | Calls | Credential in the sandbox | Qualified |
+|---|---|---|---|
+| `claude` | `ANTHROPIC_BASE_URL=<base>/anthropic` | `CLAUDE_CODE_OAUTH_TOKEN` = run key, isolated `CLAUDE_CONFIG_DIR` | yes |
+| `codex` | custom provider `<base>/openai/v1`, `wire_api = "responses"` | `env_key = "BLACKSAND_RUN_KEY"`, no `auth.json` | yes |
+| `grok` | `GROK_MODELS_BASE_URL=<base>/grok/v1`, `api_backend = "responses"` | `GROK_AUTH_PROVIDER_COMMAND="printenv BLACKSAND_RUN_KEY"` | yes |
+| `muse` | `endpoint_transport.base_url = <base>/meta/v1` | `bearer_command` printing the run key | no |
+| `agy` | `CLOUD_CODE_URL`, `AICODE_ENDPOINT_URL`, `USER_INFO_OVERRIDE_URL` under `<base>/antigravity/` | placeholder token file holding the run key, expiring at the deadline | no |
+| `fake`, `command` | the test agent; a fixed argv | the run key | yes |
 
-Full access is safe only because every sandbox Pod is locked down:
-
-- It uses the sandbox RuntimeClass, gVisor, which schedules only onto nodes labelled
-  with this egress floor.
-- Every container runs as non-root, with privilege escalation off and every capability
-  dropped.
-- The Pod has no service-account token, no hostPath volume, and no host network, PID
-  or IPC namespace.
-- No provider key is mounted, by volume or by environment. The key exists only in the
-  proxy's Pod.
-
-`test/full-access.test.ts` checks both halves for every registered adapter. A new
-adapter without full access fails it, and so does a change to any of these settings.
-The `command` adapter is registered like the others, so the test checks its Pod's
-lockdown too.
+`<base>` is `https://<gateway name>:<data port>`. Every client gets the installation
+CA (`NODE_EXTRA_CA_CERTS`, a combined `SSL_CERT_FILE`, `AGY_CA_CERT`, git's proxy CA)
+and `HTTPS_PROXY=https://run:<key>@<gateway name>:<connect port>`. The proxy URL names
+the gateway rather than its IP, so the client verifies the gateway's certificate for
+that name; `hostAliases` maps the name to the checked IP. Every setting above is a
+candidate contract until the owner's qualification of that client passes (spec §9).
+An adapter not yet proven compatible runs only with `--enable-unqualified`, and the
+record says `agent.qualified: false`. Each adapter's launch profile (its env and files as a template, using the
+placeholders in `services/gateway/src/qualify.ts` `PROFILE_VARS`, rendered by the same
+`renderTemplate` the qualification capture uses) is hashed with the gateway's
+`profileSha256` into `agent.profile_sha256` and the request digest. A run launches only
+when that digest, and the client's image and tools image, are the ones the verified
+release pins for the adapter, and the installer checks that each qualified route's
+recorded profile is the release's, so qualification evidence is matched at launch.
 
 ## Setup
 
@@ -117,86 +162,196 @@ less node-setup.sh
 sudo sh node-setup.sh
 ```
 
-The script:
-
-- gives sandbox and proxy Pods their own networks, through containerd's per-runtime CNI
-  config;
-- installs the nftables floor;
-- makes k3s require the floor at boot;
-- labels the node with the floor's digest.
-
-**Single-node only for now.** The label is ordinary node metadata, so anyone who
-administers the cluster can set it, not only root on the node. The k3s floor also uses
-node-local networking and k3s-specific configuration, so several k3s nodes aren't supported. On
-EKS, the floor comes from each node group's own user data, and the label is a protected
-`node-restriction.kubernetes.io/` one ([EKS and Amazon Bedrock](#eks-and-amazon-bedrock)).
+It gives sandbox and gateway Pods their own networks (containerd's per-runtime CNI
+config), installs the nftables floor, makes k3s require it at boot, and labels the
+node with the floor's digest. **Single-node only for now:** the label is ordinary node
+metadata, and the floor uses node-local networking. On EKS the floor comes from each
+node group's user data and the label is a protected `node-restriction.kubernetes.io/`
+one ([EKS](#eks)).
 
 Then, once per cluster, as an admin:
 
 ```sh
 export BLACKSAND_KUBECTL='["kubectl","--context","lab"]'   # or a prefix that reaches the cluster
-./blacksand k8s setup        # namespaces, RuntimeClasses, default-deny; deletes expired runs;
+./blacksand k8s setup        # namespaces, RuntimeClasses, default-deny both ways; deletes expired runs;
                              # provisions the receipts root (--receipts DIR) on this runner
 ```
 
-Model credentials are Secrets in the `blacksand-egress` namespace, each with one key
-named `key`. Paste the value on stdin, so it never appears in a command line or your
-shell history:
+The agent binaries come from the tools image, built by `images/agent-tools.sh`:
+Claude Code, Codex, Grok Build, Muse Code and agy at the versions the k3s testbed
+proved, each from its vendor's own channel, pinned by checksum in one reproducible
+layer; the image's labels name all five versions. Whoever reviews a change to a pin
+checks it as the script's header says: a PGP or Sigstore signature for Claude Code
+and Codex, the vendor's published hash only for the other three (they publish no
+signature on those channels).
 
-```sh
-kubectl create secret generic anthropic-key -n blacksand-egress --from-file=key=/dev/stdin
-# paste the key, then Enter and Ctrl-D
+## Install the gateway
+
+The gateway's signed policy, image, CA and qualification evidence come from the
+verified release: a manifest committed in the owner-signed tree,
+
+```json
+{ "schema": "blacksand.gateway-release/1",
+  "gatewayImage": "<registry>/blacksand/gateway@sha256:<digest>",
+  "policySha256": "<hex>", "caSha256": "<hex of the installation CA file>",
+  "clients": { "<agent>": { "image": "…@sha256:…", "toolsImage": "…@sha256:…", "profileSha256": "<hex>" } },
+  "operations": { "<route id>": "<agent>" } }
 ```
 
-The agent binaries come from the tools image, built by `images/agent-tools.sh`. It
-installs Claude Code and Codex from their upstream releases, pinned by checksum, in one
-reproducible layer. The script checks only the checksums. Whoever reviews a change to a
-pin authenticates it with PGP or Sigstore, as the script's header says.
+`operations` maps each `on` operation a run launches (a route with a local path, or the
+credit route a client's limit triggers) to the client it was qualified with. Owner reads
+(usage routes with no local path) aren't in it: no client runs for them.
+
+`--release` names that file. The installer and the runner read it from the commit its
+clone's signed history verifies (`blacksand verify`'s check), never from the working
+tree, so an edited, uncommitted or unsigned manifest is refused. Before anything is
+applied the installer loads the policy file with the gateway's own strict loader
+(`policyFromBytes`: its bytes hash to `policySha256`, strict JSON with no duplicate key,
+every policy rule) for the release's gateway image (every `on` route qualified for that
+image, its contract current), and checks that the TLS Secret's `ca.crt` hashes to
+`caSha256`, that every `on` route's evidence file (its `qualified.artifact`, under
+`--evidence DIR`) and contract pass the gateway's `checkEvidence`, that `operations`
+maps exactly the `on` routes a run launches, each to the route's own client, whose
+launch profile here is the one qualified, and that each owner read was qualified with
+the empty profile. The Pod's ports are the policy's listeners: data, CONNECT and
+control must each be TLS on `0.0.0.0` (the sandboxes and the runner reach the Pod's
+address); admin stays on the policy's loopback or socket. An intranet endpoint naming a `caFile` is refused: this
+installer mounts no intranet CA files yet. Create the TLS Secret first (`tls.crt` and `tls.key` for the installation's
+fixed gateway name, issued once by the installation CA, and `ca.crt`), and, if the
+policy configures MCP bearer auth or hooks, a token Secret with `mcp-token` and one
+`hook-<id>` per hook. Then, on a **new** volume:
+
+```sh
+./blacksand k8s gateway-install --release <clone>/<path>/release.json --policy policy.json \
+  --evidence <evidence root> --gateway-name <gateway name> \
+  --storage-class <class> --storage <size> --tls-secret <secret> \
+  --runner-cidr <runner CIDR> --resolver <IP> --public-port 443 --internal <CIDR>=<port> \
+  --init
+```
+
+It chooses the state volume's mode from the cluster, before anything is applied:
+`ReadWriteOncePod` when the storage class's provisioner is a CSI driver verified for it
+(`RWOP_VERIFIED` in `src/command.ts`) and registered in the cluster, required on EKS;
+or `ReadWriteOnce` on a k3s floor whose class is k3s's `rancher.io/local-path` and
+whose cluster has exactly one node. Kubernetes publishes no per-driver access-mode
+capability, so a driver is added to `RWOP_VERIFIED` only after
+`test/gateway-cluster.deep.test.ts` (`BLACKSAND_K8S_CSI=1`) passes on its class. None
+is yet, so EKS installs are refused. A failed lookup is reported as one, never as a
+missing class or driver. Then it applies the state volume (its own claim, never a
+template's, so deleting or scaling the StatefulSet keeps it), the policy ConfigMap
+(exact bytes), and the NetworkPolicies, all from the policy's ports:
+
+- `sandbox-egress`: sandboxes reach only the gateway's data and CONNECT ports, which
+  must be the floor's pair; no DNS, no other Pod.
+- `gateway-ingress`: sandboxes on those two ports, the runner's CIDR on the control
+  port, nothing else. Admin binds loopback (or a socket) inside the Pod and is in no
+  policy: the owner reaches it through `kubectl port-forward`, with RBAC for that alone.
+  On a single-node k3s floor this rule restricts nothing: k3s's policy controller lets
+  the node's own traffic into local Pods, so anything on the node's host network
+  reaches every gateway port (the k3s run reached data's `/healthz` from the host). The
+  runner CIDR narrows control only where the runner is off the node (EKS).
+- `gateway-egress`: the resolvers on port 53, public addresses on the listed ports,
+  the approved internal ranges on theirs. NetworkPolicy can't check host names; the
+  gateway's own transport checks every destination against its signed list.
+
+With `--init` it then runs the gateway's explicit offline initialization as a one-shot
+Pod on the volume (`node src/main.ts init`, which refuses a non-empty directory),
+waits for it, deletes it, and only then applies the StatefulSet and waits for it to be
+Ready. A failed init stops the install before any gateway runs. Init is never an
+initContainer: a lost volume must stop the gateway, not be silently made new. Run
+without `--init` to update the policy or image on an existing volume.
+
+The StatefulSet is one replica on the proxy RuntimeClass, as its own UID, with a
+read-only root, no service-account token, every capability dropped, the policy and
+keys mounted read-only, and exactly the gateway's environment inputs (the tokens by
+reference to their Secret). Its `fsGroup` is applied to the volume only while the
+volume's root doesn't match (`fsGroupChangePolicy: OnRootMismatch`): otherwise the
+kubelet re-applies group access and setgid to every file at each mount, and the
+gateway refuses its 0700 state directory. `kubectl apply` keeps what was added to the
+StatefulSet by hand (an env var from `kubectl set env`, say), so re-installing doesn't
+undo it; instead every run's preflight compares the live StatefulSet's container
+(image, command, args, environment, and no other container) with what this installer
+renders for the release, and stops on any difference, naming it but no value. Undo
+the edit, or delete the StatefulSet and install again without `--init` (the state
+volume stays). Its readiness probe, on loopback inside the Pod, completes a
+TLS handshake with control (no request, so nothing is counted) and reads data's
+`/healthz`, both verified for the gateway's name against the installation CA: ready on
+200 with status `ok` or `degraded` (the low-space warning, still serving), not ready on
+`unavailable` or any other reply. There is no Service:
+sandboxes reach the checked Pod IP by name.
+
+**One writer.** On a class whose driver enforces `ReadWriteOncePod` (required on EKS),
+the cluster itself refuses a second Pod on the volume, even across a manual Pod
+deletion. k3s's default local-path storage isn't CSI; there the claim is
+`ReadWriteOnce` and the StatefulSet's one Pod identity on the single node is the fence.
+local-path's volumes have reclaim policy `Delete`: deleting the claim deletes the
+records with it. The StatefulSet's retention keeps the claim, not the volume behind a
+deleted claim, so never delete `gateway-state` on k3s unless the records are to go.
+`test/gateway-cluster.deep.test.ts` checks both, watching terminating Pods too, so a
+replacement overlapping a Pod still shutting down fails it; a driver is trusted for
+`ReadWriteOncePod` only after it passes there. Never force replacement on node loss
+until the old writer is fenced.
 
 ## Running
 
+Each run needs the runner's gateway settings, as flags or their environment
+variables. None has a default:
+
+| Flag | Variable | What |
+|---|---|---|
+| `--issuer`, `--issuer-prefix`, `--audience` | `BLACKSAND_ISSUER`, `BLACKSAND_ISSUER_PREFIX`, `BLACKSAND_AUDIENCE` | the runner's issuer at the gateway; every run and session ID starts with the prefix |
+| `--signing-key-file` | `BLACKSAND_SIGNING_KEY_FILE` | the issuer's Ed25519 private key, runner-only (mode 600, refused otherwise) |
+| `--control-bearer-file` | `BLACKSAND_CONTROL_BEARER_FILE` | the issuer's control bearer, runner-only (mode 600) |
+| `--control` | `BLACKSAND_CONTROL` | `pod`: the gateway Pod's own address, as the runner checks it, on the control port, TLS verified for the gateway's name (below); or `unix:/PATH` (a Mac's socket) |
+| `--trusted-roots` | `BLACKSAND_TRUSTED_ROOTS` | the installation CA: verifies the control endpoint for the gateway's name; given to every client |
+| `--gateway-name` | `BLACKSAND_GATEWAY_NAME` | the installation's fixed gateway name |
+| `--data-port`, `--connect-port`, `--control-port` | `BLACKSAND_DATA_PORT`, `BLACKSAND_CONNECT_PORT`, `BLACKSAND_CONTROL_PORT` | data and CONNECT must be the floor's 8080 and 3128; control outside both |
+| `--release` | `BLACKSAND_RELEASE` | the verified release manifest (above): the gateway image and policy digest, checked at preflight and against the gateway's answers; the installation CA, which the trusted roots file must be; each requested operation's qualified client, which must be the run's agent; and that client's image, tools image and launch profile, which the run must match before its claim (only a run calling no operation the release maps, such as a command with no model grant, runs an unpinned image) |
+
+**Reaching control.** There is no Service: the runner reads the one gateway Pod's
+IPv4 at preflight, checks it (Ready, in the floor's range, its pinned image), and
+dials that address on the control port, verifying the certificate for the fixed
+gateway name against the installation CA. The address only says where to dial; the
+certificate says who answered. A replaced Pod gets a new address, so a run that sees
+the gateway move ends incomplete (its sandbox's hostAliases name the old one), and
+its close and receipt go to the one Ready gateway Pod then, waited for while it
+starts. A later run uses the new address at its own preflight; no setting changes.
+
+- **k3s:** run the runner on the node. It reaches the Pod over the gateway's bridge;
+  `--runner-cidr` is the node's own address there (`ip route get <Pod IP>` shows it as
+  `src`), and on one node that rule restricts nothing anyway (above).
+- **EKS:** the gateway's Pod has a VPC address in the egress subnet (VPC CNI). Run
+  the runner inside the VPC, with `--runner-cidr` its own range; the network policy
+  admits that range on the control port only, and whatever security groups the
+  egress nodes carry must admit it there too.
+
 ```sh
 ./blacksand k8s run --repo ~/code/project --prompt-file task.md \
-  --agent codex \
-  --route openai=https://api.openai.com@openai-key \
-  --tools-image blacksand.local/agent-tools@sha256:… \
+  --agent codex --operation <operation id> \
+  --tools-image <registry>/agent-tools@sha256:<digest> \
   --allow registry.npmjs.org:443 --max-model-requests 200 \
-  --out runs/2026-11-01-task --json
-
-./blacksand k8s run --repo ~/code/project --prompt-file task.md \
-  --agent claude \
-  --route anthropic=https://api.anthropic.com@anthropic-key \
-  --tools-image blacksand.local/agent-tools@sha256:… \
-  --out runs/2026-11-01-task-claude --json
+  --out runs/task-1 --json
 ```
-
-The defaults:
-
-- Codex runs `gpt-6.1-sol` with `model_reasoning_effort = "medium"`, set in its
-  `config.toml`.
-- Claude Code runs `claude-sonnet-5-5` with `CLAUDE_CODE_EFFORT_LEVEL=medium`. In Claude
-  Code 2.1.309, that variable overrides `--effort`, the `effortLevel` setting and the
-  model's default, for sub-agents too.
 
 | Option | Meaning |
 |---|---|
-| `--agent fake\|claude\|codex\|command` | The adapter. `fake` is for tests: it edits a file, makes allowed and denied calls, and attacks the proxy and its own git. `command` runs `--argv` with `--input` files. See [The command adapter](#the-command-adapter). |
-| `--route KIND=URL@SECRET` | The model route. `anthropic` uses the Messages API and sends the credential as `x-api-key`. `openai` uses the Responses API and sends it as `Authorization: Bearer`. The URL is an origin, with an optional path prefix. `KIND=bedrock-runtime:REGION` is Amazon Bedrock, signed with the proxy's own role ([below](#eks-and-amazon-bedrock)). |
-| `--backend-model ID=BEDROCK_ID` | On a Bedrock route, what a model the run may name is called there: an inference profile, which also says which Regions may serve it. One per granted model; the grant itself stays in the agent's own ids. |
-| `--model ID`, `--grant-model ID …` | The agent's model, and any other models the run may name. The proxy refuses every other model. The default is `gpt-6.1-sol` for codex and `claude-sonnet-5-5` for claude. `fake` needs one. |
-| `--allow HOST:PORT` | One exact entry in the CONNECT allowlist. Wildcards and IP literals aren't accepted. A name that resolves to a private address is refused unless you give it with `--allow-private`. |
-| `--image`, `--tools-image`, `--proxy-image` | Images, each pinned by digest. The agent and proxy default to Node 24.22.2 images: Debian bookworm for the agent, because it has git, and Alpine for the proxy. Claude and Codex need a tools image, or an `--image` that has their binary. |
-| `--timeout SECONDS` | The agent's time limit, 1800 by default. Everything in the run expires 300 seconds after it. |
-| `--max-model-requests N` | The proxy's request budget for the run: 2000 by default, at most 100000. Past it, the proxy refuses model requests. |
-| `--intranet FILE` | Intranet endpoints the agent may call as the user, and the operations it may call (see below). |
-| `--intranet-token NAME=FILE` | The user's token for endpoint NAME, read once, so a process substitution works. One per endpoint. |
-| `--key KEY` | Your own ID for the run, copied into the record. The output directory becomes the key's receipt. See [Receipts](#receipts-one-launch-per-key). Use it instead of `--out`. |
-| `--receipts DIR` | Where receipts live. The default is `$BLACKSAND_RECEIPTS`, else `$XDG_STATE_HOME/blacksand/k8s-receipts`. |
-| `--replay-only` | With `--key`, read a matching completed receipt. Never provision, claim or launch. |
+| `--agent fake\|claude\|codex\|grok\|muse\|agy\|command` | The adapter. `fake` is for tests: it edits a file, makes allowed and denied calls, and attacks the gateway and its own git. `command` runs `--argv` with `--input` files. |
+| `--operation ID …` | The gateway policy's operation (route) IDs the run may call, beyond the ones the release maps to the run's agent (the runner grants those always, so a client's side calls come with its model call; the gateway narrows the grant to the issuer's ceiling). A run with a model needs at least one either way. |
+| `--billing CLASS …` | `subscription:<provider>` or `credit:anthropic`; default the agent's own subscription. |
+| `--model ID`, `--grant-model ID …` | The agent's model and any others the run may name. Defaults: `gpt-6.1-sol` for codex, `claude-sonnet-5-5` for claude; the others need one. |
+| `--tool NAME …` | MCP tools the run may call through `POST /mcp`, by the policy's names. |
+| `--allow HOST:PORT`, `--allow-private HOST:PORT` | Exact CONNECT destinations. No wildcards or IP literals. A private one only with `--allow-private`, and the gateway intersects every grant with the issuer's ceiling. |
+| `--image`, `--tools-image`, `--tripwire-image` | Images pinned by digest. The agent and tripwire default to Node 24.22.2 images (Debian bookworm, which has git, and Alpine). |
+| `--timeout SECONDS` | The agent's time limit, 1800 by default; everything in the run expires 300 s after it. |
+| `--max-model-requests N` | A lower model-call limit in the token (1 to 100000); the issuer's ceiling otherwise. |
+| `--intranet-token NAME=FILE` | The user's token for the gateway policy's endpoint NAME, read once (a process substitution works). |
+| `--enable-unqualified` | Run an adapter the owner's qualification hasn't proven (`muse`, `agy`). |
+| `--credit-fallback` | Ask for the gateway's internal credit fallback in the run's signed grant; off unless given. The gateway still uses it only where its signed policy enables it (owner qualification first). |
+| `--key KEY`, `--receipts DIR`, `--replay-only` | See [Receipts](#receipts-one-launch-per-key). |
 
-Exit code 0 means the run completed with all its evidence, the agent exited 0, and
-Blacksand verified the cleanup. Anything else exits 4. Ctrl-C cancels the run. Teardown
-still runs, and the record says `cancelled`.
+Exit code 0 means the run completed with all its evidence, the agent exited 0, and the
+runner verified the cleanup. Anything else exits 4. Ctrl-C cancels the run; the close,
+the receipt and teardown still run, and the record says `cancelled`.
 
 ## The command adapter
 
@@ -204,573 +359,250 @@ still runs, and the record says `cancelled`.
 ./blacksand k8s run --agent command \
   --argv '["python3","-I","inputs/refunds/attempt.py"]' \
   --input refunds/attempt.py=stage/refunds/attempt.py --input case.json=stage/case.json \
-  --image registry.example/attempt-runtime@sha256:… \
+  --image <registry>/attempt-runtime@sha256:<digest> \
   --key attempt/case-7/repeat-2 --json
 ```
 
-- **What runs.** The command runs the argv you give as one JSON list. No shell parses
-  it. The runner writes each argument to its own read-only input file (`argv.0`, …).
-  The adapter's fixed `agent.sh` reads them back whole and passes the list to `exec`,
-  with no `eval`, word splitting or globbing. A command run has no agent, prompt or
-  repository. The command runs in `/workspace` as UID 1000, with stdin empty and its
-  own empty HOME and `/tmp`.
-- **Inputs.** Blacksand mounts each `--input PATH=FILE` read-only, byte for byte, at
-  `/workspace/inputs/PATH`. With no inputs, `/workspace/inputs` is still an empty
-  read-only mount, so nothing the command writes can land there. PATH must be relative
-  and made of plain segments, and no segment may start with a dot. Inputs travel in
-  the run's ConfigMap, so together they're limited to 768 KiB and 1000 files.
-  Kubernetes projects each file from that ConfigMap, so its name is a symlink into a
-  timestamped directory beside it.
-- **Output.** The output is every regular file the command leaves under `/workspace`,
-  apart from its inputs. Blacksand exports the workspace as a tar, with hard links
-  dereferenced, and reads the tar outside the sandbox. The runner copies each file to
-  `files/PATH` in the output directory and lists it in `result.files` with its
-  SHA-256. It skips symlinks, devices, `..` paths and `.git` paths, never follows
-  them, and counts them in `result.skipped_entries`. The run fails on a hard-link
-  entry, on more than 10,000 files, or on two paths that would be one file on a
-  case-insensitive disk. The runner keeps stdout and stderr as `agent.stdout` and
-  `agent.stderr`. A command run makes no patch.
-- **The model route is optional.** With no `--route`, the proxy's model listener has
-  an empty route table, so it refuses every model request. Blacksand mounts no
-  model credential in the proxy, and the sandbox's environment names no model. With
-  `--route KIND=URL@SECRET --model ID`, the run gets that one route and grant, as an
-  agent run does. A Bedrock route takes `--backend-model` too. Without a model route,
-  the proxy uses the default ServiceAccount, which has no Pod Identity association.
-  `--allow` and the EKS range checks work the same either way.
-- **Intranet access is optional.** A command can take `--intranet` and
-  `--intranet-token` like any adapter. Only its proxy mounts the user's token Secret.
-  The command gets the intranet URL and operation list. See [below](#acting-as-the-user-on-intranet-endpoints).
-- **The record.** It says what ran: `command.argv_sha256` (the SHA-256 of
-  `JSON.stringify(argv)`), `command.inputs` (each input path's SHA-256), the image as
-  requested and as resolved, the Sandbox's and Pod's UIDs, the runtime class, and
-  `run.request_sha256`.
+- **What runs.** The argv you give as one JSON list. No shell parses it: each argument
+  is its own read-only input file, read back whole and passed to `exec`. It runs in
+  `/workspace` as UID 1000, stdin empty, with its own empty HOME and `/tmp`.
+- **Inputs** are mounted read-only, byte for byte, at `/workspace/inputs/PATH` (an empty
+  read-only mount with none): relative plain segments, none starting with a dot, 768
+  KiB and 1000 files in all.
+- **Output** is every regular file it leaves under `/workspace` apart from its inputs,
+  read from the export outside the sandbox and copied to `files/PATH` with its SHA-256.
+  Symlinks, devices, `..` and `.git` paths are skipped and counted; a hard link, more
+  than 10,000 files, or two paths that would be one on a case-insensitive disk fail it.
+- **A model is optional.** With none, the token grants no model or operation and the
+  gateway refuses every model call. With `--model ID --operation ID --billing CLASS`
+  it gets that one grant.
+- **The record** says what ran: `command.argv_sha256`, each input's SHA-256, the image
+  as requested and resolved, the UIDs, and `run.request_sha256`.
 
 ## Receipts: one launch per key
 
-With `--key KEY`, the output directory is the key's receipt:
-`<receipts>/<sha256(KEY)>`. The receipts root is `--receipts DIR`, else
-`$BLACKSAND_RECEIPTS`, else `$XDG_STATE_HOME/blacksand/k8s-receipts`
-(`~/.local/state/…`). Keep it on the runner's durable disk. You can't give both
-`--key` and `--out`.
+With `--key KEY`, the output directory is the key's receipt: `<receipts>/<sha256(KEY)>`,
+under `--receipts DIR`, else `$BLACKSAND_RECEIPTS`, else
+`$XDG_STATE_HOME/blacksand/k8s-receipts`. Keep it on the runner's durable disk.
 
-**Provision the root once.** Run `k8s setup` on the runner, with the same `--receipts`
-or `BLACKSAND_RECEIPTS`. Setup makes each missing directory and syncs its name into
-its parent. Only then does it write a `READY` marker in the root. A run never creates
-the root, and it refuses a root without `READY`. So every claim sits in a directory
-that a crash can't lose, even while another setup is still running or after one died.
-Running setup again completes a root that a dead setup left without `READY`.
+**Provision the root once** with `k8s setup` on the runner: each missing directory is
+made and its name synced into its parent, and only then a `READY` marker is written. A
+run never creates the root and refuses one without `READY`.
 
-- **The claim.** The runner claims a key by making the key's directory with a single
-  `mkdir`, without checking first. However many runner processes try, exactly one
-  makes it. Before the run touches the cluster, the runner writes `claim.json` and
-  syncs it to disk. The claim holds the key, the digest of the whole request, the
-  run's id and its deadline. The runner writes every file completely. When a write is
-  short, it writes the rest.
-- **The record.** The runner renames `record.json` into place last, after it syncs
-  the files the record names, and before the run reports anything.
+- **The claim.** One `mkdir` of the key's directory, never checked first, so exactly one
+  runner process wins. Before the run touches the cluster or the gateway, `claim.json`
+  is written and synced: the key, the request's digest, the run's local ID and
+  deadline, and the full issuer, run and session IDs the gateway knows it by.
+- **The record** is renamed into place last, after the files it names are synced.
 - **Nothing deletes a receipt.** Teardown and reconcile act only on cluster objects.
 
 | `k8s status --key KEY [--json]` | Meaning | `k8s run` with the same key |
 |---|---|---|
-| `completed`, with the record | The run ended, whatever its status. A failed record is final too. | With the same request, it returns the record and launches nothing. With a changed request, it refuses with `request-changed`. |
-| `claimed`, with no record | **Unknown.** The runner stopped after its claim and before its record. Never relaunch it. | It refuses with `claimed`, or with `request-changed` if the request changed. |
-| `unclaimed` | There's no receipt. | It runs. |
+| `completed`, with the record | The run ended, whatever its status. | Same request: the record, nothing launched. Changed request: refused, `request-changed`. |
+| `claimed`, no record | **Unknown.** Never relaunch it. | Refused, `claimed` (or `request-changed`). |
+| `unclaimed` | No receipt. | It runs. |
 
-Recovery callers use `k8s run` with the original request arguments, `--key` and
-`--replay-only`. That flag does not change the request digest. It reads an existing
-matching receipt, including a persisted failed run, without constructing another run
-or contacting Kubernetes. A missing root/key, incomplete or malformed receipt, or a
-receipt removed after a status read is refused; no directory is created. A missing
-answer means unknown, not proof that the original run did nothing. Never fall back
-to ordinary `run` after this refusal.
+`--replay-only` reads a matching receipt without constructing another run or
+contacting Kubernetes or the gateway; a missing or malformed one is refused, never a
+reason to fall back to `run`. Receipts of earlier versions (`blacksand.run/1`, a
+per-run proxy's sealed audit) are still read and verified, never written.
 
-For a claimed key, `status` also reports the claim's deadline, whether this runner's
-clock has passed it, and the run's objects still in the cluster. These facts don't
-prove that the run can no longer act. A runner process paused after its claim can
-still create the run's objects later, and the cluster's clock isn't the runner's. So a
-caller can't conclude "not performed" from them.
-
-**One runner per cluster.** Blacksand assumes one runner per cluster. Receipts live on
-that runner's disk, so a second runner with its own receipts could launch the same
-key. The request digest counts a local repository by its path, not by its commit. The
-record's `source.base` says which commit ran.
-
-For intranet access, the request digest covers each endpoint's name, origin, base
-path, audience, CA digest and operation table, plus the user's issuer (`iss`) and
-subject (`sub`). Keyed intranet runs require both identity claims as non-empty
-strings. The digest excludes token bytes, signatures, token IDs and expiry. Fresh
-tokens for the same user match. Changing the user, issuer, endpoint audience or
-operations needs a new key.
-
-An ordinary keyed `run` still validates its supplied tokens, expiry included, before
-it replays a receipt. `--replay-only` needs each token only for its issuer and
-subject, so it still reads the receipt after the tokens expire. `status` needs no
-intranet token.
+The request digest covers everything that decides what a run does: the grants, the
+images, the agent's launch profile (its script and settings), the gateway by issuer,
+prefix, audience, name, ports, image and policy digest (never the key or bearer
+files, or how the runner reaches it), and each intranet endpoint by name and the
+user's issuer and subject. No token byte counts: fresh tokens for the same user
+match. **One runner per cluster** is assumed: receipts live on its disk.
 
 ## Acting as the user on intranet endpoints
 
-Any adapter, including `command`, can call named intranet HTTPS endpoints as the
-user who started the run. The user's token stays in the proxy. In the sandbox, each
-endpoint is a plain HTTP route with the run token as its Bearer:
+Any adapter can call the gateway policy's intranet endpoints as the user who started
+the run:
 
 ```sh
-curl -H "Authorization: Bearer $BLACKSAND_RUN_TOKEN" "$BLACKSAND_INTRANET_URL/wiki/pages/42"
+curl --cacert "$BLACKSAND_GATEWAY_CA" -H "Authorization: Bearer $BLACKSAND_RUN_KEY" \
+  "$BLACKSAND_INTRANET_URL/wiki/pages/42"
 ```
 
-`/run/blacksand/inputs/intranet.json` lists the URL, endpoint names and operations.
-It holds no credential. The policy file names what the run may call:
-
-```json
-{
-  "endpoints": [
-    {
-      "name": "wiki",
-      "url": "https://wiki.example.internal/base",
-      "audience": "api://wiki",
-      "ca_file": "internal-ca.pem",
-      "operations": [
-        { "id": "page.get", "method": "GET", "path": "/pages/*" },
-        { "id": "search", "method": "GET", "path": "/search", "query": true }
-      ]
-    }
-  ]
-}
-```
-
-- `url` must use HTTPS. It names an origin and an optional plain base path.
-- `audience` is the `aud` the user's token must carry for this endpoint.
-- `ca_file` is optional and relative to the policy file. Its PEM replaces the default
-  roots for this endpoint. Only a server signed by that CA gets the token.
-- Each operation names a method and path template. `*` matches one segment. A final
-  `**` matches the rest. A trailing slash is literal. Queries pass only with
-  `"query": true`. Unknown keys are errors.
-
-The caller supplies one short-lived JWT per endpoint. A desktop token command can
-use its existing SSO session:
+The endpoints (origin, base path, audience, CA, operations, header lists) are the
+gateway's signed policy, not the runner's. The caller supplies one short-lived JWT per
+endpoint, from a file or a process substitution, never as an argument:
 
 ```sh
-./blacksand k8s run … --intranet intranet.json \
-  --intranet-token wiki=<(sso-cli get-token --audience api://wiki)
+./blacksand k8s run … --intranet-token wiki=<(sso-cli get-token --audience api://wiki)
 ```
 
-Give a file or process substitution, never the token as an argument. Each file is
-read once, so process substitution keeps the token off disk. The token must be at
-most 16 KiB, with a numeric `exp` and the endpoint's audience. It must live at least another minute,
-and end no more than an hour after the run's deadline. Otherwise the run creates
-nothing and takes no receipt claim.
+The runner checks each before anything is touched: a JWT of at most 16 KiB with a
+numeric `exp`, living at least another minute and ending no more than an hour after the
+run's deadline. It sends them only in the admission's `delegations` (and each renewal),
+over the private control plane; never to the cluster, the sandbox, the claim or the
+record. The record keeps audience, subject, issuer, token id and expiry under
+`delegation`. The gateway checks each call's audience and expiry against its endpoint
+and adds the token; the endpoint verifies it and sees the user.
 
-After syncing the receipt claim, if the run has a key, the runner sends the tokens
-on kubectl's stdin. They go into a per-run Secret in the egress namespace. Only the
-proxy mounts it, read-only. Teardown deletes it by UID. The next run's reconcile
-also deletes expired runs' Secrets. `k8s status --key` includes a claimed run's
-Secret among its objects left. The record keeps audience, subject, issuer, token id
-and expiry under `delegation`. Neither the claim nor the record holds the token.
-
-For each call, the proxy checks the target, run token and operation table. Paths
-must use plain segments: no `.` or `..`, empty segment except a trailing slash,
-semicolon or percent-escape. An endpoint whose paths need escapes isn't supported.
-Queries may carry escapes when the operation allows queries.
-
-The proxy reads the token afresh, so a rotated Secret is used. It refuses a token
-that isn't a printable JWT of at most 16 KiB, a token for another audience, an
-expired token, or one within five seconds of expiry. A GET or HEAD call carries no
-body.
-It sends the request to the fixed origin and base path with the user's Bearer token.
-It forwards only content-negotiation, conditional and MCP session headers. Responses
-keep only content, caching, authentication-challenge and MCP session headers.
-Cookies and redirect targets never pass through. Redirects are never followed.
-
-The proxy cuts a response that contains the token, as written, percent-encoded,
-base64 or behind JSON escapes, including one split across writes. Only bytes that
-could begin the token wait for the next write. It refuses responses it cannot scan:
-compressed responses, transfer codings other than plain chunked, and charsets other
-than UTF-8, US-ASCII or ISO-8859-1, or more than one.
-This catches careless reflection of the token's bytes. It cannot catch an endpoint
-that transforms the token on purpose. Avoid debug, trace and echo operations.
-
-Intranet calls have their own budget, apart from model calls. Each accepted call
-has one numbered `accept` and one `end` in the sealed audit. Entries name the
-endpoint, operation, audience, subject, token id and expiry, then status, bytes and
-time. A 401 or 403 also records the OAuth error code, including a step-up challenge.
-No path, query, header value or token is logged. The record lists calls under
-`egress.intranet_calls`. The proxy reserves audit space for open calls. When the
-audit fills, it refuses new work and counts further refusals in its closing marker.
-The run then has incomplete evidence.
-
-Use narrow, read-only operation tables. The agent reads untrusted content, and an
-allowed write acts as the user's write. Write approvals and a token broker are
-follow-up work in [DESIGN.md](DESIGN.md).
-
-These limits still apply:
-
-- A node or cluster admin can read the proxy's bearer tokens and use them until
-  expiry. Deleted Secret bytes can remain in the datastore until compaction.
-  Enable encryption at rest: k3s `--secrets-encryption`; EKS 1.28 and later enable it
-  by default.
-- The endpoint sees the user. The proxy's audit records what the agent did as them.
-- The runner does not refresh tokens. Calls fail after expiry unless something
-  rotates the Secret. A token that expires while connecting may reach its own
-  endpoint, which must reject it.
-- Kerberos-only endpoints need a gateway integrated with the identity provider.
-- A hostile endpoint already holds its token. The echo check cannot stop it from
-  giving the agent a transformed copy.
+Use narrow, read-only operation tables: the agent reads untrusted content, and an
+allowed write is the user's write.
 
 ## What it protects against
 
 - **The host kernel, mostly.** gVisor intercepts the agent's syscalls.
-- **Other runs' files.** Each run gets new, empty volumes, and a new Sandbox and Pod.
-- **Model and cloud credentials.** Only the proxy holds them. It uses them for one
-  operation, for the granted models, and only until the run expires. A model answer
-  passes the same guard as an intranet one: an answer that would hand back the key,
-  or a Bedrock route's session token or signed `Authorization`, is cut, as are
-  answers the proxy can't scan (a content coding, or a charset that doesn't write
-  ASCII as itself).
-- **Provider-side work for the run.** The proxy checks and rebuilds the request body
-  before it reads the key. The body may carry only local tools, wherever the request
-  offers them: functions, custom tools, namespaces of those, and client-run tool search.
-  The proxy refuses web search, file search, MCP servers, remote files or URLs, other
-  responses or conversations, background work, and OpenAI response storage
-  (`store: true`). It also refuses any beta feature Claude Code doesn't use. Prompt
-  caching is allowed, and the provider's own retention policy still applies.
-- **Network access beyond the allowlist.** This covers DNS, IPv4 and IPv6, the node, and
-  other Pods and Services, from a Pod's first instruction. Three layers enforce it: the
-  node floor, then NetworkPolicy, then the run token at the proxy.
-- **A falsified patch.** Blacksand makes the patch outside the cluster, from the
-  original base.
+- **Other runs' files.** Each run gets new, empty volumes and a new Sandbox and Pod.
+- **The owner's logins.** Only the gateway holds them; the sandbox holds a random run
+  key, which works only while the gateway has the run admitted (its token renewed, its
+  deadline ahead, not killed) and only for its grants.
+- **Network access beyond the grants.** DNS, IPv4 and IPv6, the node, other Pods and
+  Services, from a Pod's first instruction: the node floor, then NetworkPolicy, then the
+  run key at the gateway.
+- **Unverifiable evidence.** The run's receipt and lines are checked outside the
+  gateway; anything missing, unknown or inconsistent makes the run incomplete.
+- **A falsified patch.** The patch is made outside the cluster from the original base.
 
 It doesn't protect against:
 
-- data that leaves to an allowlisted host, or in the prompt and context sent to the
+- data that leaves to a granted destination, or in the prompt and context sent to a
   model provider;
-- a gVisor or kernel escape;
-- a compromised node or cluster admin;
-- anyone who can read the Sandbox. It holds the run token, which works only against
-  this run's proxy, and only until the run expires: its allowlist, its model route and,
-  as the user, its intranet operations.
+- a gVisor or kernel escape, or a compromised node or cluster admin;
+- a compromised gateway, which exposes the installation's logins;
+- anyone who can read the Sandbox: the run key spends the run's remaining grant until
+  its deadline or a kill;
+- the gateway lying about its own records: the receipt check proves the lines are
+  whole as exported, not that they were written honestly. Pin heads externally.
 
-Before you rely on it:
+The patch is the agent's output: review it before you apply it. A local cluster is
+development evidence; isolation claims for EKS need their own checks.
 
-- The patch is the agent's output, so review it before you apply it.
-- A local cluster is development evidence. Isolation claims for EKS need their own
-  tests on a real EKS cluster.
-- The k3s node floor is single-node. On EKS, the floor comes from the sandbox node group's
-  user data, with VPC CNI strict mode for NetworkPolicy, and isolation claims there need
-  the acceptance checks under [EKS and Amazon Bedrock](#eks-and-amazon-bedrock).
+## EKS
 
-## EKS and Amazon Bedrock
-
-The same run on Amazon EKS, with the model on Amazon Bedrock. **Status:** built,
-and tested against stand-ins (fast tests); not yet run on AWS. Every claim below
-about EKS or Bedrock is untested until the acceptance checks pass.
+The same run on Amazon EKS. **Status:** built, and tested against stand-ins; not yet
+run on AWS. No workload has an AWS identity: no Pod Identity, no IAM role for any Pod.
+The gateway holds subscription grants on its own volume.
 
 ```
-Mac (SSO profile, kubectl, blacksand)
-  │ kubectl → EKS public endpoint (your IP only)
-  ▼
-EKS 1.37 · VPC CNI, network policy in strict mode · Pod Identity agent · agent-sandbox v1.0.9
-  ├ node group "system"   t4g.small  node subnet   untainted  CoreDNS, the agent-sandbox controller
-  ├ node group "egress"   t4g.small  proxy subnet  tainted    run proxies only; its subnet is the proxy range
-  │     ServiceAccount blacksand-proxy ─Pod Identity→ role ─SigV4→ bedrock-runtime in the cluster's Region
-  └ node group "sandbox"  m7g.large  node subnet   tainted    gVisor Sandboxes, and the floor in its user data:
-        pod interfaces (eni*) reach only TCP 3128/8080 in the proxy range; nothing on the node
-        (no IMDS, no Pod Identity agent), no DNS, no other Pod, no IPv6
-one NAT gateway: the proxies' allowlisted hosts, Bedrock, node bootstrap; ECR for images
+EKS · VPC CNI, network policy in strict mode · agent-sandbox
+  ├ node group "system"   node subnet   untainted  CoreDNS, the agent-sandbox controller
+  ├ node group "egress"   proxy subnet  tainted    the gateway only; its subnet is the range the floor admits
+  └ node group "sandbox"  node subnet   tainted    gVisor Sandboxes, the floor in their user data:
+        pod interfaces (eni*) reach only TCP 3128/8080 in the proxy subnet; nothing on the node
+one NAT gateway: the gateway's vendor and allowlisted destinations, node bootstrap; ECR for images
 ```
 
 What changes from k3s:
 
-- **Bedrock uses the proxy's role.** A route `KIND=bedrock-runtime:REGION` signs
-  requests with SigV4. Pod Identity gives short-lived credentials to the
-  `blacksand-proxy` ServiceAccount alone. Only a proxy with a Bedrock route uses
-  that account. A key route or a command without a model route uses the namespace's
-  default account, which has no Pod Identity association. Sandboxes use that default
-  account too, with no API token.
-- **The proxy fetches its own credentials.** It reads only Pod Identity's fixed
-  address and reads the token file afresh. It caches credentials until five minutes
-  before expiry and never logs them. Without them, a model request gets 502
-  `no-backend-credentials`. The role cannot use Bedrock API keys.
-- **Agents keep their own APIs.** `bedrock-runtime` serves Messages at
-  `/anthropic/v1/messages` and Responses at `/openai/v1/responses`. It runs no
-  server-side tools or background work. The model grant uses the agent's model ids.
-  `--backend-model` maps each one to a Bedrock inference profile. That profile also
-  names the Regions that may serve the request. The proxy sends the mapped id,
-  drops queries and `service_tier`, and pins `anthropic-version` to `2023-06-01`.
-- **Each node group has its own floor.** Sandbox Pods use VPC CNI, so NetworkPolicy
-  still covers them. The floor matches their host interfaces and admits only the
-  proxy ports in the egress node group's subnet. Other runs' proxies share that
-  subnet. NetworkPolicy and the run token keep each sandbox to its own proxy.
-  Nothing may listen on those ports on an egress node itself.
-- **The range is checked before creation.** `eks-label` labels nothing unless every
-  egress node is inside the proxy range and every other node is outside it. Every
-  run, including a command, checks the nodes and Pods before creating any object.
-  A Pod on an egress node, or with an address in the range, must be a Blacksand
-  proxy or one of the host-network DaemonSets `aws-node`, `kube-proxy` or
-  `eks-pod-identity-agent`. These daemons use other ports. A proxy outside the range
-  also stops the run before its sandbox starts.
-- **The operator supplies the environment.** `eks-nodegroups` takes a cluster,
-  Region and two subnet ids. It reads the subnets' CIDRs and zones from AWS. The
-  egress group uses the proxy subnet. The system and sandbox groups use the node
-  subnet. The two ranges must not overlap. The floor's digest includes the proxy
-  range, so a changed range needs nodes with the matching floor.
-- **Keep the egress subnet dedicated.** The range check runs at each start; it is
-  not admission control. Keep other workloads off the egress pool. Non-Kubernetes
-  resources in that subnet are invisible to the census. The floor admits their
-  proxy ports, though each sandbox's NetworkPolicy still blocks them.
-- **The kubelet requires the floor.** The sandbox group's user data enables the
-  floor first. Once that succeeds, the kubelet requires the floor and the floor
-  requires runsc. An earlier bootstrap failure can leave a node without either.
-  Such a node cannot run gVisor. Each run's tripwire also checks the floor where
-  its sandbox lands.
-- **Kubelets cannot set the selected label.** Each group registers with a candidate
-  label. An admin runs `eks-label` to copy it to the protected
-  `node-restriction.kubernetes.io/…` label. The digest covers the user data, proxy
-  range and gVisor archive hash. `run` recomputes it from the RuntimeClass's range.
-- **Strict mode needs explicit system allows.** `setup --eks` allows traffic in
-  `kube-system` and `agent-sandbox-system`, and egress for proxies. The runs
-  namespace gains no access.
-- **Each proxy Pod has an owner.** Its ConfigMap owns it, on k3s too. AWS warns
-  that policy enforcement may be unreliable for a Pod without an owner.
+- **Each node group has its own floor.** The floor matches sandbox Pods' host
+  interfaces and admits only the floor's two ports in the egress group's subnet;
+  NetworkPolicy narrows that to the gateway's Pod.
+- **The range is checked before anything is created.** `eks-label` labels nothing
+  unless every egress node is inside the range and every other node outside it. Every
+  run checks the nodes and Pods: a Pod on an egress node, or with an address in the
+  range, must be the gateway (or its init Pod) or one of the cluster's own DaemonSets
+  in `kube-system`: `aws-node` and `kube-proxy` on the node's network, and the EBS CSI
+  driver's `ebs-csi-node` on a Pod address (the state volume needs it). None of them may
+  declare a floor port (3128 or 8080) as a container or host port, and each must keep its
+  network mode. The gateway outside the range stops the run before it is admitted. Keep
+  the egress subnet dedicated: the check runs at each start; it is not admission control,
+  and a port a process opens without declaring it isn't seen.
+- **The kubelet requires the floor** and the floor requires runsc; kubelets can't set
+  the protected label (`eks-label`, an admin, copies each group's candidate label).
+- **Strict mode needs explicit system allows** in `kube-system` and
+  `agent-sandbox-system`; the gateway's install renders its own egress policy, never a
+  broad allow.
+- **The state volume** needs a CSI class with `ReadWriteOncePod`: the install refuses
+  a class whose driver isn't verified for it (none is yet). `eks/cluster.yaml` doesn't yet
+  add the EBS CSI driver, whose controller needs an AWS identity for volume calls: an
+  owner decision, since no workload here has one today.
 
-Models and data retention: the gate runs Claude Code on Claude Sonnet 5.5
-(`us.anthropic.claude-sonnet-5-5`), with the account's Bedrock data retention
-set to `none`. GPT models (Codex's `gpt-6.1-sol`) wait for zero-data-retention
-approval: they retain flagged traffic, so under `none` Bedrock refuses them.
-Nothing in the code singles out a model: which models a run may use is its
-grant, and retention is the account's policy.
+### Stand-up
 
-### Stand-up (one sitting, 2–3 hours, mostly waiting)
-
-Use one shell for the whole stand-up, and set your choices once, at the top. The
-examples are ours: US East (Ohio), with the US inference profile for Claude Sonnet
-5.5, which may serve a request from any of its US destination Regions. Everything
-else is read from AWS as it comes into being: `ACCOUNT_ID` (step 2), `MODEL_ARNS`
-(3), `ECR` (4), and the zones, `NODE_SUBNET` and `PROXY_SUBNET` (5).
+Set your choices once, at the top of one shell; everything else is read from AWS as it
+comes into being.
 
 ```sh
-REGION=us-east-2                     # the cluster's Region, where the proxy calls Bedrock
-CLUSTER=blacksand-gate               # the cluster's name; its proxy role is $CLUSTER-proxy-bedrock
-MODEL=anthropic.claude-sonnet-5-5    # the model, on Bedrock
-PROFILE=us.$MODEL                    # the inference profile the proxy may invoke
+REGION=<region>            # the cluster's Region
+CLUSTER=<cluster name>
 ```
 
-1. **On the Mac:** AWS CLI v2 2.27.42 or later, eksctl, kubectl 1.37, crane, curl
-   7.75 or later. Turn off any TLS-intercepting VPN or proxy for `*.amazonaws.com`
-   and `*.api.aws`.
-2. **Sign-in:** an AWS Organization, IAM Identity Center (the *organization*
-   instance: an account instance can't sign in to accounts), a user, and the
-   `AdministratorAccess` permission set assigned to the account. Then:
-   ```sh
-   aws configure sso --profile blacksand-admin && aws sso login --profile blacksand-admin
-   export AWS_PROFILE=blacksand-admin AWS_REGION=$REGION
-   ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-   ```
-3. **Bedrock:** submit Anthropic's first-time-use form, then make the first call
-   to Claude Sonnet 5.5 yourself in the console playground (it subscribes the
-   account, which needs your Marketplace permissions). Check it, read the
-   profile's destination models, and set retention to `none` in each of their
-   Regions (each `printf` feeds curl its credentials on stdin, never in a command
-   line):
-   ```sh
-   aws bedrock get-foundation-model-availability --model-id $MODEL   # AVAILABLE
-   MODEL_ARNS=$(aws bedrock get-inference-profile --inference-profile-identifier $PROFILE --query 'models[].modelArn' --output json | tr -d ' \n')
-   echo $MODEL_ARNS   # the model in each Region the profile may send a request to
-   eval "$(aws configure export-credentials --format env)"
-   for r in $(aws bedrock get-inference-profile --inference-profile-identifier $PROFILE --query 'models[].modelArn' --output text | tr '\t' '\n' | cut -d: -f4); do
-     printf 'user = "%s:%s"\nheader = "x-amz-security-token: %s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$AWS_SESSION_TOKEN" |
-       curl -fsS -K - -X PUT "https://bedrock.$r.amazonaws.com/data-retention" --aws-sigv4 "aws:amz:$r:bedrock" \
-         -H 'content-type: application/json' -d '{"mode":"none"}'
-   done
-   ```
-   Check Service Quotas for the model's cross-Region tokens per minute and for
-   5 or more on-demand Standard vCPUs, and set a budget alarm.
-4. **Images**, mirrored by digest (no Docker Hub at pull time), and the tools
-   image (`sh images/agent-tools.sh out` on Linux, which prints its digest):
-   ```sh
-   ECR=$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com
-   for r in blacksand/node blacksand/agent-tools; do
-     aws ecr create-repository --repository-name $r --image-tag-mutability IMMUTABLE --image-scanning-configuration scanOnPush=true
-   done
-   aws ecr get-login-password | crane auth login $ECR -u AWS --password-stdin
-   crane copy docker.io/library/node@sha256:e7add2a490bb17d97b485b8641bd88455fff7839ade0f5eba493c3508124d413 $ECR/blacksand/node:agent
-   crane copy docker.io/library/node@sha256:8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85 $ECR/blacksand/node:proxy
-   crane digest $ECR/blacksand/node:agent; crane digest $ECR/blacksand/node:proxy   # the same two digests
-   mkdir tools && tar -xf out/agent-tools.oci.tar -C tools && crane push tools $ECR/blacksand/agent-tools:tools
-   ```
-5. **Cluster:** pick two zones that have the sandbox group's instance type, and
-   fill in the template [`eks/cluster.yaml`](eks/cluster.yaml) (its header lists
-   each placeholder):
-   ```sh
-   zone() { aws ec2 describe-instance-type-offerings --location-type availability-zone --filters Name=instance-type,Values=m7g.large \
-     --query "sort(InstanceTypeOfferings[].Location)[$1]" --output text; }
-   ZONE_A=$(zone 0) ZONE_B=$(zone 1); echo $ZONE_A $ZONE_B   # the node subnet's zone, then the proxy subnet's
-   sed -e "s|<CLUSTER>|$CLUSTER|g; s|<REGION>|$REGION|g; s|<ZONE_A>|$ZONE_A|g; s|<ZONE_B>|$ZONE_B|g; s|<ACCOUNT_ID>|$ACCOUNT_ID|g" \
-     -e "s|<INFERENCE_PROFILE_ID>|$PROFILE|g; s|<DESTINATION_MODEL_ARNS>|$MODEL_ARNS|g" substrates/kubernetes/eks/cluster.yaml > cluster.yaml
-   grep -n '<' cluster.yaml   # what's left: your public IP and the vpc-cni version, by hand
-   ```
-   Then create the cluster, read its two private subnets, and make the node groups:
-   ```sh
-   eksctl create cluster -f cluster.yaml --without-nodegroup --dry-run && eksctl create cluster -f cluster.yaml --without-nodegroup
-   VPC=$(aws eks describe-cluster --name $CLUSTER --query cluster.resourcesVpcConfig.vpcId --output text)
-   private_subnet() { aws ec2 describe-subnets --filters Name=vpc-id,Values=$VPC Name=availability-zone,Values=$1 \
-     Name=map-public-ip-on-launch,Values=false --query 'Subnets[].SubnetId' --output text; }
-   NODE_SUBNET=$(private_subnet $ZONE_A) PROXY_SUBNET=$(private_subnet $ZONE_B); echo $NODE_SUBNET $PROXY_SUBNET   # one each
-   ./blacksand k8s eks-nodegroups --cluster $CLUSTER --region $REGION --proxy-subnet $PROXY_SUBNET --node-subnet $NODE_SUBNET \
-     > nodegroups.yaml   # read it: the sandbox group's script runs as root
-   PROXY_CIDR=$(aws ec2 describe-subnets --subnet-ids $PROXY_SUBNET --query 'Subnets[0].CidrBlock' --output text)   # as eks-nodegroups read it
-   eksctl create nodegroup -f nodegroups.yaml --dry-run && eksctl create nodegroup -f nodegroups.yaml
-   aws eks update-kubeconfig --name $CLUSTER --alias $CLUSTER
-   ```
-6. **Cluster setup**, as an admin:
-   ```sh
-   export BLACKSAND_KUBECTL="[\"kubectl\",\"--context\",\"$CLUSTER\"]"
-   ./blacksand k8s eks-label --proxy-cidr $PROXY_CIDR   # and again after any node is added or replaced
-   curl -fsSLO https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.9/sandbox-with-extensions.yaml
-   shasum -a 256 sandbox-with-extensions.yaml   # 4bf9ee5558e9a663f91cfa5963e96f2591bfaa1dcf79f03bfab65bc5d65cc699
-   kubectl --context $CLUSTER apply --server-side -f sandbox-with-extensions.yaml
-   kubectl --context $CLUSTER -n agent-sandbox-system set image deployment/agent-sandbox-controller \
-     '*=registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:ef1a1a3076afc996e711c44b388fbb7ffb7cd6858953d7e685166b299d77bd38'
-   ./blacksand k8s setup --eks --proxy-cidr $PROXY_CIDR
-   ```
-   Don't install agent-sandbox's router: its NetworkPolicy opens TCP 9090 to every Pod.
-7. **A run:**
-   ```sh
-   ./blacksand k8s run --repo ~/code/project --prompt-file task.md --agent claude \
-     --route anthropic=bedrock-runtime:$REGION --backend-model claude-sonnet-5-5=$PROFILE \
-     --image $ECR/blacksand/node@sha256:e7add2a490bb17d97b485b8641bd88455fff7839ade0f5eba493c3508124d413 \
-     --proxy-image $ECR/blacksand/node@sha256:8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85 \
-     --tools-image $ECR/blacksand/agent-tools@sha256:… --out runs/eks-1 --json
-   ```
+1. **On the Mac:** AWS CLI v2, eksctl, kubectl, crane.
+2. **Sign-in:** an IAM Identity Center user with an admin permission set, then
+   `aws configure sso --profile <profile> && aws sso login --profile <profile>`,
+   `export AWS_PROFILE=<profile> AWS_REGION=$REGION`,
+   `ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)`.
+3. **Images**, mirrored by digest to ECR (`ECR=$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com`):
+   the two Node images, the tools image (`sh images/agent-tools.sh out`), and the
+   gateway image from the verified release.
+4. **Cluster:** fill in [`eks/cluster.yaml`](eks/cluster.yaml) (its header lists each
+   placeholder), `eksctl create cluster -f cluster.yaml --without-nodegroup`, read the
+   two private subnets, then
+   `./blacksand k8s eks-nodegroups --cluster $CLUSTER --region $REGION --proxy-subnet <id> --node-subnet <id> > nodegroups.yaml`
+   (read it: the sandbox group's script runs as root) and `eksctl create nodegroup -f nodegroups.yaml`.
+5. **Cluster setup**, as an admin: `./blacksand k8s eks-label --proxy-cidr $PROXY_CIDR`
+   (again after any node is added or replaced), agent-sandbox pinned by digest (not its
+   router: its NetworkPolicy opens TCP 9090 to every Pod), then
+   `./blacksand k8s setup --eks --proxy-cidr $PROXY_CIDR`.
+6. **The gateway:** `./blacksand k8s gateway-install … --storage-class <RWOP CSI class> --init`
+   ([above](#install-the-gateway)). Refused until the class's driver is in
+   `RWOP_VERIFIED`, which waits on the EBS CSI controller's identity (an owner decision).
+7. **A run:** as on k3s, with the images from ECR.
 
 ### Acceptance checks
 
-The deep test runs A2–A5 and A7 (its header lists the environment):
+`test/eks-journey.deep.test.ts` runs A2–A5 and A7 (its header lists the environment):
 
-```sh
-BLACKSAND_K8S_EKS_PROXY_CIDR=$PROXY_CIDR BLACKSAND_K8S_REGION=$REGION BLACKSAND_K8S_REGISTRY=$ECR/blacksand/node \
-BLACKSAND_K8S_TOOLS_IMAGE=$ECR/blacksand/agent-tools@sha256:… \
-BLACKSAND_K8S_BEDROCK="{\"claude-sonnet-5-5\":\"$PROFILE\"}" \
-  node --test substrates/kubernetes/test/eks-journey.deep.test.ts
-```
-
-- **A1 Bedrock auth:** a signed request reaches `/anthropic/v1/messages` (A7's runs)
-  and `/openai/v1/responses` (a GPT call that's refused for its model or retention,
-  not its signature). AWS documents only API keys on the Messages path; if it
-  refuses SigV4, that route's fallback is a short-term Bedrock key minted by the
-  proxy from the same credentials (not built; see `sandbox/proxy.ts`), with the
-  role's bearer-key Deny narrowed to short-term keys.
-- **A2 floor alone:** gVisor probes on the sandbox node reach the proxy ports on an
-  egress node and nothing else (node, API, DNS, CoreDNS, the controller, IMDS, the
-  Pod Identity agent, the VPC resolver, IPv6), while a runc control reaches each.
+- **A2 floor alone:** gVisor probes on the sandbox node reach the floor's ports on an
+  egress node and nothing else (node, API, DNS, CoreDNS, the controller, IMDS, IPv6),
+  while a runc control reaches each.
 - **A3 strict mode alone:** a plain Pod in a namespace with no policy never connects.
-- **A4 fake-agent runs:** complete records, every bypass refused, a foreign policy
-  stops a run, nothing left.
-- **A5 credentials:** no `ASIA…` key, model key, Pod Identity volume or `AWS_`
-  variable anywhere a sandbox can read; the proxy's stored Pod has Pod Identity's.
-- **A6 IAM bounds** (by hand, from a test Pod with the proxy's account): another
-  profile and a bearer key are denied; CloudTrail shows the session's namespace,
-  account and Pod tags.
-- **A7 real agents:** Claude Code on Sonnet 5.5 streams, calls tools, edits the
-  repository; the record has each call's returned model id.
-- **A8 node controls** (by hand): the kubelet can't set the protected label; a
-  sandbox stays Pending on a node without it; IMDS fails from Pods on every group;
-  restarting `aws-node` mid-run leaves A2's targets blocked.
-- **A9 retention** (by hand): under `none`, a Responses call with `store: true` is
-  refused, Sonnet 5.5 works, and GPT-6.1 Sol's answer is recorded.
-- **A10 concurrency** (by hand): two runs at once; sandbox A can't reach proxy B,
-  and proxy B refuses A's token.
-
-### Cost
-
-About **$0.27 an hour, $6.50 a day** for the infrastructure, at US East (N. Virginia)
-list prices on 2026-10-29 (prices differ by Region: check yours): EKS $0.10, the three
-instances $0.115, the NAT gateway and its address $0.05, disks $0.007. Tokens are
-extra: about $2.20 per million in and $11 per million out for Claude Sonnet 5.5 on the
-US profile, roughly $0.25 to $1 per real run. Runs against the fake model cost
-nothing more.
+- **A4 fake-agent runs:** complete records with verified receipts, every bypass refused,
+  a foreign policy stops a run, nothing left.
+- **A5 credentials:** no `ASIA…` key, control bearer, signing key or `AWS_` variable
+  anywhere a sandbox can read, and no AWS identity on any Pod, the gateway's included.
+- **A7 real agents** through the gateway: stream, call tools, edit the repository.
+- `test/gateway-cluster.deep.test.ts` (spec §10, any floor): two concurrent jobs, the
+  reachability matrix, TLS CONNECT, DNS and private bypass refused, the pins, raw
+  receipt pagination, the gateway Pod deleted mid-run (an honest incomplete outcome),
+  one writer, and recovery on the replacement.
 
 ### Teardown
 
 ```sh
 eksctl delete cluster -f cluster.yaml --wait
-for r in blacksand/node blacksand/agent-tools; do aws ecr delete-repository --repository-name $r --force; done
-aws cloudformation list-stacks --query "StackSummaries[?starts_with(StackName,'eksctl-$CLUSTER-') && StackStatus!='DELETE_COMPLETE'].StackName"
+aws ecr delete-repository --repository-name <each repository> --force
 aws ec2 describe-nat-gateways --filter Name=state,Values=available --query 'NatGateways[].NatGatewayId'
-aws ec2 describe-addresses --query 'Addresses[].AllocationId'
 aws ec2 describe-network-interfaces --filters Name=status,Values=available --query 'NetworkInterfaces[].NetworkInterfaceId'
 ```
 
-Each list should be empty. Look at Cost Explorer the next day.
-
-### Not yet shown natively
-
-- Anything on AWS: every EKS and Bedrock claim here is from stand-ins until the
-  checks above pass.
-- SigV4 on Bedrock's Messages path (A1), its SSE streaming, and what Claude Code
-  sends there (betas, `tool_choice` beyond `auto`/`none`, `context_management`).
-- eksctl's NodeConfig (`overrideBootstrapCommand`) on a managed AL2023 group, the
-  gVisor archive's layout and `zstd` on AL2023: a sandbox node that never joins
-  is the symptom of any of them.
-- Strict mode's handling of kubelet probes and of egress for Pods with only
-  ingress policies, and whether an owner makes policy reliable on the proxy Pod.
-- Pod Identity's token readable by the proxy's user (UID 1000), and its credential
-  lifetime under load.
-- The IAM policy's condition values, and whether `none` in the cluster's Region
-  governs the profile's other destination Regions (each is set to `none`).
-- gVisor's systrap on Graviton itself (the lab's arm64 ran in a VM).
-- The zone and subnet queries in step 5, and the template filled in by `sed`.
-- GPT models, until zero-data-retention approval.
+Each list should be empty, and the retained state volume's EBS disk deleted by hand
+once its records are archived.
 
 ## Tests
 
-Fast (`npm test`):
+Fast (`npm test`): manifests (the gateway's StatefulSet, volume, init Pod and
+policies; the sandbox's hostAliases) and the floor's files; the runner's control client
+(settings, runner-only files, TLS for the fixed name, receipt paging and verification,
+the renewal schedule, the summary by operation kind); the installer (`install.test.ts`:
+the release checked and the storage mode chosen before anything is applied, the install
+order); the release manifest (`release.test.ts`: strict parsing, read from a signed
+commit, install and launch pins); the run against a scripted kubectl and a
+loopback control plane (`test/fixtures/fake-gateway.ts`): preflight refusals,
+admission before the sandbox, a launch that isn't the release's, renewal and
+re-admission after `run_unknown`, a refused renewal and the deadline cutting the agent,
+a moved gateway Pod, close, paging, tampered receipts, and what never reaches the sandbox or
+the record; the record checks (run/2, and run/1 read-only); the full-access rule for
+every adapter; the CLI; the command adapter; receipts (racing runner processes, a
+runner killed between claim and record, changed requests); the trusted collector; the
+EKS profile; and the service proxy's pure pieces.
 
-- manifests and the node floor's files;
-- policy and the run record checks;
-- the full-access rule, and the Pod lockdown it relies on, for every adapter;
-- the CLI's defaults;
-- the proxy, with real sockets on loopback: SSRF attempts, grants, limits, audit
-  pairing and sealing, expiry, and model answers that echo the key or Bedrock's
-  credentials (`test/model-guard.test.ts`);
-- its Bedrock route the same way (`test/bedrock.test.ts`): the SigV4 signer against
-  AWS's test vectors, the Pod Identity credential provider against a fake agent, and
-  signed requests to a fake Bedrock that recomputes each signature;
-- the EKS profile (`test/eks.test.ts`): the node groups' user data and its digest,
-  the RuntimeClasses, `eks-label`, and a run against a scripted EKS cluster;
-- its intranet routes the same way: traversal and encoded targets, the
-  operation table, the user's token (added, checked, rotated; echoes cut and
-  unscannable responses refused), cookies and redirects, CA pinning, and an
-  audit with no token, path or query;
-- the trusted collector against a real repository, including the replace-object attack;
-- the run orchestration against a scripted kubectl;
-- the command adapter: its argv through `sh` and `dash` with hostile arguments, its
-  inputs, its file collection (hard links, symlinks, case collisions), and refused specs;
-- command runs with intranet access: token-free receipts and request digests, fresh
-  tokens on retry, synced claims before Secrets, cleanup after partial creation, and
-  EKS range checks and identity selection;
-- receipts: six runner processes racing for one key, a runner killed between its claim
-  and its record, a setup still running, changed requests, and cleanup that never
-  touches a receipt.
-
-Deep:
-
-- `test/proxy-load.deep.test.ts` sends a 200-request burst against the limits.
-- `test/journey.deep.test.ts` runs against a real cluster. It covers the floor alone,
-  without NetworkPolicy, against a matched control. It also covers the fake agent's
-  attacks, clean repeat runs and a lost runner. With `BLACKSAND_K8S_TOOLS_IMAGE` set,
-  it runs the real Claude Code and Codex at their default models against a fake model
-  backend. Codex edits with apply_patch, then runs a probe that may reach only its
-  proxy. It also runs a command under a receipt, with argv as data, read-only inputs, a
-  hard link, and no model route. The file's header lists the environment it needs.
-- `test/eks-journey.deep.test.ts` runs the same on EKS, with the real agents on Bedrock
-  (acceptance checks A2–A5 and A7). It's skipped unless its environment is set, and it
-  hasn't run yet.
+Deep, each skipped unless its header's environment is set: `journey.deep.test.ts` (a
+real cluster and its gateway: the floor alone, the fake agent's attacks, clean repeats,
+a lost runner whose run the gateway ends at its deadline, the command adapter, and with
+a tools image the real Claude Code and Codex), `eks-journey.deep.test.ts`,
+`gateway-cluster.deep.test.ts`, and `service.deep.test.ts`.
 
 ## Long-lived mode
 
-`src/longlived.ts` is the interface for an always-on agent: create, attach, and stop,
-on a persistent volume. It isn't implemented yet.
+`src/longlived.ts` is the interface for an always-on agent: create, attach and stop, on
+a persistent volume, with a run key and session that rotate per session. It isn't
+implemented yet.
 
-Admin-owned service principals use the same proxy, and the same intranet route,
-with finite HTTPS epochs, operator-held file-backed credentials in place of a user's
-token, and persisted audit segments. See [Service proxy](SERVICE-PROXY.md)
-for its configuration, capability delivery and Kubernetes packaging contract.
+Admin-owned service principals still use the finite service proxy (`sandbox/proxy.ts`
+in service mode), with HTTPS epochs, operator-held credentials and persisted audit
+segments, until its own replacement is specified. See [Service proxy](SERVICE-PROXY.md).

@@ -41,6 +41,14 @@ export function assertPlain(args: readonly string[]): void {
   for (const arg of args) if (!PLAIN.test(arg)) throw new KubectlError(`refusing a kubectl argument that isn't a plain word: ${JSON.stringify(arg)}`);
 }
 
+/** `run` behind the argument guard: every argument blacksand adds is checked to be a plain word before `run` sees it. */
+export const guarded =
+  (run: Kubectl): Kubectl =>
+  async (args, options) => {
+    assertPlain(args);
+    return run(args, options);
+  };
+
 /** The kubectl prefix from BLACKSAND_KUBECTL (a JSON list of strings), else plain `kubectl`. */
 export function kubectlPrefix(value: string | undefined): string[] {
   if (!value) return ["kubectl"];
@@ -54,8 +62,7 @@ export function kubectlPrefix(value: string | undefined): string[] {
 export function processKubectl(prefix: readonly string[]): Kubectl {
   const [program, ...base] = prefix;
   if (!program) throw new KubectlError("empty kubectl prefix");
-  return (args, options = {}) => {
-    assertPlain(args);
+  return guarded((args, options = {}) => {
     return new Promise((resolve, reject) => {
       const child = spawn(program, [...base, ...args], { stdio: ["pipe", "pipe", "pipe"], signal: options.signal, killSignal: "SIGKILL" });
       const out: Buffer[] = [];
@@ -98,7 +105,7 @@ export function processKubectl(prefix: readonly string[]): Kubectl {
       child.stdin.on("error", () => {}); // kubectl may exit before reading all of stdin
       child.stdin.end(options.stdin ?? "");
     });
-  };
+  });
 }
 
 /** kubectl that must succeed: its stdout, or a KubectlError with what it said. */

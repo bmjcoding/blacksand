@@ -9,8 +9,8 @@ Issues and pull requests are welcome. Follow the private reporting process in
 |---|---|
 | `cli/`, `blacksand` | The `blacksand` (and `bs`) CLI commands (`status`, `plan`, `verify`, `t3`, `merge`, `push`, `k8s`) |
 | `src/` | Shared core runtime, platform discovery, and commit trust checks (`src/trust/`) |
-| `substrates/kubernetes/` | The Kubernetes sandbox: runner, proxy, manifests and the EKS Terraform modules |
-| `services/gateway/` | The gateway: the MCP and model proxy agents call, with its policy, Kill Switch and audit |
+| `substrates/kubernetes/` | The Kubernetes sandbox: runner, gateway manifests, the finite service proxy and the EKS Terraform modules |
+| `services/gateway/` | The gateway: the one service between sandboxes and vendors, tools and intranet, holding the owner's logins, with its signed policy, records, journal and Kill Switch |
 | `tooling/blacksand-t3/` | blacksand-t3: builds T3 Code from upstream source with its calls home removed |
 | `ci/` | Owned CI: the job table (`ci/jobs.json`), job runner (`ci/run`), launcher, guests and images |
 | `scripts/` | Test runner, property-test replayer, single-executable build, history/GitHub verifiers and `land-pr.ts` / `push-main.ts` |
@@ -130,7 +130,9 @@ the change.
 | `.allowed_signers` | who may sign first-parent commits on `main`: the maintainer key and the recovery key |
 | `src/trust/`, `scripts/verify-history.ts`, `scripts/land-pr.ts`, `scripts/push-main.ts` | how machines, local PR landings, and pushes verify first-parent signatures and custody |
 | `package.json`, `package-lock.json`, `.npmrc` | the dev dependencies (TypeScript, Node's types, fast-check and esbuild), pinned with integrity hashes |
-| `substrates/kubernetes/sandbox/proxy.ts` | what a sandbox may reach, and which model requests it may send |
+| `services/gateway/src/policy.ts`, `providers.ts`, `wire.ts`, `guard.ts`, `transport.ts`, `connect.ts` | what a sandbox may reach through the gateway, which vendor operations and request fields pass, and what a reply may carry |
+| `services/gateway/src/grants.ts`, `runs.ts`, `records.ts`, `journal.ts` | how logins are held and refreshed, who may spend a run, and what is recorded and kept |
+| `substrates/kubernetes/sandbox/proxy.ts` | what a service principal's finite proxy may reach |
 | `substrates/kubernetes/src/node.ts` | the node egress floor |
 | `substrates/kubernetes/src/manifests.ts` | the sandbox Pod's lockdown |
 | `substrates/kubernetes/images/agent-tools.sh` | the pinned agent binaries |
