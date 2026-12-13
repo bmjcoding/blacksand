@@ -6,6 +6,8 @@
 #        (use your day-to-day 1Password SSH key on PR branches, and reserve the YubiKey for main).
 #   2. shellcheck on any shell scripts the push changes.
 #   3. TypeScript check and fast tests.
+#   Before any of these, a branch other than main must be named <type>/<description>,
+#   where <type> is one of the conventional commit types below (for example feat/one-gateway).
 # Turn it on once per clone: git config core.hooksPath .githooks
 # Skip it once: git push --no-verify
 set -eu
@@ -32,6 +34,18 @@ is_hardware_signed() {
 # stdin: <local ref> <local sha> <remote ref> <remote sha>, one line per ref pushed.
 while read -r _ local_sha remote_ref remote_sha; do
   [ "$local_sha" = "$zero" ] && continue # a deletion
+
+  case "$remote_ref" in
+    refs/heads/main) ;;
+    refs/heads/*)
+      if ! printf '%s\n' "${remote_ref#refs/heads/}" |
+        grep -Eq '^(feat|fix|chore|docs|refactor|test|ci|perf|build|revert)/[a-z0-9][a-z0-9.-]*$'; then
+        echo "pre-push: refusing to push $remote_ref: name branches <type>/<description>, where <type> is" >&2
+        echo "pre-push: feat, fix, chore, docs, refactor, test, ci, perf, build or revert, in lowercase (CONTRIBUTING.md)." >&2
+        exit 1
+      fi
+      ;;
+  esac
 
   if [ "$remote_ref" = "refs/heads/main" ]; then
     if [ "$has_signers" -eq 1 ] && ! is_hardware_signed "$local_sha"; then
