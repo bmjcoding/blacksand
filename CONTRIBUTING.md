@@ -86,6 +86,11 @@ in `.allowed_signers` and the repository has only the single genesis root.
 - **Open pull requests from a feature branch or a fork.** GitHub's `signed commits` ruleset
   requires signed commits on all branches (`~ALL`). Feature branches are signed with your
   day-to-day signing key (not listed in `.allowed_signers`).
+- **Name branches `<type>/<description>`**, in lowercase with hyphens, where `<type>` is a
+  conventional commit type: `feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `ci`, `perf`,
+  `build` or `revert` (for example `feat/one-gateway` or `fix/login-timeout`). Branches are
+  short-lived and always merge to `main`. The pre-push hook refuses any other branch name,
+  including tool prefixes such as `t3/`. Deleting an old branch is still allowed.
 - **Pull requests are landed locally with `blacksand merge` (`bs merge`) / `scripts/land-pr.ts`.** The maintainer checks out
   the exact tested base and PR head (both recorded as SHAs, never a branch that can move)
   and runs `blacksand merge [PR|BRANCH]` (or `node scripts/land-pr.ts --pr <n> --url git@github.com:<owner>/<repo>.git`, or
