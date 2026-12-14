@@ -3,6 +3,7 @@
 // the run's identity, its absolute deadline and its grants. It authorizes nothing by itself: the gateway acts on a token only
 // after the issuer's control plane has admitted it (runs.ts). Where its protection ends: a stolen private key signs new sessions
 // within that issuer's ceiling until the key is rotated out of the JWKS.
+import { isDnsName } from "./names.ts";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
@@ -39,12 +40,21 @@ export interface RunGrants {
   intranet: string[];
   /** Opt-in to the one conditional credit attempt after two proven plan limits (spec §7.3). */
   creditFallback: boolean;
+  /** Git repositories by policy key (`gh/<owner>/<name>`) and the access granted: `read` (upload-pack) or `write` (also
+   *  receive-pack). Required; an empty object grants no repository. */
+  repos: Record<string, RepoAccess>;
 }
+
+/** Repository access, ordered: absent < read < write. */
+export type RepoAccess = "read" | "write";
+export const REPO_ACCESS: readonly RepoAccess[] = ["read", "write"];
+/** A repository's policy key: forge, owner and name, each a plain lowercase-safe segment (addendum §4 Git). */
+export const REPO_KEY = /^[a-z][a-z0-9-]{0,15}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
 
 /** The per-run limits a token may lower below the issuer's ceiling. */
 export const LIMIT_NAMES = [
   "runSeconds", "connections", "inflight", "calls", "modelCalls", "usageCalls", "intranetCalls", "inputBytes", "outputTokens",
-  "maxOutputTokensPerCall", "tunnels", "tunnelBytes", "tunnelSeconds",
+  "maxOutputTokensPerCall", "tunnels", "tunnelBytes", "tunnelSeconds", "gitCalls",
 ] as const;
 export type LimitName = (typeof LIMIT_NAMES)[number];
 export type RunLimits = Record<LimitName, number>;
@@ -78,11 +88,9 @@ const MAX_JWKS_KEYS = 32;
 
 const HEADER_KEYS = new Set(["alg", "kid", "typ"]);
 const CLAIM_KEYS = new Set(["iss", "sub", "aud", "jti", "iat", "exp", "nbf", "runId", "sessionId", "deadline", "grants", "limits"]);
-const GRANT_KEYS = ["allowedTools", "allowedModels", "billing", "operations", "egress", "intranet", "creditFallback"] as const;
+const GRANT_KEYS = ["allowedTools", "allowedModels", "billing", "operations", "egress", "intranet", "creditFallback", "repos"] as const;
 const JWK_KEYS = new Set(["kty", "crv", "alg", "use", "kid", "x"]);
 const BILLING = /^(subscription:(anthropic|openai|grok|meta|antigravity)|credit:anthropic)$/;
-/** Canonical lowercase host name or IPv4 literal: no trailing dot, no port, no IPv6 (CONNECT grants name hosts). */
-const EGRESS_HOST = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -100,8 +108,22 @@ function members<T>(value: unknown, ok: (item: unknown) => item is T): T[] {
 const idString = (item: unknown): item is string => typeof item === "string" && ID_PATTERN.test(item);
 const modelString = (item: unknown): item is string => typeof item === "string" && MODEL_ID.test(item);
 const egressItem = (item: unknown): item is EgressGrant =>
-  isObject(item) && Object.keys(item).length === 3 && typeof item.host === "string" && EGRESS_HOST.test(item.host) &&
+  isObject(item) && Object.keys(item).length === 3 && isDnsName(item.host) &&
   typeof item.port === "number" && Number.isInteger(item.port) && item.port >= 1 && item.port <= 65535 && typeof item.private === "boolean";
+
+/** The repository map: known keys only, each `read` or `write`; at most 64 entries. */
+function repoMap(value: unknown): Record<string, RepoAccess> {
+  if (!isObject(value)) return fail("jwt_invalid_grants");
+  const entries = Object.entries(value);
+  if (entries.length > 64) return fail("jwt_invalid_grants");
+  const out: Record<string, RepoAccess> = {};
+  for (const [repo, access] of entries) {
+    if (!REPO_KEY.test(repo) || repo.split("/").some((part) => part === "." || part === ".." || part.endsWith(".git"))) return fail("jwt_invalid_grants");
+    if (!(REPO_ACCESS as readonly unknown[]).includes(access)) return fail("jwt_invalid_grants");
+    out[repo] = access as RepoAccess;
+  }
+  return out;
+}
 
 /** Check the grant object's exact shape. Exported for the policy loader, which holds principal ceilings to the same shape. */
 export function checkGrants(value: unknown): RunGrants {
@@ -115,6 +137,7 @@ export function checkGrants(value: unknown): RunGrants {
     egress: members(value.egress, egressItem),
     intranet: members(value.intranet, (item): item is string => typeof item === "string" && /^[a-z][a-z0-9-]{0,30}$/.test(item)),
     creditFallback: value.creditFallback,
+    repos: repoMap(value.repos),
   };
 }
 

@@ -12,6 +12,10 @@ export const REFUSAL_CODES = [
   "not_found", "mcp_method_not_found", "method_not_allowed", "upload_timeout", "run_conflict", "check_busy", "budget_exhausted", "capacity_exceeded",
   "upstream_error", "encoded_response", "secret_in_response", "upstream_response_too_large", "upstream_timeout",
   "records_unavailable", "taint_not_durable", "state_unavailable", "credential_needs_owner", "guard_unavailable", "jwks_unavailable",
+  // Addendum §3: a suspended issuer, an unanswered suspension snapshot, a stale resume generation.
+  "issuer_suspended", "suspend_unavailable", "generation_conflict",
+  // Addendum §4 Git: a push outside the run's own branch (or with a refused capability), a Git LFS path.
+  "git_ref_denied", "lfs_unsupported",
 ] as const;
 
 /** A refusal the gateway writes itself: `{ "error": { "code", "message" } }` and `x-blacksand-refusal: <code>`. */

@@ -24,11 +24,12 @@ import { JsonError, parseStrictJson } from "./json.ts";
 import type { JsonRpcId } from "./mcp-protocol.ts";
 import { MCP_ERROR, MCP_PROTOCOL_VERSION, jsonRpcErrorBody, validateMcpRequest } from "./mcp-protocol.ts";
 import { toRefusal } from "./native.ts";
-import type { Tool } from "./policy.ts";
+import { WEB_FETCH, type Tool } from "./policy.ts";
 import type { Claim } from "./records.ts";
 import { RecordsUnavailable } from "./records.ts";
 import type { Attempt, Result, Run } from "./runs.ts";
 import { UpstreamFailure, exchange } from "./upstream.ts";
+import { localToolsList, mergedToolsList, webFetchCall } from "./web-fetch.ts";
 
 const MCP_METHODS = new Set(["tools/call", "tools/list", "server/discover"]);
 export const MCP_REQUEST_MAX_BYTES = 262_144;
@@ -132,13 +133,14 @@ export async function handleMcp(gw: Gateway, run: Run, request: IncomingMessage,
   }
 }
 
-type McpState = { attempt: Attempt | null; operation: string | null; claim: Claim | null; started: number; endFields: Record<string, unknown> };
+export type McpState = { attempt: Attempt | null; operation: string | null; claim: Claim | null; started: number; endFields: Record<string, unknown> };
 
 async function mcpCall(gw: Gateway, run: Run, request: IncomingMessage, response: ServerResponse, signal: AbortSignal, state: McpState, named: (tool: string) => void): Promise<void> {
   // S §6.1 step 3: every request to /mcp counts, whatever it asks for and whether or not it is well formed, or answered at all.
   if (!gw.runs.charge(run, null)) throw new Refusal(429, "budget_exhausted", "The run's call budget is spent.");
   const mcp = gw.policy.mcp;
-  if (!mcp) throw new Refusal(404, "not_found", "This gateway fronts no tools server.");
+  // A local-only surface (web_fetch with no upstream) still answers; nothing else does without a tools server.
+  if (!mcp && !gw.policy.webFetch) throw new Refusal(404, "not_found", "This gateway fronts no tools server.");
   // A declared length over the cap is answered before reading; readBody cuts an undeclared one mid-stream.
   if (Number(request.headers["content-length"] ?? 0) > MCP_REQUEST_MAX_BYTES) throw new Refusal(413, "payload_too_large", `The request body is larger than ${MCP_REQUEST_MAX_BYTES} bytes.`);
   const raw = await readBody(request, MCP_REQUEST_MAX_BYTES, gw.policy.capacity.uploadMs, signal);
@@ -169,7 +171,11 @@ async function mcpCall(gw: Gateway, run: Run, request: IncomingMessage, response
     tool = rule;
     named(toolName);
     restricted(gw, run, tool, { taint: false, flag: false });
+    // The local tool is never forwarded (addendum §4): it goes to standing egress's fetch channel.
+    if (toolName === WEB_FETCH) return webFetchCall(gw, run, { id, params, tool }, response, signal, state);
   }
+  if (method === "tools/list" && !mcp) return localToolsList(gw, run, id, params, response, state);
+  if (!mcp) throw new Refusal(404, "not_found", "This gateway fronts no tools server.");
   const toolName = name;
 
   const recheck = (): void => {
@@ -217,10 +223,27 @@ async function mcpCall(gw: Gateway, run: Run, request: IncomingMessage, response
   if (!scannable(answer.headers, ["utf-8"])) throw (answer.destroy(), new Refusal(502, "encoded_response", "The tools server's reply is coded or not UTF-8."));
   const sse = SSE.test(contentType);
   if (!sse && !JSON_TYPE.test(contentType)) throw (answer.destroy(), new Refusal(502, "upstream_error", "The tools server's reply is neither JSON nor an event stream."));
-  const reply = await collectGuarded(answer, snapshot, { maxBytes: MCP_RESPONSE_MAX_BYTES, idleMs: gw.policy.capacity.idleMs, totalMs: Math.max(1, mcp.timeoutMs - (gw.now() - state.started)), signal });
-  state.endFields = { ...state.endFields, bytes_down: reply.length };
+  const collected = await collectGuarded(answer, snapshot, { maxBytes: MCP_RESPONSE_MAX_BYTES, idleMs: gw.policy.capacity.idleMs, totalMs: Math.max(1, mcp.timeoutMs - (gw.now() - state.started)), signal });
+  state.endFields = { ...state.endFields, bytes_down: collected.length };
   recheck();
+  // tools/list is rebuilt (addendum §4): checked, filtered to the run's grant, the local tool added once on the first page.
+  if (method === "tools/list" && status >= 200 && status < 300) {
+    const rebuilt = mergedToolsList(gw, run, id, params, collected, sse);
+    state.attempt.end(rpcFailed(rebuilt, false) ? "error" : "ok", { ...state.endFields, elapsed_ms: gw.now() - state.started });
+    if (response.destroyed) return;
+    return sendJson(response, 200, rebuilt.toString("utf8"));
+  }
+  const reply = collected;
 
+  return finishToolReply(gw, run, tool, toolName, state as McpState & { attempt: Attempt }, { reply, sse, status }, response, signal, recheck);
+}
+
+/**
+ * The end of every tools/call (upstream or local) once its reply is in hand (S §6.4 steps 6–7): an untrusted tool's reply durably
+ * taints the session before any hook, then the hooks, then the concurrent-restriction recheck, the synced `end`, and release.
+ */
+export async function finishToolReply(gw: Gateway, run: Run, tool: Tool | null, toolName: string | null, state: McpState & { attempt: Attempt }, out: { reply: Buffer; sse: boolean; status: number }, response: ServerResponse, signal: AbortSignal, recheck: () => void): Promise<void> {
+  const { reply, sse, status } = out;
   const own = { taint: false, flag: false };
   if (tool && reply.length > 0) {
     // Taint before any hook, so a hook failure or an allow still leaves the session tainted. An error body is upstream text too.
@@ -276,7 +299,7 @@ export function rpcFailed(reply: Buffer, sse: boolean): boolean {
 }
 
 /** Flagged, then tainted (Guard §3.3 steps 2–3). `own` names the restrictions this call made itself, which do not refuse it. */
-function restricted(gw: Gateway, run: Run, tool: Tool, own: { taint: boolean; flag: boolean }): void {
+export function restricted(gw: Gateway, run: Run, tool: Tool, own: { taint: boolean; flag: boolean }): void {
   const status = gw.journal.status(run.iss, run.sessionId);
   if (status.flagged && tool.whenFlagged === "deny" && !own.flag) throw new Refusal(403, "tool_denied_flagged", "The session is flagged; this tool is refused.");
   if (status.tainted && tool.whenTainted === "deny" && !own.taint) throw new Refusal(403, "tool_denied_tainted", "The session is tainted; this tool is refused.");

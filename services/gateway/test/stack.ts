@@ -1,4 +1,4 @@
-// A whole gateway on loopback for socket tests: the four listeners (plain HTTP on loopback, which the policy allows), a TLS
+// A whole gateway on loopback for socket tests: the cluster floor's planes and admin (plain HTTP on loopback, which the policy allows), a TLS
 // stand-in for the vendor signed by the test CA, the two Claude logins and a credit key imported and activated over the admin
 // plane, and helpers to admit a run on the control plane and call the data plane. Resolution is stubbed to 127.0.0.1 and the
 // address rules allow loopback: the only two things the service itself never does.
@@ -11,7 +11,7 @@ import net, { type AddressInfo, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 
 import type { GatewayConfig } from "../src/config.ts";
-import type { RunGrants } from "../src/ed25519-jwt.ts";
+import type { Ed25519Authority, RunGrants } from "../src/ed25519-jwt.ts";
 import { startGateway, type GatewayServer } from "../src/server.ts";
 import { IMAGE, LOAD, runFor, signer, stateDir, testPolicy, type RawPolicy } from "./fixture.ts";
 
@@ -95,6 +95,10 @@ export interface Stack {
   vendor: Vendor;
   dir: string;
   data: string;
+  /** The lab issuer's signer. */
+  lab: Ed25519Authority;
+  /** The loopback ports of the floor's data, CONNECT and control planes and of admin, as the stack chose them. */
+  ports: { data: number; connect: number; control: number; admin: number };
   admin(method: string, path: string, body?: unknown): Promise<{ status: number; json: any }>;
   control(method: string, path: string, body?: unknown): Promise<{ status: number; json: any }>;
   /** Admit a run and return its key and id. */
@@ -128,11 +132,16 @@ export interface StackOptions {
 
 export async function startStack(o: StackOptions): Promise<Stack> {
   const v = await vendor(o.handler);
-  try {
-    return await build(v, o);
-  } catch (error) {
-    await v.close();
-    throw error;
+  // freePorts picks ports that another test file can take before the gateway binds them; retry a lost race a few times.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await build(v, o);
+    } catch (error) {
+      const lostPort = /EADDRINUSE/.test(`${(error as { code?: string }).code ?? ""} ${String(error)}`);
+      if (lostPort && attempt < 3) continue;
+      await v.close();
+      throw error;
+    }
   }
 }
 
@@ -140,7 +149,8 @@ async function build(v: Vendor, o: StackOptions): Promise<Stack> {
   const [data, connect, control, admin] = (await freePorts(4)) as [number, number, number, number];
   const lab = signer("lab");
   const policy = testPolicy({ lab }, (p) => {
-    p.listeners = { data: { host: "127.0.0.1", port: data, tls: false }, connect: { host: "127.0.0.1", port: connect, tls: false }, control: { host: "127.0.0.1", port: control, tls: false }, admin: { host: "127.0.0.1", port: admin, tls: false } };
+    // The example's cluster shape on loopback: one floor listener (data, CONNECT, control on their own ports) and admin.
+    p.listeners = { "cluster-gw": { planes: ["data", "connect", "control"], ports: { data, connect, control }, host: "127.0.0.1", tls: false }, "cluster-admin": { planes: ["admin"], host: "127.0.0.1", port: admin, tls: false } };
     p.adminSha256 = sha(ADMIN);
     p.principals.lab.controlSha256 = sha(CONTROL);
     const anthropic = p.providers.anthropic;
@@ -179,11 +189,16 @@ async function build(v: Vendor, o: StackOptions): Promise<Stack> {
   };
   const stack: Stack = {
     gateway, vendor: v, dir, data: `http://127.0.0.1:${data}`,
-    admin: (method, path, body) => json("socket" in policy.listeners.admin ? policy.listeners.admin.socket : admin, ADMIN, method, path, body),
+    lab,
+    ports: { data, connect, control, admin },
+    admin: (method, path, body) => {
+      const at = policy.binds.find((b) => b.plane === "admin")!.at;
+      return json("socket" in at ? at.socket : at.port, ADMIN, method, path, body);
+    },
     control: (method, path, body) => json(control, CONTROL, method, path, body),
     async admit(grants = {}) {
       const nowS = Math.floor((o.now ?? Date.now)() / 1000);
-      const r = runFor(lab, nowS, { grants: { allowedTools: ["read_document"], allowedModels: ["demo-model"], billing: policy.principals.get("lab")!.grants.billing, operations: ["messages"], egress: [], intranet: [], creditFallback: Boolean(o.credit), ...grants } });
+      const r = runFor(lab, nowS, { grants: { allowedTools: ["read_document"], allowedModels: ["demo-model"], billing: policy.principals.get("lab")!.grants.billing, operations: ["messages"], egress: [], intranet: [], creditFallback: Boolean(o.credit), repos: {}, ...grants } });
       const put = await stack.control("PUT", `/control/v1/runs/${r.runId}`, r.body());
       if (put.status !== 200) throw new Error(`PUT failed: ${JSON.stringify(put.json)}`);
       return { runId: r.runId, sessionId: r.sessionId, runKey: r.runKey };

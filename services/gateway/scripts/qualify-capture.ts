@@ -56,6 +56,9 @@ import {
 import { startGateway } from "../src/server.ts";
 import { initState } from "../src/state.ts";
 
+/** The reduced policy's one data path: its floor listener. */
+const QUALIFY_LISTENER = "qualify-gw";
+
 type Json = Record<string, any>;
 
 interface Seen { method: string; url: string; headers: http.IncomingHttpHeaders; body: Buffer }
@@ -270,8 +273,11 @@ function reducedPolicy(raw: Json, routeId: string, s: ReturnType<typeof plan>, o
   if (s.scenario !== "owner-check") provider.quotaCheck = { enabled: false };
   p.providers = { [s.provider]: provider };
   const [data, connect, control, admin] = o.ports;
-  const loopback = (port: number | undefined) => ({ host: "127.0.0.1", port, tls: false });
-  p.listeners = { data: loopback(data), connect: loopback(connect), control: loopback(control), admin: loopback(admin) };
+  // One loopback floor (data, CONNECT and control on their own ports) and a loopback admin, in policy v3's shape.
+  p.listeners = {
+    [QUALIFY_LISTENER]: { planes: ["data", "connect", "control"], ports: { data, connect, control }, host: "127.0.0.1", tls: false },
+    "qualify-admin": { planes: ["admin"], host: "127.0.0.1", port: admin, tls: false },
+  };
   p.adminSha256 = o.adminSha256;
   // The issuer's ceiling narrowed to the operation the run calls; the signed ceiling must already grant it.
   const ceiling = principal.grants as Json;
@@ -284,9 +290,9 @@ function reducedPolicy(raw: Json, routeId: string, s: ReturnType<typeof plan>, o
     if (!ceiling?.operations?.includes(called) || !ceiling?.billing?.includes(billing)) throw new Error(`the qualify issuer's ceiling does not grant ${called} with ${billing}`);
     if (s.scenario === "credit-fallback" && ceiling.creditFallback !== true) throw new Error("the qualify issuer's ceiling does not grant creditFallback");
     const sides = sideIds.filter((id) => (ceiling.operations as string[]).includes(id));
-    grants = { ...ceiling, ...none, operations: [called, ...sides], billing: [billing], allowedModels: (ceiling.allowedModels as string[]).filter((m) => (provider.models as string[]).includes(m)), creditFallback: s.scenario === "credit-fallback" };
+    grants = { ...ceiling, ...none, operations: [called, ...sides], billing: [billing], allowedModels: (ceiling.allowedModels as string[]).filter((m) => (provider.models as string[]).includes(m)), creditFallback: s.scenario === "credit-fallback", repos: {} };
   }
-  p.principals = { [iss]: { audience: principal.audience, prefix: principal.prefix, jwks: o.jwks, controlSha256: o.controlSha256, grants, limits: principal.limits } };
+  p.principals = { [iss]: { listener: QUALIFY_LISTENER, audience: principal.audience, prefix: principal.prefix, jwks: o.jwks, controlSha256: o.controlSha256, grants, limits: principal.limits } };
   p.mcp = null;
   p.tools = {};
   p.hooks = {};
@@ -432,10 +438,10 @@ export async function capture(o: CaptureOptions): Promise<{ pass: boolean; calls
       grants.push(g.values);
       secrets.push(...Object.values(g.values));
       const base = `/admin/v1/providers/${route.provider}/credentials`;
-      const imported = await local(gateway.ports.admin, "POST", base, adminBearer, { label: cred.label, material: g.material });
+      const imported = await local(gateway.port("qualify-admin"), "POST", base, adminBearer, { label: cred.label, material: g.material });
       if (imported.status !== 200) throw new Error(`synthetic import of ${cred.label} was refused: ${imported.json?.error?.code ?? imported.status}`);
       const proof = { provisioningFilesAbsent: true, keyringEntriesAbsent: true, noOtherRefresher: true, freshCheckFoundNoLogin: true, checkedAt: new Date().toISOString() };
-      const activated = await local(gateway.ports.admin, "POST", `${base}/${cred.label}/activate`, adminBearer, proof);
+      const activated = await local(gateway.port("qualify-admin"), "POST", `${base}/${cred.label}/activate`, adminBearer, proof);
       if (activated.status !== 200) throw new Error(`synthetic activation of ${cred.label} was refused: ${activated.json?.error?.code ?? activated.status}`);
     }
     const idleUpstream = upstream.length;
@@ -447,7 +453,7 @@ export async function capture(o: CaptureOptions): Promise<{ pass: boolean; calls
     if (s.scenario === "owner-check") {
       // One press on the first login of the read's kind; no run, no client.
       const label = provider.credentials.find((c) => c.kind === route.kind)!.label;
-      const press = await local(gateway.ports.admin, "POST", `/admin/v1/providers/${route.provider}/credentials/${label}/quota-check`, adminBearer, undefined);
+      const press = await local(gateway.port("qualify-admin"), "POST", `/admin/v1/providers/${route.provider}/credentials/${label}/quota-check`, adminBearer, undefined);
       const atReply = upstream.length;
       // A follow-up would come from the gateway on its own: give it time to show, then count again.
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -473,10 +479,10 @@ export async function capture(o: CaptureOptions): Promise<{ pass: boolean; calls
       if (model === undefined || !covered.includes(model)) throw new Error(`the capture model must be one of ${covered.join(", ") || "none"}${trigger ? " (covered by a plan-window claim)" : ""}`);
       captureModel = model;
       // The called operation plus the side routes the reduced policy kept and granted (a client may need several before its model call).
-      const runGrants = { allowedTools: [], allowedModels: models, billing: [called.billing], operations: ceiling.grants.operations, egress: [], intranet: [], creditFallback: s.scenario === "credit-fallback" };
+      const runGrants = { allowedTools: [], allowedModels: models, billing: [called.billing], operations: ceiling.grants.operations, egress: [], intranet: [], creditFallback: s.scenario === "credit-fallback", repos: {} };
       const admit = async (): Promise<void> => {
         const token = signer.sign({ runId, sessionId, deadline, subject: "qualify-capture", grants: runGrants });
-        const put = await local(gateway.ports.control, "PUT", `/control/v1/runs/${runId}`, controlBearer, { token, runKeySha256: runKeySha256(runKey), deadline, delegations: {} });
+        const put = await local(gateway.port(QUALIFY_LISTENER, "control"), "PUT", `/control/v1/runs/${runId}`, controlBearer, { token, runKeySha256: runKeySha256(runKey), deadline, delegations: {} });
         if (put.status !== 200) throw new Error(`the capture run was refused: ${put.json?.error?.code ?? put.status}`);
       };
       await admit();
@@ -501,7 +507,7 @@ export async function capture(o: CaptureOptions): Promise<{ pass: boolean; calls
           const entry = { name: callName(inbound), inbound, outbound: [] as Seen[], status: 0, refusal: null as string | null };
           calls.push(entry);
           await new Promise<void>((resolve) => {
-            const forward = http.request({ host: "127.0.0.1", port: gateway.ports.data, method: inbound.method, path: inbound.url, headers: req.rawHeaders, agent: false }, (answer) => {
+            const forward = http.request({ host: "127.0.0.1", port: gateway.port(QUALIFY_LISTENER, "data"), method: inbound.method, path: inbound.url, headers: req.rawHeaders, agent: false }, (answer) => {
               const refusal = answer.headers["x-blacksand-refusal"];
               entry.status = answer.statusCode ?? 0;
               entry.refusal = typeof refusal === "string" ? refusal : null;
@@ -532,7 +538,7 @@ export async function capture(o: CaptureOptions): Promise<{ pass: boolean; calls
       const workspace = path.join(temp, "workspace");
       for (const dir of [home, inputs, workspace]) fs.mkdirSync(dir, { mode: 0o700 });
       const vars: Record<ProfileVar, string> = {
-        BLACKSAND_RUN_KEY: runKey, BLACKSAND_BASE_URL: `https://127.0.0.1:${frontPort}`, BLACKSAND_PROXY_URL: `http://run:${runKey}@127.0.0.1:${gateway.ports.connect}`,
+        BLACKSAND_RUN_KEY: runKey, BLACKSAND_BASE_URL: `https://127.0.0.1:${frontPort}`, BLACKSAND_PROXY_URL: `http://run:${runKey}@127.0.0.1:${gateway.port(QUALIFY_LISTENER, "connect")}`,
         BLACKSAND_NO_PROXY: "127.0.0.1", BLACKSAND_GATEWAY_NAME: "127.0.0.1", BLACKSAND_CA_FILE: o.stubCaFile, BLACKSAND_HOME: home, BLACKSAND_INPUTS: inputs,
         BLACKSAND_TOOLS: path.resolve(o.tools!), BLACKSAND_DEADLINE: new Date(deadline * 1000).toISOString(), BLACKSAND_MODEL: model,
       };
@@ -555,7 +561,7 @@ export async function capture(o: CaptureOptions): Promise<{ pass: boolean; calls
         // two different logins, then one credit attempt naming both as its sources.
         const records: Json[] = [];
         for (let after = 0, pages = 0; pages < 100; pages++) {
-          const page = await local(gateway.ports.control, "GET", `/control/v1/sessions/${sessionId}/records?limit=500&after=${after}`, controlBearer, undefined);
+          const page = await local(gateway.port(QUALIFY_LISTENER, "control"), "GET", `/control/v1/sessions/${sessionId}/records?limit=500&after=${after}`, controlBearer, undefined);
           if (page.status !== 200) throw new Error(`the capture's records could not be read: ${page.json?.error?.code ?? page.status}`);
           records.push(...((page.json.records ?? []) as Json[]));
           // The range is done when `next` reaches `through` (records.ts scan).

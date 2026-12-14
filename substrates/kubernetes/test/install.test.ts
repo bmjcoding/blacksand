@@ -170,7 +170,7 @@ test("the state volume's mode: ReadWriteOncePod only on a verified, registered d
 // policy, into the NetworkPolicies and the readiness probe, which checks control too. Breaks if a rendered port isn't the
 // policy's, or if a listener the Pod's callers can't reach is installed.
 test("install: the Pod's ports are the policy's listeners, in its NetworkPolicies and its readiness probe", async () => {
-  const moved = Buffer.from(POLICY.toString().replace('"control": {"host":"0.0.0.0","port":9443,"tls":true}', '"control": {"host":"0.0.0.0","port":9445,"tls":true}'));
+  const moved = Buffer.from(POLICY.toString().replace('"control":9443}', '"control":9445}'));
   assert.notEqual(moved.toString(), POLICY.toString());
   const c = cluster();
   const report = await installGateway(c.kubectl, { ...INSTALL, policy: moved }, options({ release: { ...RELEASE, policySha256: sha256(moved) } }));
@@ -180,9 +180,9 @@ test("install: the Pod's ports are the policy's listeners, in its NetworkPolicie
   const probe = c.applied().find((x) => x.kind === "StatefulSet")?.spec.template.spec.containers[0].readinessProbe.exec.command[2] as string;
   assert.match(probe, /port: 9445, servername/);
   assert.match(probe, /port: 8080, path: "\/healthz"/);
-  // Control on loopback: the runner could never reach it. Refused before anything is applied.
-  const loopback = Buffer.from(POLICY.toString().replace('"control": {"host":"0.0.0.0","port":9443,"tls":true}', '"control": {"host":"127.0.0.1","port":9443,"tls":true}'));
+  // The floor on loopback: the runner could never reach its control plane. Refused before anything is applied.
+  const loopback = Buffer.from(POLICY.toString().replace('"host":"0.0.0.0","tls":true}', '"host":"127.0.0.1","tls":true}'));
   const refused = cluster();
-  await assert.rejects(installGateway(refused.kubectl, { ...INSTALL, policy: loopback }, options({ release: { ...RELEASE, policySha256: sha256(loopback) } })), /control listener isn't TLS on 0\.0\.0\.0/);
+  await assert.rejects(installGateway(refused.kubectl, { ...INSTALL, policy: loopback }, options({ release: { ...RELEASE, policySha256: sha256(loopback) } })), /control plane isn't TLS on 0\.0\.0\.0/);
   assert.deepEqual(refused.applied(), []);
 });

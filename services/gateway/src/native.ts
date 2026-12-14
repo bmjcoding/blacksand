@@ -76,9 +76,12 @@ export class NativeRelay {
     }
   }
 
-  /** Each login's state and, when its last attempt was a limit, the recorded reset (session status `limits`). */
-  limits(): { provider: string; label: string; state: string; reset_at: string | null }[] {
-    return this.#gw.grants.catalogue().map((g) => {
+  /**
+   * Each login's state and, when its last attempt was a limit, the recorded reset (session status `limits`). `providers` scopes
+   * the list to those providers (an issuer's billing ceiling, addendum §2) before anything is read; omitted, the owner sees all.
+   */
+  limits(providers?: ReadonlySet<string>): { provider: string; label: string; state: string; reset_at: string | null }[] {
+    return this.#gw.grants.catalogue().filter((g) => providers === undefined || providers.has(g.provider)).map((g) => {
       const known = this.#limits.get(`${g.provider}/${g.label}`);
       const reset = known && known.generation === g.generation && known.resetAt !== null && known.resetAt > this.#gw.now() ? new Date(known.resetAt).toISOString() : null;
       return { provider: g.provider, label: g.label, state: g.state, reset_at: reset };

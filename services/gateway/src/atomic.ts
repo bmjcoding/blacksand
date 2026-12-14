@@ -1,7 +1,7 @@
 // Atomic file replacement (S §8.1) and the file-system seam the storage modules share.
 //
 // `writeAtomic` makes `file` hold exactly `data` or leaves it as it was: the bytes go to an exclusive temp file beside it
-// (`<file>.<random>.tmp`, created with `wx`), every byte is written (a short write continues, a zero-byte write is a failure),
+// (`<file>.<random>.tmp`, created with `wx`, its mode set exactly whatever the umask), every byte is written (a short write continues, a zero-byte write is a failure),
 // the temp file is synced and closed, renamed over `file`, and the directory is synced so the rename itself is durable.
 //
 // Two kinds of failure, told apart by `AtomicError.uncertain`:
@@ -28,6 +28,8 @@ export interface FsOps {
   write(fd: number, data: Uint8Array, offset: number, length: number): number;
   fsync(fd: number): void;
   close(fd: number): void;
+  /** Sets the open file's mode exactly (the umask applies only at creation). */
+  fchmod(fd: number, mode: number): void;
   rename(from: string, to: string): void;
   unlink(file: string): void;
   mkdir(dir: string, mode: number): void;
@@ -46,6 +48,7 @@ export const realFs: FsOps = {
   write: (fd, data, offset, length) => fs.writeSync(fd, data, offset, length),
   fsync: (fd) => fs.fsyncSync(fd),
   close: (fd) => fs.closeSync(fd),
+  fchmod: (fd, mode) => fs.fchmodSync(fd, mode),
   rename: (from, to) => fs.renameSync(from, to),
   unlink: (file) => fs.unlinkSync(file),
   mkdir: (dir, mode) => void fs.mkdirSync(dir, { mode }),
@@ -107,7 +110,10 @@ export function writeAtomic(file: string, data: Buffer | string, opts: { fs?: Fs
   const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
   let fd: number | null = null;
   try {
-    fd = fsOps.open(tmp, "wx", opts.mode ?? 0o600);
+    const mode = opts.mode ?? 0o600;
+    fd = fsOps.open(tmp, "wx", mode);
+    // The process umask masks the mode `open` creates with (0640 under 0077 is 0600): set it exactly before anything is renamed.
+    fsOps.fchmod(fd, mode);
     writeFully(fsOps, fd, bytes);
     fsOps.fsync(fd);
     const open = fd;

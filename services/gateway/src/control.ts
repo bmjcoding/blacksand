@@ -1,14 +1,18 @@
-// The control plane (spec §8.3): one issuer's orchestrator, authenticated by its own bearer before any lookup. It admits, renews
-// and closes that issuer's runs, reads their receipts, kills its runs and sessions, and reads its sessions' status, records and
-// usage. It cannot restore anything: only the owner can, on the admin plane. Where its protection ends: an issuer bearer can
-// admit new sessions within that issuer's ceiling, and read every record of its own runs.
+// The control plane (spec §8.3, addendum §2): one issuer's orchestrator, authenticated by its own bearer on its own path's control
+// bind before any lookup. It admits, renews and closes that issuer's runs, reads their receipts, kills its runs and sessions, and
+// reads its sessions' status, records and usage. Every run and session route checks the raw ID (400 invalid_id), then that the ID
+// carries the authenticated issuer's prefix (403 policy_denied), then a run ID's deadline grammar and expiry, before any lookup;
+// what it reads is scoped to the issuer first, and login limits to the providers its billing ceiling names. It cannot restore
+// anything: only the owner can, on the admin plane. Where its protection ends: an issuer bearer can admit new sessions within
+// that issuer's ceiling, and read every record of its own runs.
 import type http from "node:http";
 import { ID_PATTERN } from "./ed25519-jwt.ts";
 import { Refusal, readBody, sendJson } from "./http.ts";
 import type { Journal, KillReason } from "./journal.ts";
 import { parseStrictJson } from "./json.ts";
+import type { Principal } from "./policy.ts";
 import type { ParsedRecord, Records } from "./records.ts";
-import { PRIVATE_FIELDS, type RunRegistry } from "./runs.ts";
+import { OWNER_READABLE_FIELDS, PRIVATE_FIELDS, type RunRegistry } from "./runs.ts";
 import { normalize, type NativeUsage } from "./usage.ts";
 
 /** The reasons a caller may give a kill. Free text never enters the journal or records. */
@@ -29,15 +33,18 @@ export function pageQuery(url: URL): PageQuery {
   return { after: num("after", 0)!, through: num("through", undefined), limit };
 }
 
-/** A record line as a query returns it: private digests removed. */
-export function projection(record: ParsedRecord): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(record).filter(([k]) => !PRIVATE_FIELDS.has(k)));
+/**
+ * A record line as a query returns it: private fields removed. `includePrivate` (the owner's opt-in only) keeps the fetch URL;
+ * the admission digests never leave.
+ */
+export function projection(record: ParsedRecord, includePrivate = false): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([k]) => !PRIVATE_FIELDS.has(k) || (includePrivate && OWNER_READABLE_FIELDS.has(k))));
 }
 
 /** One page of records matching `filter`, scoped before aggregation, with its continuation and the head. */
-export function recordsPage(records: Records, q: PageQuery, filter: (r: ParsedRecord) => boolean) {
+export function recordsPage(records: Records, q: PageQuery, filter: (r: ParsedRecord) => boolean, includePrivate = false) {
   const page = records.scan({ after: q.after, ...(q.through === undefined ? {} : { through: q.through }), limit: q.limit, filter });
-  return { records: page.records.map(projection), next: page.next, through: page.through, head: page.head };
+  return { records: page.records.map((r) => projection(r, includePrivate)), next: page.next, through: page.through, head: page.head };
 }
 
 /**
@@ -93,12 +100,16 @@ export interface ControlOptions {
   runs: RunRegistry;
   journal: Journal;
   records: Records;
-  /** The session's login limits: `limits:[{provider,label,state,reset_at}]`. */
-  limits: () => { provider: string; label: string; state: string; reset_at: string | null }[];
+  /** The login limits of these providers: `limits:[{provider,label,state,reset_at}]`. */
+  limits: (providers: ReadonlySet<string>) => { provider: string; label: string; state: string; reset_at: string | null }[];
 }
 
-/** Handle one control-plane request for the authenticated issuer `iss`. */
-export async function handleControl(o: ControlOptions, iss: string, request: http.IncomingMessage, response: http.ServerResponse, url: URL): Promise<void> {
+/** The providers an issuer's billing ceiling names (`subscription:<p>`, `credit:<p>`): the only logins its status shows. */
+export const ceilingProviders = (principal: Principal): ReadonlySet<string> => new Set(principal.grants.billing.map((b) => b.split(":")[1]!));
+
+/** Handle one control-plane request for the authenticated issuer `principal`. */
+export async function handleControl(o: ControlOptions, principal: Principal, request: http.IncomingMessage, response: http.ServerResponse, url: URL): Promise<void> {
+  const iss = principal.iss;
   const method = request.method ?? "";
   const run = /^\/control\/v1\/runs\/([^/]+)(?:\/(receipt|kill))?$/.exec(url.pathname);
   if (run) {
@@ -119,7 +130,7 @@ export async function handleControl(o: ControlOptions, iss: string, request: htt
   }
   const session = /^\/control\/v1\/sessions\/([^/]+)\/(kill|status|records|usage)$/.exec(url.pathname);
   if (session) {
-    const sessionId = idParam(session[1]!, "session");
+    const sessionId = o.runs.checkSession(iss, idParam(session[1]!, "session"));
     const action = session[2]!;
     if (action === "kill") {
       if (method !== "POST") throw new Refusal(405, "method_not_allowed", "Use POST.");
@@ -128,7 +139,7 @@ export async function handleControl(o: ControlOptions, iss: string, request: htt
     }
     if (method !== "GET") throw new Refusal(405, "method_not_allowed", "Use GET.");
     const scoped = (r: ParsedRecord): boolean => r.iss === iss && r.session === sessionId;
-    if (action === "status") return sendJson(response, 200, { ...o.journal.status(iss, sessionId), limits: o.limits() });
+    if (action === "status") return sendJson(response, 200, { ...o.journal.status(iss, sessionId), limits: o.limits(ceilingProviders(principal)) });
     const q = pageQuery(url);
     if (action === "records") return sendJson(response, 200, recordsPage(o.records, q, scoped));
     return sendJson(response, 200, usagePage(o.records, q, scoped, o.runs.orphans));

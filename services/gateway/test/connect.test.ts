@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { afterEach, mock, test } from "node:test";
 
-import { connectKey, connectTarget } from "../src/connect.ts";
+import { connectKey } from "../src/connect.ts";
+import { parseConnectTarget } from "../src/names.ts";
 import { ISS, type Harness, harness } from "./stub-tools.ts";
 
 let h: Harness | null = null;
@@ -66,9 +67,9 @@ test("carrier parsing: canonical base64 of run:<key>, at most 700 characters", (
   assert.equal(connectKey(req([basic(key), basic(key)])), null);
   assert.equal(connectKey(req([basic(key)], { authorization: `Bearer ${key}` })), null, "mixed carriers");
   assert.equal(connectKey(req([`Bearer ${key}`])), null);
-  assert.deepEqual(connectTarget("egress.example:443"), { host: "egress.example", port: 443 });
-  assert.deepEqual(connectTarget("[2001:db8::1]:443"), { host: "2001:db8::1", port: 443 });
-  for (const bad of ["EGRESS.example:443", "egress.example.:443", "egress.example:0443", "egress.example:70000", "egress.example", "2001:db8::1:443", "a b:1"]) assert.equal(connectTarget(bad), null, bad);
+  // The per-run CONNECT parser is the shared names.ts one: DNS names only, never an IP literal (addendum §1 Names).
+  assert.deepEqual(parseConnectTarget("egress.example:443", undefined), { host: "egress.example", port: 443 });
+  for (const bad of ["EGRESS.example:443", "egress.example.:443", "egress.example:0443", "egress.example:70000", "egress.example", "[2001:db8::1]:443", "2001:db8::1:443", "127.0.0.1:443", "a b:1"]) assert.equal(parseConnectTarget(bad, undefined), null, bad);
 });
 
 test("every carrier form but one Basic run:<key> is a 407 with a challenge, and nothing is dialed", async () => {
@@ -117,12 +118,12 @@ test("ungranted, aliased, IP-literal and protected destinations are refused with
   const { key } = await h.admit();
   const auth: [string, string][] = [["Proxy-Authorization", basic(key)]];
   const cases: [string, number][] = [
-    [`other.example:${h.egress.port}`, 403], [`127.0.0.1:${h.egress.port}`, 403], [`EGRESS.example:${h.egress.port}`, 400],
+    [`other.example:${h.egress.port}`, 403], [`127.0.0.1:${h.egress.port}`, 400], [`0177.0.0.1:${h.egress.port}`, 400], [`EGRESS.example:${h.egress.port}`, 400],
     [`egress.example.:${h.egress.port}`, 400], [`egress.example:0${h.egress.port}`, 400], [`egress.example:${h.egress.port + 1}`, 403],
   ];
   for (const [target, status] of cases) assert.equal((await open(h, target, auth)).status, status, target);
   // A destination the gateway itself calls is refused at connect too, even under a grant (the loader refuses one at load).
-  h.gw.policy.mcp = { ...h.gw.policy.mcp!, url: `https://egress.example:${h.egress.port}/mcp` };
+  (h.gw.policy.protectedAuthorities as Set<string>).add(`egress.example:${h.egress.port}`);
   const t = await open(h, `egress.example:${h.egress.port}`, auth);
   assert.equal(t.status, 403);
   assert.match(t.head, /x-blacksand-refusal: policy_denied/);
@@ -162,6 +163,36 @@ test("a private grant that resolves to a protected destination's address is refu
   assert.equal(ok.status, 200, "a private grant on its own address tunnels");
   assert.equal(h.lines("call")[0]!.opKind, "tunnel");
   ok.socket.destroy();
+});
+
+// Protects (round 1 fixes item 2, N2 probe 3, A16): the loaded policy's one protected-destination derivation covers the Git
+// apps' API and Git origins and the TCP binds, and CONNECT uses it. Breaks if a second derivation drops the forge again: a
+// private alias resolving to the forge's address reached it (200, FORGE bytes) before this fix.
+test("R1-2 N2 A16 a private CONNECT alias resolving to the Git forge's address is refused", async () => {
+  h = await harness({
+    policy: (p) => {
+      p.git = {
+        apps: { pilot: { appId: 21, installationId: 42, apiOrigin: "https://api.forge.example", gitOrigin: "https://forge.example", refreshLeadSeconds: 60 } },
+        repositories: { "gh/team/demo": { id: 17, origin: "https://forge.example/team/demo.git", reviewed: "2026-12-13", label: "pilot", maxPushBytes: 16777216 } },
+        limits: { responseBytes: 1048576, idleMs: 30000, totalMs: 120000 },
+      };
+      p.network.destinations.push({ host: "api.forge.example", port: 443 }, { host: "forge.example", port: 443 }, { host: "alias.internal", port: 9 });
+      p.principals.lab.grants.egress.push({ host: "alias.internal", port: 9, private: true });
+    },
+  });
+  const policy = h.gw.policy;
+  for (const a of ["forge.example:443", "api.forge.example:443", `tools.example:${h.tools.port}`]) assert.ok(policy.protectedAuthorities.has(a), a);
+  for (const b of policy.binds) if ("port" in b.at) assert.ok(policy.protectedAuthorities.has(`${b.at.host}:${b.at.port}`), `bind ${b.id}`);
+  for (const host of ["forge.example", "api.forge.example", "tools.example"]) assert.ok(policy.dialedHosts.has(host) && policy.protectedHosts.has(host), host);
+  const alias = { host: "alias.internal", port: h.egress.port, private: true };
+  policy.principals.get(ISS)!.grants.egress = policy.principals.get(ISS)!.grants.egress.map((g) => (g.host === "alias.internal" ? alias : g));
+  const { key } = await h.admit({ grants: { egress: [alias] } });
+  // Only the forge shares the alias's address; every other gateway destination answers elsewhere.
+  h.gw.resolve = async (host) => (host === "alias.internal" || host === "forge.example" ? ["127.0.0.1"] : ["10.9.9.9"]);
+  const t = await open(h, `alias.internal:${h.egress.port}`, [["Proxy-Authorization", basic(key)]]);
+  assert.equal(t.status, 403);
+  assert.match(t.head, /x-blacksand-refusal: policy_denied/);
+  assert.equal(h.egress.connections, 0, "the forge's address was never dialed");
 });
 
 test("combined bytes are capped before they reach the wire", async () => {
@@ -207,6 +238,44 @@ test("a kill cuts an open tunnel; the tunnel count is concurrent and a closed tu
   await until(() => h!.lines("call").filter((l) => l.event === "end").length === 2);
   assert.equal(h.lines("call").filter((l) => l.event === "end")[1]!.result, "killed");
   assert.equal((await open(h, `egress.example:${h.egress.port}`, auth)).status, 403, "a killed run's key opens nothing");
+});
+
+// Protects (round 1 fixes item 3, N3 probe 2): a suspended issuer's run key gets 403 issuer_suspended on CONNECT, live and after a
+// restart (the denial-only hash), never the 407 an unknown key gets. Breaks if the lookup refusal collapses to 407 again.
+test("R1-3 N3 per-run CONNECT keeps 403 issuer_suspended live and after restart", async () => {
+  h = await harness();
+  const { key } = await h.admit();
+  const auth: [string, string][] = [["Proxy-Authorization", basic(key)]];
+  const target = `egress.example:${h.egress.port}`;
+  await h.gw.issuers.suspend(ISS, { reason: "operator" });
+  for (const when of ["live", "after restart"]) {
+    const t = await open(h, target, auth);
+    assert.equal(t.status, 403, when);
+    assert.match(t.head, /x-blacksand-refusal: issuer_suspended/, when);
+    t.socket.destroy();
+    if (when === "live") await h.restart();
+  }
+  assert.equal((await open(h, target, [["Proxy-Authorization", basic("b".repeat(64))]])).status, 407, "an unknown key is still the one 407");
+  assert.equal(h.egress.connections, 0);
+});
+
+// Protects (round 1 fixes item 7, N11): per-run CONNECT maps the pre-dial on-link recheck to 403 policy_denied, not 502, and dials
+// no further address. The answer becomes attached between the accept and the dial. Breaks if dial errors are swallowed again.
+test("R1-7 N11 CONNECT: an on-link recheck refusal at dial is 403 policy_denied and stops dialing", async () => {
+  h = await harness();
+  const { key } = await h.admit();
+  let attached = false;
+  const inventory = () => ({ en0: attached ? [{ address: "127.0.0.9", cidr: "127.0.0.0/8", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: false }] : [] });
+  h.gw.rules = { public: { ...h.gw.rules.public, interfaces: inventory }, internal: { ...h.gw.rules.internal, interfaces: inventory } };
+  h.gw.resolve = async () => ["127.0.0.1", "127.0.0.2"];
+  const accept = h.gw.runs.accept.bind(h.gw.runs);
+  h.gw.runs.accept = ((...args: Parameters<typeof accept>) => ((attached = true), accept(...args))) as typeof accept;
+  const t = await open(h, `egress.example:${h.egress.port}`, [["Proxy-Authorization", basic(key)]]);
+  assert.equal(t.status, 403);
+  assert.match(t.head, /x-blacksand-refusal: policy_denied/);
+  assert.equal(h.egress.connections, 0);
+  await until(() => h!.lines("call").some((l) => l.event === "end"));
+  assert.equal(h.lines("call").find((l) => l.event === "end")!.refusal, "policy_denied");
 });
 
 test("a plain request on the CONNECT listener is refused", async () => {

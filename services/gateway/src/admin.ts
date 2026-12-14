@@ -1,6 +1,7 @@
-// The admin plane (spec §8.3): the owner's bearer only, on a loopback listener or an owner-group Unix socket. It reads the
+// The admin plane (spec §8.3, addendum §2–3): the owner's bearer only, on a loopback listener or a private Unix socket. It reads the
 // catalogue, usage, limits and records of every issuer; kills any run or session; is the only path that restores a session kill;
-// and holds every grant-custody action (import, delete, activate, suspend, resume) and the owner's "check now". It never edits
+// suspends and resumes whole issuers (issuers.ts); and holds every grant-custody action (import, delete, activate, suspend,
+// resume) and the owner's "check now". It never edits
 // policy: the owner changes policy by signed commit and a new verified release. Where its protection ends: the owner bearer is the
 // installation's most powerful secret short of the host; whoever holds it can import or delete logins.
 import type http from "node:http";
@@ -63,9 +64,35 @@ export async function handleAdmin(o: AdminOptions, request: http.IncomingMessage
   const method = request.method ?? "";
   const path = url.pathname;
   if (method === "GET" && path === "/admin/v1/providers") return sendJson(response, 200, catalogue(o));
-  if (method === "GET" && path === "/admin/v1/records") return sendJson(response, 200, recordsPage(gw.records, pageQuery(url), filterOf(url)));
+  // Git custody (addendum §4): import a label's App key, delete it, list labels. Never material in a reply or a log.
+  if (path === "/admin/v1/git/credentials" || path.startsWith("/admin/v1/git/credentials/")) {
+    if (!gw.git) throw new Refusal(404, "not_found", "Git is off on this gateway.");
+    if (method === "GET" && path === "/admin/v1/git/credentials") return sendJson(response, 200, { labels: gw.git.list() });
+    const label = /^\/admin\/v1\/git\/credentials\/([a-z][a-z0-9-]{0,30})$/.exec(path)?.[1];
+    if (!label) throw new Refusal(404, "not_found", "No such Git credential route.");
+    if (method === "POST") return sendJson(response, 200, gw.git.import(label, await jsonBody(request, false)));
+    if (method === "DELETE") return sendJson(response, 200, gw.git.delete(label));
+    throw new Refusal(405, "method_not_allowed", "Use GET, POST or DELETE.");
+  }
+  if (method === "GET" && path === "/admin/v1/records") {
+    // Addendum §4: the owner alone may add the fetch URL back, with exactly one `includePrivate=1`.
+    const opt = url.searchParams.getAll("includePrivate");
+    if (opt.length > 1 || (opt.length === 1 && opt[0] !== "1")) throw new Refusal(400, "invalid_request", "includePrivate takes the one value 1, once.");
+    const rest = new URL(url);
+    rest.searchParams.delete("includePrivate");
+    return sendJson(response, 200, recordsPage(gw.records, pageQuery(rest), filterOf(rest), opt.length === 1));
+  }
   if (method === "GET" && path === "/admin/v1/usage") return sendJson(response, 200, usagePage(gw.records, pageQuery(url), filterOf(url), gw.runs.orphans));
   if (method === "GET" && path === "/admin/v1/limits") return sendJson(response, 200, { limits: o.native.limits() });
+
+  const standing = /^\/admin\/v1\/issuers\/([^/]+)\/(suspend|resume)$/.exec(path);
+  if (standing) {
+    if (method !== "POST") throw new Refusal(405, "method_not_allowed", "Use POST.");
+    const iss = idParam(standing[1]!, "issuer");
+    if (!gw.policy.principals.has(iss)) throw new Refusal(404, "not_found", "Unknown issuer.");
+    const body = await jsonBody(request, false);
+    return sendJson(response, 200, standing[2] === "suspend" ? await gw.issuers.suspend(iss, body) : await gw.issuers.resume(iss, body));
+  }
 
   const kill = /^\/admin\/v1\/issuers\/([^/]+)\/(runs|sessions)\/([^/]+)\/(kill|restore)$/.exec(path);
   if (kill) {

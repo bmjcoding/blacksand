@@ -16,12 +16,10 @@
 // not that the gateway wrote them honestly (pin heads externally for that).
 
 import * as fs from "node:fs";
-import * as http from "node:http";
-import * as https from "node:https";
 import * as path from "node:path";
-import { checkServerIdentity } from "node:tls";
 
 import { ID_PATTERN, MAX_TOKEN_SECONDS } from "../../../services/gateway/src/ed25519-jwt.ts";
+import { close as sharedClose, controlClient as sharedControlClient, refused, runPath, type ControlClient } from "../../../services/gateway/src/run-client.ts";
 import { PORTS, sha256 } from "./policy.ts";
 
 /** What the runner needs to talk to its gateway, all inputs: nothing here defaults an address, a port or a name. */
@@ -36,7 +34,8 @@ export interface GatewaySettings {
   controlBearerFile: string;
   /**
    * `pod`: the gateway Pod's IPv4 the runner last checked, on the control port, TLS verified for `name` (k3s and EKS); or
-   * `unix:/ABSOLUTE/PATH` (a Mac's control socket).
+   * `unix:/ABSOLUTE/PATH`: plain HTTP on a Unix socket, the shape of this package's test double (test/fixtures/fake-gateway.ts)
+   * only. The real gateway's control sockets are TLS; a host's runs go through the local signer, which always verifies TLS.
    */
   control: string;
   /** The installation CA (PEM): verifies the control endpoint, and every client in a sandbox trusts it for the gateway. */
@@ -86,25 +85,7 @@ export function readPrivate(file: string, what: string): Buffer {
   return fs.readFileSync(file);
 }
 
-export class GatewayError extends Error {
-  readonly status: number;
-  /** The gateway's `x-blacksand-refusal` code, when it refused. */
-  readonly refusal: string | null;
-  constructor(status: number, refusal: string | null, message: string) {
-    super(message);
-    this.status = status;
-    this.refusal = refusal;
-  }
-}
-
-export interface ControlAnswer {
-  status: number;
-  refusal: string | null;
-  body: unknown;
-}
-
-/** One control call: method, path under the control plane, a JSON body, and a signal that abandons it. */
-export type ControlClient = (method: "PUT" | "DELETE" | "GET", target: string, body?: unknown, signal?: AbortSignal) => Promise<ControlAnswer>;
+export { ControlError as GatewayError, admit, type AdmitBody, type Admitted, type ControlAnswer, type ControlClient } from "../../../services/gateway/src/run-client.ts";
 
 /** Receipt pages hold at most 500 lines of at most 16 KiB: an answer past this is refused. */
 const MAX_ANSWER = 16 * 1024 * 1024;
@@ -114,85 +95,27 @@ const CALL_TIMEOUT_MS = 30_000;
  * The control client for these settings: the bearer and roots read now, from their files; nothing is sent yet. With `pod`,
  * every call dials `address()` (the gateway Pod's IPv4 as the runner last checked it) on the control port, so a replaced
  * Pod is reached at its new address. Where it ends: the address only says where to dial; the certificate, verified for the
- * fixed name against the installation CA, is what says the gateway answered.
+ * fixed name against the installation CA, is what says the gateway answered. The call itself is run-client.ts's, shared with
+ * the local signer; `unix:` is the plain-HTTP test shape there.
  */
 export function controlClient(s: GatewaySettings, address: () => string | null = () => null): ControlClient {
   const bearer = readPrivate(s.controlBearerFile, "control bearer").toString("utf8").trim();
   if (!/^[\x21-\x7e]{32,512}$/.test(bearer)) throw new Error("the control bearer file doesn't hold one bearer (32-512 printable characters)");
   const socket = s.control.startsWith("unix:") ? s.control.slice("unix:".length) : null;
-  const ca = socket === null ? fs.readFileSync(s.trustedRootsFile) : null;
-  return (method, target, body, signal) =>
-    new Promise((resolve, reject) => {
-      const host = socket === null ? address() : null;
-      if (socket === null && !host) return reject(new Error("no checked gateway Pod address to reach control at"));
-      const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
-      const headers: Record<string, string> = { authorization: `Bearer ${bearer}`, accept: "application/json", ...(data ? { "content-type": "application/json", "content-length": String(data.length) } : {}) };
-      const options = { method, path: target, headers, timeout: CALL_TIMEOUT_MS, agent: false as const, ...(signal ? { signal } : {}) };
-      // TLS to the Pod's address, verified for the fixed gateway name, so the certificate is the one Pod replacement keeps.
-      const req = host
-        ? https.request({ ...options, host, port: s.ports.control, ca: ca ?? undefined, servername: s.name, checkServerIdentity: (_host, cert) => checkServerIdentity(s.name, cert) })
-        : http.request({ ...options, socketPath: socket ?? "" });
-      req.on("timeout", () => req.destroy(new Error("the gateway's control endpoint didn't answer in time")));
-      req.on("error", reject);
-      req.on("response", (res) => {
-        const chunks: Buffer[] = [];
-        let size = 0;
-        res.on("data", (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > MAX_ANSWER) req.destroy(new Error("the gateway's answer is too large"));
-          else chunks.push(chunk);
-        });
-        res.on("error", reject);
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          let parsed: unknown = null;
-          try {
-            parsed = text ? JSON.parse(text) : null;
-          } catch {
-            parsed = null;
-          }
-          const refusal = res.headers["x-blacksand-refusal"];
-          resolve({ status: res.statusCode ?? 0, refusal: typeof refusal === "string" ? refusal : null, body: parsed });
-        });
-      });
-      req.end(data ?? undefined);
-    });
+  // `unix:` stays plain HTTP for the test double only (a ruling of the egress build review), never a deployment's transport; `pod`
+  // is the only TLS-verified mode a cluster run uses.
+  return sharedControlClient({
+    socketPath: socket,
+    host: address,
+    port: s.ports.control,
+    tls: socket === null ? { ca: fs.readFileSync(s.trustedRootsFile), serverName: s.name } : null,
+    bearer,
+    timeoutMs: CALL_TIMEOUT_MS,
+    maxAnswerBytes: MAX_ANSWER,
+  });
 }
 
-const runPath = (runId: string) => {
-  if (!ID_PATTERN.test(runId)) throw new Error(`run ID ${JSON.stringify(runId)} isn't an ID`);
-  return `/control/v1/runs/${runId}`;
-};
-
-const refused = (what: string, a: ControlAnswer) => new GatewayError(a.status, a.refusal, `${what}: the gateway answered ${a.status}${a.refusal ? ` ${a.refusal}` : ""}`);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-
-export interface AdmitBody {
-  token: string;
-  runKeySha256: string;
-  deadline: number;
-  /** Endpoint name → the user's JWT for it. */
-  delegations: Record<string, string>;
-}
-
-export interface Admitted {
-  runId: string;
-  sessionId: string;
-  leaseExpiresAt: string;
-  policySha256: string;
-  imageDigest: string;
-}
-
-/** PUT: admit the run, or renew it with a fresh token (always the full body). */
-export async function admit(client: ControlClient, runId: string, body: AdmitBody, signal?: AbortSignal): Promise<Admitted> {
-  const a = await client("PUT", runPath(runId), body, signal);
-  const b = a.body;
-  if (a.status !== 200 || !isObject(b)) throw refused(`admitting run ${runId}`, a);
-  if (b.runId !== runId || typeof b.sessionId !== "string" || typeof b.leaseExpiresAt !== "string" || typeof b.policySha256 !== "string" || typeof b.imageDigest !== "string") {
-    throw new GatewayError(a.status, null, `admitting run ${runId}: the gateway's answer is malformed`);
-  }
-  return { runId, sessionId: b.sessionId, leaseExpiresAt: b.leaseExpiresAt, policySha256: b.policySha256, imageDigest: b.imageDigest };
-}
 
 export interface GatewayReceipt {
   schema: "blacksand.gateway-receipt/1";
@@ -210,9 +133,7 @@ export interface GatewayReceipt {
 
 /** DELETE: close the run (the gateway drains it and freezes its receipt). A repeat returns the same receipt. */
 export async function close(client: ControlClient, runId: string): Promise<{ receipt: GatewayReceipt }> {
-  const a = await client("DELETE", runPath(runId));
-  if (a.status !== 200 || !isObject(a.body) || !isObject(a.body.receipt)) throw refused(`closing run ${runId}`, a);
-  return { receipt: a.body.receipt as unknown as GatewayReceipt };
+  return (await sharedClose(client, runId)) as unknown as { receipt: GatewayReceipt };
 }
 
 const PAGE = 500;
@@ -403,105 +324,6 @@ export function summarize(lines: readonly string[]): ReceiptSummary {
   return out;
 }
 
-/** How often a run's authority is renewed, and the longest any one token lives. */
-export const RENEW_MS = 240_000;
+/** How often a run's authority is renewed (run-client.ts), and the longest any one token lives. */
+export { RENEW_MS, renewLoop, type Renewal } from "../../../services/gateway/src/run-client.ts";
 export const TOKEN_SECONDS = MAX_TOKEN_SECONDS;
-
-export interface Renewal {
-  /** Stops the loop and waits for a PUT in flight. */
-  stop(): Promise<void>;
-  /** Why renewal ended for good (a refusal, the run's own check, or the deadline), if it did; null while it runs or after a normal stop. */
-  readonly failure: string | null;
-  readonly renewals: number;
-}
-
-/** A call that got no answer: the gateway being replaced, retried at the next round rather than ending the loop. */
-const UNANSWERED = /ECONN|EPIPE|ENOENT|socket hang up|didn't answer/;
-
-/**
- * One renewal loop per run: every 240 s, until `deadlineMs` or a refusal, `put()` re-sends the full PUT with a freshly signed
- * token. A `401 run_unknown` (the gateway restarted and has no live authority for the run) is answered at once with another
- * full PUT. A call that gets no answer (the gateway being replaced) is retried at the next renewal; work can fail in that
- * gap. `tick()` runs first on every round, for the runner's own checks (the gateway Pod's address): a throw there ends the
- * loop. The clock is read before every PUT: none is sent at or past the deadline. A deadline timer of its own runs from the
- * start, independent of the rounds, so a renewal still waiting for its answer never delays the cutoff: at the deadline the
- * loop ends and the round's `signal` aborts that call. When the loop ends for good (a refusal, a failed check, or the
- * deadline) `onEnd` is called once with why, so the runner stops the run's work rather than leave it running without
- * authority; a normal `stop()` calls nothing. Timers are the global ones, so tests drive it with mock timers.
- */
-export function renewLoop(options: { deadlineMs: number; now(): number; put(signal: AbortSignal): Promise<void>; tick?(signal: AbortSignal): Promise<void>; onEnd?(reason: string): void }): Renewal {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
-  let stopped = false;
-  let failure: string | null = null;
-  let renewals = 0;
-  let inFlight: Promise<void> = Promise.resolve();
-  const cancel = new AbortController();
-  const PAST = "the run reached its deadline";
-  const clear = () => {
-    if (timer) clearTimeout(timer);
-    if (deadlineTimer) clearTimeout(deadlineTimer);
-    timer = deadlineTimer = null;
-  };
-  const end = (reason: string) => {
-    if (stopped) return;
-    stopped = true;
-    failure = reason;
-    clear();
-    // Whatever renewal is still waiting is cut: the loop is over, its answer would change nothing.
-    cancel.abort(new Error(reason));
-    options.onEnd?.(reason);
-  };
-  const put = async () => {
-    if (options.now() >= options.deadlineMs) throw new Error(PAST);
-    await options.put(cancel.signal);
-  };
-  const round = async () => {
-    try {
-      await options.tick?.(cancel.signal);
-      try {
-        await put();
-      } catch (error) {
-        if (!(error instanceof GatewayError) || error.refusal !== "run_unknown") throw error;
-        await put();
-      }
-      renewals++;
-    } catch (error) {
-      if (stopped) return;
-      const message = error instanceof Error ? error.message : String(error);
-      if (error instanceof GatewayError || !(error instanceof Error) || message === PAST || !UNANSWERED.test(message)) return end(message);
-    }
-    schedule();
-  };
-  const schedule = () => {
-    if (stopped) return;
-    const left = options.deadlineMs - options.now();
-    if (left <= 0) return end(PAST);
-    timer = setTimeout(() => {
-      timer = null;
-      inFlight = round();
-    }, Math.min(RENEW_MS, left));
-  };
-  const arm = () => {
-    if (stopped) return;
-    const left = options.deadlineMs - options.now();
-    if (left <= 0) return end(PAST);
-    // Woken early (a timer's delay is capped, or the clock moved): wait again for the rest.
-    deadlineTimer = setTimeout(() => (options.now() >= options.deadlineMs ? end(PAST) : arm()), Math.min(left, 2 ** 31 - 1));
-  };
-  arm();
-  schedule();
-  return {
-    async stop() {
-      stopped = true;
-      clear();
-      await inFlight;
-    },
-    get failure() {
-      return failure;
-    },
-    get renewals() {
-      return renewals;
-    },
-  };
-}

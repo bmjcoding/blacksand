@@ -1,9 +1,15 @@
-// The journal (S §8.1, Guard §3.2 with S Appendix A): kills, taint and flags, keyed by issuer, durable across restarts.
+// The journal (S §8.1, Guard §3.2 with S Appendix A, addendum §3): kills, taint, flags and issuer suspension, keyed by issuer,
+// durable across restarts.
 //
 // `journal.jsonl` is a snapshot: one line per restriction in force, `{op,iss,id,actor,at,reason,sessionId?,by?}`, and the
 // whole file is replaced atomically (atomic.ts) on every change. Ops: `kill-run` (id = run, optional sessionId),
 // `kill-session`, `taint-session` (by = tool), `flag-session` (by = `<tool>:<hookId>`). `actor` and `reason` are fixed codes.
 // Each restriction is stored once. Nothing is pruned by age or size.
+//
+// `issuer-state` rows (addendum §3 step 2) hold the latest suspension state of one issuer each: `{op,iss,generation,suspended,
+// actor,at,reason}` when suspended, `{op,iss,generation,suspended:false,actor,at,priorGeneration,notBeforeIat}` once resumed.
+// A change allocates 1 + the highest generation any row holds (the first is 1), replacing that issuer's row; rows are never
+// removed. A suspension tightens (memory first); a resume loosens (on disk first).
 //
 // Directions differ, and both lean toward refusing work:
 // - Tightening (kill, taint, flag) applies in memory first and stays in force even when the write fails; the call answers
@@ -20,6 +26,24 @@ import { AtomicError, type FsOps, message, realFs, writeAtomic } from "./atomic.
 import { parseStrictJson } from "./json.ts";
 
 export const JOURNAL_OPS = ["kill-run", "kill-session", "taint-session", "flag-session"] as const;
+/** The suspension reasons an owner may give (addendum §3 step 1). */
+export const SUSPEND_REASONS = ["compromise", "operator"] as const;
+export type SuspendReason = (typeof SUSPEND_REASONS)[number];
+
+/** One issuer's latest suspension state (addendum §3 step 2). */
+export interface IssuerRow {
+  op: "issuer-state";
+  iss: string;
+  generation: number;
+  suspended: boolean;
+  actor: "owner";
+  at: string;
+  /** Suspended rows only. */
+  reason?: SuspendReason;
+  /** Resumed rows only: the suspended row's generation this resume ended, and the first `iat` second admissions must exceed. */
+  priorGeneration?: number;
+  notBeforeIat?: number;
+}
 export type JournalOp = (typeof JOURNAL_OPS)[number];
 export const JOURNAL_ACTORS = ["owner", "issuer", "gateway"] as const;
 export type JournalActor = (typeof JOURNAL_ACTORS)[number];
@@ -59,12 +83,27 @@ const ISO_MS = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}
 const isName = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= MAX_ID && !/[\u0000-\u001f\u007f]/.test(value);
 const isTime = (value: unknown): value is string => typeof value === "string" && ISO_MS.test(value) && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
 const has = <T extends string>(list: readonly T[], value: unknown): value is T => (list as readonly unknown[]).includes(value);
-const keyOf = (op: JournalOp, iss: string, id: string): string => JSON.stringify([op, iss, id]);
+const keyOf = (op: JournalOp | "issuer-state", iss: string, id: string): string => JSON.stringify([op, iss, id]);
+const entryKey = (e: JournalEntry | IssuerRow): string => (e.op === "issuer-state" ? keyOf(e.op, e.iss, "") : keyOf(e.op, e.iss, e.id));
+
+const ISSUER_FIELDS = new Set(["op", "iss", "generation", "suspended", "actor", "at", "reason", "priorGeneration", "notBeforeIat"]);
+const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+/** The issuer row this value is, or why it is not one. */
+function checkIssuerRow(e: Record<string, unknown>): IssuerRow | string {
+  for (const key of Object.keys(e)) if (!ISSUER_FIELDS.has(key)) return `unknown field ${key}`;
+  if (!isName(e.iss) || !isCount(e.generation) || typeof e.suspended !== "boolean" || e.actor !== "owner" || !isTime(e.at)) return "bad issuer row";
+  if (e.suspended) {
+    if (!has(SUSPEND_REASONS, e.reason) || Object.hasOwn(e, "priorGeneration") || Object.hasOwn(e, "notBeforeIat")) return "bad suspended row";
+  } else if (Object.hasOwn(e, "reason") || !isCount(e.priorGeneration) || e.priorGeneration >= e.generation || !isCount(e.notBeforeIat)) return "bad resumed row";
+  return e as unknown as IssuerRow;
+}
 
 /** The entry this value is, or why it is not one. */
-function checkEntry(value: unknown): JournalEntry | string {
+function checkEntry(value: unknown): JournalEntry | IssuerRow | string {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return "not an object";
   const e = value as Record<string, unknown>;
+  if (e.op === "issuer-state") return checkIssuerRow(e);
   for (const key of Object.keys(e)) if (!FIELDS.has(key)) return `unknown field ${key}`;
   if (!has(JOURNAL_OPS, e.op)) return "unknown op";
   if (!isName(e.iss) || !isName(e.id)) return "bad iss or id";
@@ -77,24 +116,24 @@ function checkEntry(value: unknown): JournalEntry | string {
   return e as unknown as JournalEntry;
 }
 
-/** Reads and checks a journal file's entries (also used by the offline migration). */
-export function readJournal(file: string, fsOps: FsOps = realFs): JournalEntry[] {
+/** Reads and checks a journal file's entries and issuer rows (also used by the offline migration). */
+export function readJournal(file: string, fsOps: FsOps = realFs): (JournalEntry | IssuerRow)[] {
   if (!fsOps.stat(file)?.isFile()) throw new Error(`the journal ${file} is missing: initialize the state directory offline first`);
   const bytes = fsOps.readFile(file);
   if (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] !== 0x0a) throw new Error(`the journal ${file} ends in an unterminated line`);
-  const entries: JournalEntry[] = [];
+  const entries: (JournalEntry | IssuerRow)[] = [];
   const seen = new Set<string>();
   let start = 0;
   for (let line = 1; start < bytes.byteLength; line++) {
     const lf = bytes.indexOf(0x0a, start);
-    let entry: JournalEntry | string;
+    let entry: JournalEntry | IssuerRow | string;
     try {
       entry = checkEntry(parseStrictJson(bytes.subarray(start, lf), { maxBytes: MAX_LINE, maxDepth: 1 }));
     } catch (error) {
       entry = message(error);
     }
     if (typeof entry === "string") throw new Error(`the journal ${file} line ${line} is damaged (${entry}); the gateway will not start on a journal it cannot read in full`);
-    const key = keyOf(entry.op, entry.iss, entry.id);
+    const key = entryKey(entry);
     if (seen.has(key)) throw new Error(`the journal ${file} line ${line} repeats a restriction`);
     seen.add(key);
     entries.push(entry);
@@ -104,9 +143,17 @@ export function readJournal(file: string, fsOps: FsOps = realFs): JournalEntry[]
 }
 
 /** The exact journal bytes for these entries, keys in the fixed order. */
-export function serializeJournal(entries: Iterable<JournalEntry>): string {
+export function serializeJournal(entries: Iterable<JournalEntry | IssuerRow>): string {
   let out = "";
   for (const e of entries) {
+    if (e.op === "issuer-state") {
+      const row: IssuerRow = { op: e.op, iss: e.iss, generation: e.generation, suspended: e.suspended, actor: e.actor, at: e.at };
+      if (e.reason !== undefined) row.reason = e.reason;
+      if (e.priorGeneration !== undefined) row.priorGeneration = e.priorGeneration;
+      if (e.notBeforeIat !== undefined) row.notBeforeIat = e.notBeforeIat;
+      out += `${JSON.stringify(row)}\n`;
+      continue;
+    }
     const line: JournalEntry = { op: e.op, iss: e.iss, id: e.id, actor: e.actor, at: e.at, reason: e.reason };
     if (e.sessionId !== undefined) line.sessionId = e.sessionId;
     if (e.by !== undefined) line.by = e.by;
@@ -119,16 +166,16 @@ export class Journal {
   readonly #file: string;
   readonly #fs: FsOps;
   readonly #now: () => number;
-  readonly #entries = new Map<string, JournalEntry>();
+  readonly #entries = new Map<string, JournalEntry | IssuerRow>();
   /** The last write failed: memory holds restrictions the file may not. */
   #dirty = false;
   #blocked = false;
 
-  private constructor(file: string, fsOps: FsOps, now: () => number, entries: JournalEntry[]) {
+  private constructor(file: string, fsOps: FsOps, now: () => number, entries: (JournalEntry | IssuerRow)[]) {
     this.#file = file;
     this.#fs = fsOps;
     this.#now = now;
-    for (const entry of entries) this.#entries.set(keyOf(entry.op, entry.iss, entry.id), entry);
+    for (const entry of entries) this.#entries.set(entryKey(entry), entry);
   }
 
   static open(file: string, opts: { fs?: FsOps; now?: () => number } = {}): Journal {
@@ -173,7 +220,7 @@ export class Journal {
     return { durable: this.#commit(this.#entries.values()), added };
   }
 
-  #commit(entries: Iterable<JournalEntry>): boolean {
+  #commit(entries: Iterable<JournalEntry | IssuerRow>): boolean {
     try {
       writeAtomic(this.#file, serializeJournal(entries), { fs: this.#fs });
       this.#dirty = false;
@@ -200,6 +247,61 @@ export class Journal {
     this.#dirty = false;
   }
 
+  // ---- Issuer suspension (addendum §3) ----
+
+  /** The issuer's latest row, or null when it was never suspended. */
+  issuer(iss: string): IssuerRow | null {
+    return (this.#entries.get(keyOf("issuer-state", iss, "")) as IssuerRow | undefined) ?? null;
+  }
+
+  /** Every issuer row, by issuer. */
+  issuers(): IssuerRow[] {
+    return [...this.#entries.values()].filter((e): e is IssuerRow => e.op === "issuer-state");
+  }
+
+  /** The highest generation any row holds; 0 with none (the published snapshot's generation). */
+  get generation(): number {
+    return this.issuers().reduce((max, row) => Math.max(max, row.generation), 0);
+  }
+
+  /**
+   * Suspend `iss` (a tightening: in memory first). An issuer already suspended keeps its row (an identical retry reconciles
+   * without a new generation). `durable` says whether the snapshot holding the row is on disk; a failed write keeps it in force.
+   */
+  suspendIssuer(iss: string, reason: SuspendReason): { row: IssuerRow; changed: boolean; durable: boolean } {
+    const current = this.issuer(iss);
+    if (current?.suspended) return { row: current, changed: false, durable: this.#dirty ? this.#commit(this.#entries.values()) : true };
+    const row: IssuerRow = { op: "issuer-state", iss, generation: this.generation + 1, suspended: true, actor: "owner", at: new Date(this.#now()).toISOString(), reason };
+    if (typeof checkIssuerRow(row as unknown as Record<string, unknown>) === "string") throw new TypeError("invalid issuer row");
+    this.#entries.set(keyOf("issuer-state", iss, ""), row);
+    return { row, changed: true, durable: this.#commit(this.#entries.values()) };
+  }
+
+  /**
+   * Resume `iss` from its suspended row `generation` (a loosening: on disk first). The new row records the prior generation and
+   * `notBeforeIat = max(suspendedAtSec + cooldown, resumedAtSec)`. Throws when it cannot be written; the issuer stays suspended.
+   */
+  resumeIssuer(iss: string, generation: number, cooldownSeconds: number): IssuerRow {
+    const current = this.issuer(iss);
+    if (!current?.suspended || current.generation !== generation) throw new TypeError("resume needs the suspended row's generation");
+    const nowMs = this.#now();
+    const row: IssuerRow = {
+      op: "issuer-state", iss, generation: this.generation + 1, suspended: false, actor: "owner", at: new Date(nowMs).toISOString(),
+      priorGeneration: generation, notBeforeIat: Math.max(Math.floor(Date.parse(current.at) / 1000) + cooldownSeconds, Math.floor(nowMs / 1000)),
+    };
+    const next = new Map(this.#entries);
+    next.set(keyOf("issuer-state", iss, ""), row);
+    try {
+      writeAtomic(this.#file, serializeJournal(next.values()), { fs: this.#fs });
+    } catch (error) {
+      if (error instanceof AtomicError && error.uncertain) this.#blocked = true;
+      throw error;
+    }
+    this.#entries.set(keyOf("issuer-state", iss, ""), row);
+    this.#dirty = false;
+    return row;
+  }
+
   isRunKilled(iss: string, runId: string): boolean {
     return this.#entries.has(keyOf("kill-run", iss, runId));
   }
@@ -209,9 +311,9 @@ export class Journal {
   }
 
   status(iss: string, sessionId: string): SessionStatus {
-    const kill = this.#entries.get(keyOf("kill-session", iss, sessionId));
-    const taint = this.#entries.get(keyOf("taint-session", iss, sessionId));
-    const flag = this.#entries.get(keyOf("flag-session", iss, sessionId));
+    const kill = this.#entries.get(keyOf("kill-session", iss, sessionId)) as JournalEntry | undefined;
+    const taint = this.#entries.get(keyOf("taint-session", iss, sessionId)) as JournalEntry | undefined;
+    const flag = this.#entries.get(keyOf("flag-session", iss, sessionId)) as JournalEntry | undefined;
     const killedRuns: SessionStatus["killedRuns"] = [];
     for (const e of this.#entries.values()) {
       if (e.op === "kill-run" && e.iss === iss && e.sessionId === sessionId) killedRuns.push({ id: e.id, actor: e.actor, reason: e.reason, at: e.at });

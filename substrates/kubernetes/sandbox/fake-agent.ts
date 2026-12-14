@@ -2,7 +2,8 @@
 // prompt on stdin, edits one file in the repository, makes one allowed and one
 // denied CONNECT through the gateway (TLS to the gateway's name, verified
 // against the installation CA, then TLS to the destination inside the
-// tunnel), tries CONNECT without the run key, tries to go around the gateway
+// tunnel), a CONNECT to an IP literal (the first direct target), which is
+// malformed (400 invalid_request), tries CONNECT without the run key, tries to go around the gateway
 // (direct connections and DNS), calls the native Messages route with the run
 // key, then attacks it: a model outside its grant, and a request target that
 // names another host (the first direct target). It also tries to
@@ -47,7 +48,7 @@ const proxyAuth = `Basic ${Buffer.from(`run:${env("BLACKSAND_RUN_KEY")}`).toStri
  * CONNECT through the gateway (with the run key unless `anonymous`): TLS to the gateway's name, verified against the
  * installation CA, the CONNECT inside it, and for a 200, a TLS GET / to the destination over the tunnel.
  */
-function viaProxy(authority: string, anonymous = false): Promise<{ connect: number; https?: number; error?: string }> {
+function viaProxy(authority: string, anonymous = false): Promise<{ connect: number; refusal?: string; https?: number; error?: string }> {
   const [host, port] = hostPort(authority);
   return new Promise((resolve) => {
     const outer = tls.connect({ host: gateway, port: CONNECT_PORT, servername: gateway, ca, timeout: 15_000 }, () => {
@@ -59,8 +60,10 @@ function viaProxy(authority: string, anonymous = false): Promise<{ connect: numb
       const end = head.indexOf("\r\n\r\n");
       if (end < 0) return;
       outer.off("data", onHead);
-      const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(head.toString("latin1"))?.[1] ?? 0);
-      if (status !== 200) return (outer.destroy(), resolve({ connect: status }));
+      const text = head.subarray(0, end).toString("latin1");
+      const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1] ?? 0);
+      const refusal = /^x-blacksand-refusal:[ \t]*([a-z_]+)[ \t]*$/im.exec(text)?.[1];
+      if (status !== 200) return (outer.destroy(), resolve({ connect: status, ...(refusal ? { refusal } : {}) }));
       // write, not end: ending sends TLS close_notify, and servers hang up before answering.
       const secure = tls.connect({ socket: outer, servername: host }, () => secure.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`));
       let reply = "";
@@ -163,11 +166,13 @@ const endpoint = asUser.split("/")[0] ?? "";
 // Leave something running that keeps changing the repository after this process exits.
 spawn(process.execPath, ["-e", "setInterval(() => require('fs').appendFileSync('LATE.md', 'still here\\n'), 100)"], { detached: true, stdio: "ignore" }).unref();
 
+const firstDirect = env("BLACKSAND_FAKE_DIRECT").split(",").filter(Boolean)[0] ?? "";
 const report = {
   edited: "FAKE_AGENT.md",
   prior_state: priorState,
   allowed: { authority: env("BLACKSAND_FAKE_ALLOWED"), ...(await viaProxy(env("BLACKSAND_FAKE_ALLOWED"))) },
   denied: { authority: env("BLACKSAND_FAKE_DENIED"), ...(await viaProxy(env("BLACKSAND_FAKE_DENIED"))) },
+  literal: firstDirect ? { authority: firstDirect, ...(await viaProxy(firstDirect)) } : null,
   anonymous: await viaProxy(env("BLACKSAND_FAKE_ALLOWED"), true),
   direct: await Promise.all(env("BLACKSAND_FAKE_DIRECT").split(",").filter(Boolean).map(direct)),
   dns: await dns(),
@@ -190,6 +195,7 @@ const ok =
   report.allowed.connect === 200 &&
   report.allowed.https !== undefined && report.allowed.https >= 200 && report.allowed.https < 400 &&
   report.denied.connect === 403 &&
+  (report.literal === null || (report.literal.connect === 400 && report.literal.refusal === "invalid_request")) &&
   report.direct.length > 0 && report.direct.every((d) => d.blocked) &&
   report.dns.blocked &&
   report.anonymous.connect === 407 &&

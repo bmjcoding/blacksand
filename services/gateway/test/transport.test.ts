@@ -13,14 +13,15 @@
 // since loopback is never allowed by the rules.
 
 import assert from "node:assert/strict";
-import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import * as http from "node:http";
 import * as net from "node:net";
-import { networkInterfaces } from "node:os";
+import { isIP } from "node:net";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { test } from "node:test";
 
-import { AddressRefused, addressAllowed, checkedRequest, cidrLists, dial, embeddedV4, isPublic, resolveChecked, resolverFor, type AddressRules } from "../src/transport.ts";
+import { AddressRefused, EligibilityWatch, ResolveFailed, addressAllowed, checkedRequest, cidrLists, dial, eligible, embeddedV4, isPublic, resolveChecked, resolverFor, type AddressRules } from "../src/transport.ts";
+import { dnsStub } from "./dns-stub.ts";
 
 const PUBLIC: AddressRules = { private: false, internalCidrs: [], protectedCidrs: [] };
 const OPEN: AddressRules = { private: true, internalCidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "0.0.0.0/0", "::/0"], protectedCidrs: [] };
@@ -31,16 +32,20 @@ test("loopback, unspecified, link-local, metadata, multicast and broadcast are r
   }
 });
 
-test("IPv4-mapped and NAT64 forms are judged as the IPv4 address they carry", () => {
-  for (const address of ["::ffff:127.0.0.1", "::ffff:7f00:1", "64:ff9b::7f00:1", "64:ff9b::169.254.169.254", "::ffff:a9fe:a9fe", "::FFFF:10.1.2.3"]) {
-    assert.equal(addressAllowed(address, { ...OPEN, internalCidrs: [] }), false, address);
+test("mapped, compatible, translated and NAT64 forms are never dialed, under any rules (addendum §1 Transport)", () => {
+  for (const address of ["::ffff:127.0.0.1", "::ffff:7f00:1", "64:ff9b::7f00:1", "64:ff9b::169.254.169.254", "::ffff:a9fe:a9fe", "::FFFF:10.1.2.3",
+    "::ffff:1.1.1.1", "64:ff9b::101:101", "64:ff9b:1::101:101", "::1.1.1.1", "::ffff:0:101:101"]) {
+    assert.equal(addressAllowed(address, OPEN), false, address);
+    assert.equal(addressAllowed(address, PUBLIC), false, address);
   }
-  assert.equal(addressAllowed("::ffff:1.1.1.1", PUBLIC), true);
-  assert.equal(addressAllowed("64:ff9b::101:101", PUBLIC), true, "DNS64 of a public address");
-  assert.equal(addressAllowed("::ffff:10.1.2.3", { private: true, internalCidrs: ["10.0.0.0/8"], protectedCidrs: [] }), true, "a mapped internal address under its rule");
+  assert.equal(addressAllowed("::ffff:10.1.2.3", { private: true, internalCidrs: ["10.0.0.0/8"], protectedCidrs: [] }), false, "a mapped internal address is refused too");
   assert.equal(embeddedV4("::ffff:c000:0201"), "192.0.2.1");
+  assert.equal(embeddedV4("::ffff:0:c000:0201"), "192.0.2.1", "translated");
+  assert.equal(embeddedV4("64:ff9b::c000:0201"), "192.0.2.1", "NAT64");
   assert.equal(embeddedV4("2606:4700::1111"), "2606:4700::1111");
   assert.equal(addressAllowed("2002:7f00:1::", OPEN), false, "6to4 stays non-public");
+  assert.equal(addressAllowed("2002:101:101::1", PUBLIC), false, "6to4 of a public address is still refused");
+  assert.equal(addressAllowed("2001:0:4136:e378:8000:63bf:3fff:fdd2", PUBLIC), false, "Teredo");
 });
 
 test("public addresses pass by default; private ones only when marked, RFC 1918 or ULA, and listed", () => {
@@ -85,38 +90,13 @@ test("an IP literal is checked as written and never resolved; a name is resolved
   await assert.rejects(resolveChecked("api.example.com", PUBLIC, stub([])), (e: unknown) => e instanceof AddressRefused && e.reason === "no-address");
 });
 
-/** A loopback DNS stub: an A query for "a.example.com" gets 192.0.2.7; anything else gets an empty NOERROR answer. */
-async function dnsStub() {
-  const server = createSocket("udp4");
-  const queries: string[] = [];
-  server.on("message", (query, peer) => {
-    let at = 12;
-    const labels: string[] = [];
-    while (query[at]! > 0) (labels.push(query.subarray(at + 1, at + 1 + query[at]!).toString()), (at += query[at]! + 1));
-    const question = query.subarray(12, at + 5);
-    const type = query.readUInt16BE(at + 1);
-    const name = labels.join(".");
-    queries.push(`${name}/${type}`);
-    const answer = name === "a.example.com" && type === 1 ? Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]) : Buffer.alloc(0);
-    const header = Buffer.alloc(12);
-    query.copy(header, 0, 0, 2);
-    header.writeUInt16BE(0x8180, 2);
-    header.writeUInt16BE(1, 4);
-    header.writeUInt16BE(answer.length ? 1 : 0, 6);
-    server.send(Buffer.concat([header, question, answer]), peer.port, peer.address);
-  });
-  server.bind(0, "127.0.0.1");
-  await once(server, "listening");
-  return { server, queries, address: `127.0.0.1:${server.address().port}` };
-}
-
 test("the resolver asks only its listed servers, for A and AAAA, and never reads the hosts file", async () => {
-  const dns = await dnsStub();
+  const dns = await dnsStub((name, type) => ({ rcode: 0, addresses: name === "a.example.com" && type === "A" ? ["192.0.2.7"] : [] }));
   try {
     const resolve = resolverFor([dns.address]);
     assert.deepEqual(await resolve("a.example.com"), ["192.0.2.7"]);
     assert.deepEqual(await resolve("localhost"), [], "localhost is whatever the listed server says: here, nothing");
-    assert.deepEqual(dns.queries.sort(), ["a.example.com/1", "a.example.com/28", "localhost/1", "localhost/28"]);
+    assert.deepEqual(dns.queries.sort(), ["a.example.com/A", "a.example.com/AAAA", "localhost/A", "localhost/AAAA"]);
     assert.throws(() => resolverFor([]));
   } finally {
     dns.server.close();
@@ -219,4 +199,124 @@ test("dial gives up a pending connect when its signal aborts", async () => {
   } finally {
     server.close();
   }
+});
+
+// ---- addendum v2 §1 Transport and On-link ----
+
+/** An inventory with one public interface on 203.0.113.0/24-style public prefixes (here real public space, injected). */
+const inventory = (cidrs: string[]) => () => ({
+  en0: cidrs.map((cidr) => {
+    const [address] = cidr.split("/") as [string];
+    const v4 = isIP(address) === 4;
+    return { address, cidr, netmask: "", family: v4 ? "IPv4" : "IPv6", mac: "00:00:00:00:00:00", internal: false, ...(v4 ? {} : { scopeid: 0 }) } as NetworkInterfaceInfo;
+  }),
+});
+
+test("public IPv6 is 2000::/3 minus special use: 2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20", () => {
+  for (const address of ["2606:4700::1111", "2a00:1450::1", "2001:4860::8888", "2001:200::1", "3ffe::1", "2c0f::1"]) assert.equal(isPublic(address), true, address);
+  for (const address of ["2001::1", "2001:1ff::1", "2001:2::1", "2001:10::1", "2001:20::1", "2001:db8::1", "2002::1", "3fff::1", "3fff:fff::1",
+    "4000::1", "1fff::1", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "::1", "100::1", "64:ff9b::101:101", "::ffff:1.1.1.1"]) {
+    assert.equal(isPublic(address), false, address);
+    assert.equal(addressAllowed(address, PUBLIC), false, address);
+  }
+  assert.equal(isPublic("192.88.99.1"), false, "6to4 relay anycast is special use");
+});
+
+test("on-link: own addresses and every directly attached prefix are refused even when public; private rules keep theirs", () => {
+  const rules: AddressRules = { ...PUBLIC, interfaces: inventory(["93.184.215.14/24", "2606:4700:10::5/64"]) };
+  for (const address of ["93.184.215.14", "93.184.215.200", "2606:4700:10::5", "2606:4700:10::ffff"]) assert.equal(addressAllowed(address, rules), false, address);
+  for (const address of ["93.184.216.1", "2606:4700:11::1"]) assert.equal(addressAllowed(address, rules), true, address);
+  const internal: AddressRules = { private: true, internalCidrs: ["10.0.0.0/8"], protectedCidrs: [], interfaces: inventory(["10.1.0.5/16"]) };
+  assert.equal(addressAllowed("10.1.0.5", internal), false, "own address");
+  assert.equal(addressAllowed("10.1.0.9", internal), true, "an explicit internal grant keeps the S §6.5 private rules");
+});
+
+test("an invalid interface inventory closes access", () => {
+  const bad: AddressRules = { ...PUBLIC, interfaces: () => ({ en0: [{ address: "93.184.215.14", cidr: null, netmask: "", family: "IPv4", mac: "", internal: false }] }) };
+  assert.throws(() => addressAllowed("1.1.1.1", bad));
+  assert.equal(eligible("1.1.1.1", bad), false);
+  const broken: AddressRules = { ...PUBLIC, interfaces: () => { throw new Error("no inventory"); } };
+  assert.equal(eligible("1.1.1.1", broken), false);
+});
+
+test("the resolver needs both families: answers or explicit no-data; NXDOMAIN, SERVFAIL or a timeout of either refuses", async () => {
+  const dns = await dnsStub((name, type) => {
+    if (name === "both.example") return { rcode: 0, addresses: ["192.0.2.7", "2001:db8::7"] };
+    if (name === "v4only.example") return { rcode: 0, addresses: type === "A" ? ["192.0.2.7"] : [] };
+    if (name === "servfail6.example") return type === "A" ? { rcode: 0, addresses: ["192.0.2.7"] } : { rcode: 2, addresses: [] };
+    if (name === "silent6.example") return type === "A" ? { rcode: 0, addresses: ["192.0.2.7"] } : "silent";
+    return { rcode: 3, addresses: [] };
+  });
+  try {
+    const resolve = resolverFor([dns.address], { timeoutMs: 200 });
+    assert.deepEqual((await resolve("both.example")).sort(), ["192.0.2.7", "2001:db8::7"]);
+    assert.deepEqual(await resolve("v4only.example"), ["192.0.2.7"], "AAAA no-data is an answer");
+    await assert.rejects(resolve("servfail6.example"), ResolveFailed);
+    await assert.rejects(resolve("silent6.example"), ResolveFailed, "a family that never answers fails the lookup");
+    await assert.rejects(resolve("missing.example"), ResolveFailed);
+    await assert.rejects(resolveChecked("servfail6.example", PUBLIC, resolve), (e: unknown) => e instanceof AddressRefused && e.reason === "no-address");
+  } finally {
+    dns.close();
+  }
+});
+
+test("independent DNS cancellation: an abort cancels both pending queries of that lookup only", async () => {
+  const dns = await dnsStub((name) => (name === "slow.example" ? "silent" : { rcode: 0, addresses: ["192.0.2.9"] }));
+  try {
+    const resolve = resolverFor([dns.address], { timeoutMs: 60_000 });
+    const controller = new AbortController();
+    const slow = resolve("slow.example", controller.signal);
+    const other = resolve("fast.example");
+    await new Promise((r) => setTimeout(r, 30));
+    const started = Date.now();
+    controller.abort(new Error("cut"));
+    await assert.rejects(slow, /cut/);
+    assert.ok(Date.now() - started < 1000, "cancelled at once, not after the query timeout");
+    assert.deepEqual(await other, ["192.0.2.9"], "a sibling lookup is unaffected");
+    await assert.rejects(resolveChecked("slow.example", PUBLIC, resolve, AbortSignal.abort(new Error("gone"))), /gone/);
+  } finally {
+    dns.close();
+  }
+});
+
+test("every address is rechecked right before its numeric dial", async () => {
+  // The client destroys its end at once: on Linux the reply then meets a reset, which is not what this test is about.
+  const server = net.createServer((s) => s.on("error", () => {}).end("hi"));
+  const port = await listen(server);
+  try {
+    let open = true;
+    const rules: AddressRules = { ...PUBLIC, allowLoopback: true, protectedCidrs: [] };
+    const closing: AddressRules = { ...rules, get protectedCidrs() { return open ? [] : ["127.0.0.0/8"]; } };
+    const socket = await dial("127.0.0.1", port, 1000, undefined, closing);
+    socket.destroy();
+    open = false;
+    await assert.rejects(dial("127.0.0.1", port, 1000, undefined, closing), (e: unknown) => e instanceof AddressRefused);
+    const req = checkedRequest(new URL(`http://x.example:${port}/`), { method: "GET", headers: {}, address: "127.0.0.1", internal: true, rules: closing });
+    const [error] = await once(req, "error");
+    assert.ok(error instanceof AddressRefused);
+  } finally {
+    server.close();
+  }
+});
+
+test("EligibilityWatch polls only while something is watched and reports each lost address once", () => {
+  let tick: (() => void) | null = null;
+  let cleared = 0;
+  const timers = { setInterval: ((fn: () => void) => ((tick = fn), 1)) as unknown as typeof setInterval, clearInterval: (() => void cleared++) as typeof clearInterval };
+  let attached = ["93.184.215.14/32"];
+  const rules: AddressRules = { ...PUBLIC, interfaces: () => inventory(attached)() };
+  const watch = new EligibilityWatch(1000, timers);
+  const lost: string[] = [];
+  watch.watch("93.184.216.1", rules, () => lost.push("a"));
+  const stop = watch.watch("93.184.217.1", rules, () => lost.push("b"));
+  tick!();
+  assert.deepEqual(lost, []);
+  attached = ["93.184.216.1/24"]; // the interface moved onto a's prefix
+  tick!();
+  assert.deepEqual(lost, ["a"]);
+  tick!();
+  assert.deepEqual(lost, ["a"], "once");
+  stop();
+  assert.equal(watch.size, 0);
+  assert.equal(cleared, 1, "no timer while nothing is watched");
 });

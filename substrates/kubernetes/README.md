@@ -302,7 +302,7 @@ variables. None has a default:
 | `--issuer`, `--issuer-prefix`, `--audience` | `BLACKSAND_ISSUER`, `BLACKSAND_ISSUER_PREFIX`, `BLACKSAND_AUDIENCE` | the runner's issuer at the gateway; every run and session ID starts with the prefix |
 | `--signing-key-file` | `BLACKSAND_SIGNING_KEY_FILE` | the issuer's Ed25519 private key, runner-only (mode 600, refused otherwise) |
 | `--control-bearer-file` | `BLACKSAND_CONTROL_BEARER_FILE` | the issuer's control bearer, runner-only (mode 600) |
-| `--control` | `BLACKSAND_CONTROL` | `pod`: the gateway Pod's own address, as the runner checks it, on the control port, TLS verified for the gateway's name (below); or `unix:/PATH` (a Mac's socket) |
+| `--control` | `BLACKSAND_CONTROL` | `pod`: the gateway Pod's own address, as the runner checks it, on the control port, TLS verified for the gateway's name (below); or `unix:/PATH`: plain HTTP on a Unix socket, for this package's test double only (the real gateway's control sockets are TLS, and a host's runs go through the local signer, which verifies it) |
 | `--trusted-roots` | `BLACKSAND_TRUSTED_ROOTS` | the installation CA: verifies the control endpoint for the gateway's name; given to every client |
 | `--gateway-name` | `BLACKSAND_GATEWAY_NAME` | the installation's fixed gateway name |
 | `--data-port`, `--connect-port`, `--control-port` | `BLACKSAND_DATA_PORT`, `BLACKSAND_CONNECT_PORT`, `BLACKSAND_CONTROL_PORT` | data and CONNECT must be the floor's 8080 and 3128; control outside both |

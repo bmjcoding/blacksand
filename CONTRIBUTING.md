@@ -45,6 +45,16 @@ fast-check, in `fuzz-*.ts` and `*-property.test.ts` files. They run a fixed seed
 tier and a fresh one in the deep tier. A failure prints the seed and the command that replays
 it ([scripts/fuzz.ts](scripts/fuzz.ts)).
 
+Some gateway tests bind real Unix sockets the way an installation does, with each shared socket's directory in its own group.
+They need the test user to belong to that many supplementary groups: one per egress listener plus the suspend and fetch
+sockets, 4 for today's tests. With fewer, those tests skip with "needs N supplementary groups (see CONTRIBUTING)". A Mac
+account is usually in enough groups already (`id -G`). On a fresh Linux user, add throwaway groups, then log in again so the
+new list applies:
+
+```sh
+for i in 1 2 3 4; do sudo groupadd "bstest$i"; sudo usermod -aG "bstest$i" "$USER"; done
+```
+
 To build the single executable for this machine, run `node scripts/build-sea.ts --node PATH`.
 Pass the official Node build from nodejs.org as PATH. The script checks it against the pinned
 SHA-256 hash before writing `dist/blacksand`.
