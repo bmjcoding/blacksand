@@ -146,7 +146,7 @@ test("usage errors exit 2 and say what was wrong", async () => {
 
 test("help lists every command, and one command's usage when named", async () => {
   const all = await cli("--help");
-  for (const name of ["status", "plan", "verify", "t3", "merge", "push", "k8s"]) assert.match(all.out, new RegExp(`^  ${name} `, "m"));
+  for (const name of ["status", "plan", "verify", "t3", "merge", "push"]) assert.match(all.out, new RegExp(`^  ${name} `, "m"));
   assert.match((await cli("help", "verify")).out, /^usage: blacksand verify \[--json\]/);
   assert.match((await cli("plan", "--help")).out, /^usage: blacksand plan/);
   assert.match((await cli("merge", "--help")).out, /^usage: blacksand merge/);

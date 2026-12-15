@@ -33,7 +33,7 @@ checks() {
   node scripts/test.ts fast
 
   # One script per syntax check (bash -n reads only its first file), with the shell its shebang names.
-  local scripts="blacksand .githooks/pre-push tooling/blacksand-t3/install.sh tooling/blacksand-t3/scripts/*.sh substrates/kubernetes/images/agent-tools.sh substrates/kubernetes/sandbox/steps.sh ci/run ci/guest/*.sh ci/images/*.sh ci/cloud/*.sh"
+  local scripts="blacksand .githooks/pre-push tooling/blacksand-t3/install.sh tooling/blacksand-t3/scripts/*.sh ci/run ci/guest/*.sh ci/images/*.sh ci/cloud/*.sh"
   local script
   # shellcheck disable=SC2086 # the list above, one word per path
   for script in $scripts; do

@@ -1,7 +1,7 @@
 // Records without self-DoS (spec §8.2, §10 bullet 7): eight live streams beside a killed run that floods the gateway.
 //
-// Deep tier: real wall time, real fsync on this machine's disk, hundreds of requests. Run it on the target storage class (for the
-// cluster, the gateway Pod's PVC) to measure there; on a laptop it is development evidence only.
+// Deep tier: real wall time, real fsync on this machine's disk, hundreds of requests. Run it on the target disk (the Builder's)
+// to measure there; elsewhere it is development evidence only.
 // Protects: other runs complete while a killed run floods; the flood writes a bounded number of lines; the kill is durable; record
 // accepts stay within the policy's p95 target. Breaks if: refusals of a killed run each write a line, or a flood starves streams.
 

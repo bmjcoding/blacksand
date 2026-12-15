@@ -1,12 +1,12 @@
 // The S §9 step 2 capture harness end to end: the real gateway in-process, a loopback TLS vendor stub, a capture front, and the
-// exact launch profile each substrate adapter ships (`launchProfile(agentNamed(x))`) rendered and run, with an imitation client
+// exact launch profile each client ships (`launchProfile(clientNamed(x))`, src/profiles.ts) rendered and run, with an imitation client
 // binary on the tools PATH standing in for Claude Code, Codex, Grok Build, Muse Code or agy.
-// Protects: the adapters' real profiles run under capture (one renderer for sandbox and capture); evidence that passes only when
+// Protects: the clients' real profiles run under capture (one renderer for launch and capture); evidence that passes only when
 // every call is relayed with only approved headers, lists the dropped names, holds no header value or body text; a
 // `qualified.json` that validates when pasted into the signed policy with the route `on`; the internal credit fallback captured
 // as three linked attempts (two synthetic plan limits, then the key without the OAuth beta); and the owner check captured as one
 // admin press, one GET and no follow-up.
-// Breaks if: an adapter emits a placeholder the capture can't render, the harness writes or prints a value, the gateway calls
+// Breaks if: a profile emits a placeholder the capture can't render, the harness writes or prints a value, the gateway calls
 // the vendor before the client runs, a call causes the wrong number of vendor requests, the contract hash is taken from the
 // stub-port copy, a failing capture still emits a record, or a null-path route can't be captured at all.
 
@@ -18,7 +18,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { agentNamed, launchProfile } from "../../../substrates/kubernetes/src/agents.ts";
+import { clientNamed, launchProfile } from "../src/profiles.ts";
 import { validatePolicy } from "../src/policy.ts";
 import { checkEvidence } from "../src/qualify.ts";
 import { IMAGE, LOAD, examplePolicy, type RawPolicy } from "./fixture.ts";
@@ -133,7 +133,7 @@ async function runCapture(policy: RawPolicy, route: string, agent: string | null
     const calls = path.join(dir, "calls.json");
     const profileArgs: string[] = [];
     if (agent) {
-      const a = agentNamed(agent);
+      const a = clientNamed(agent);
       const clientFile = path.join(dir, "client.mjs");
       fs.writeFileSync(clientFile, client(agent, o.ua ?? (agent === "claude" ? CLAUDE_UA : QUALIFIED_UA), calls, o.sideFirst ?? false));
       fs.mkdirSync(path.join(dir, "tools", "bin"), { recursive: true });

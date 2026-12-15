@@ -18,16 +18,16 @@ image, the launch profile or the route's contract needs a new qualification.
 - The pinned client binary and its version, and a tools directory whose `bin/` holds it under the adapter's binary name (`claude`,
   `codex`, `grok`, `muse`, `agy`), as the client image mounts it in the sandbox.
 - The gateway image digest (`sha256:<64 hex>`).
-- The launch profile: the substrate adapter's own, written as JSON. Do not write one by hand; the sandbox launches exactly this
+- The launch profile: the client's own (`src/profiles.ts`), written as JSON. Do not write one by hand; a launch uses exactly this
   template, rendered by the same function the capture uses (`renderTemplate` in `src/qualify.ts`):
 
   ```sh
-  node --input-type=module -e 'import { agentNamed, launchProfile } from "./substrates/kubernetes/src/agents.ts";
-    process.stdout.write(JSON.stringify(launchProfile(agentNamed("claude"))))' > claude-profile.json
+  node --input-type=module -e 'import { clientNamed, launchProfile } from "./services/gateway/src/profiles.ts";
+    process.stdout.write(JSON.stringify(launchProfile(clientNamed("claude"))))' > claude-profile.json
   ```
 
-  Its hash is `qualified.profileSha256`, and the runner records the same hash for every run of that adapter. A change to the
-  adapter's script, files or environment changes the hash and needs a new qualification.
+  Its hash is `qualified.profileSha256`. A change to the client's script, files or environment changes the hash and needs a new
+  qualification.
 - A dedicated grant for the provider, or the grant's other home stopped for the duration.
 - For the capture: a stub CA certificate, and a server certificate and key it signs whose names include the route's vendor host
   (for example `api.anthropic.com`) and `127.0.0.1`. Make them yourself and keep them out of every trust store but the capture's.

@@ -264,7 +264,7 @@ test("N3-3 initState is stamped by the test clock, so opens after it are never b
   state.records.close();
 });
 
-// K3S-F2: a Pod's fsGroup sets the setgid bit on directories it owns (state dir 2770 on the k3s run before OnRootMismatch).
+// K3S-F2: a setgid parent (Linux shared directories; a Kubernetes fsGroup in the k3s run) sets the setgid bit on the state dir.
 // The mode check reads the permission bits only, so setgid on its own is tolerated; group access is still refused.
 // Breaks if: setgid alone stops the gateway, or the check is loosened to allow group or other access.
 test("K3S-F2 the state directory tolerates the setgid bit alone, never group access", { skip: process.platform === "win32" }, () => {

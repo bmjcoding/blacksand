@@ -1,4 +1,4 @@
-// The run's control client (addendum v2 §5), shared by the Kubernetes runner and the signer: TLS on a Unix socket verified for the
+// The run's control client (addendum v2 §5), the signer's: TLS on a Unix socket verified for the
 // gateway's name, increasing issuance, byte-identical retry of an uncertain PUT, the full ACK with both pins on every admission and
 // renewal, and one renewal timer every 240 s. Real sockets; time is a test clock plus mock timers.
 

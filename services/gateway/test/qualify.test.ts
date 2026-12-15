@@ -13,7 +13,7 @@ import {
   bodyFieldChanges, capturePasses, checkEvidence, compareHeaders, evidenceMarkdown, ownerPressCall, profileSha256, qualifiedRecord, renderProfile, renderTemplate,
   type AttemptEvidence, type CallEvidence,
 } from "../src/qualify.ts";
-import { AGENTS } from "../../../substrates/kubernetes/src/agents.ts";
+import { CLIENTS } from "../src/profiles.ts";
 import { IMAGE, type RawPolicy, signer, testPolicy } from "./fixture.ts";
 import { grantPolicyJson } from "./stub-vendor.ts";
 
@@ -252,12 +252,12 @@ test("a launch profile hashes canonically and refuses one that holds a secret", 
 // Protects (round 2 item 25): the Antigravity qualification fixture routes live under the base the agy adapter actually calls
 // (CLOUD_CODE_URL), so a capture exercises the real client paths. Breaks if: the fixture or the adapter moves one of them.
 test("the agy fixture routes sit under the adapter's Cloud Code, AICode and userinfo bases", () => {
-  const base = /CLOUD_CODE_URL="\$BLACKSAND_GATEWAY_URL(\/[^"]+)"/.exec(AGENTS.agy.script)?.[1];
+  const base = /CLOUD_CODE_URL="\$BLACKSAND_GATEWAY_URL(\/[^"]+)"/.exec(CLIENTS.agy.script)?.[1];
   assert.equal(base, "/antigravity/cloudcode");
   const p: RawPolicy = JSON.parse(JSON.stringify({ network: { destinations: [] }, providers: { anthropic: { credentials: [], routes: {} } } }));
   grantPolicyJson(p);
-  const userinfo = /USER_INFO_OVERRIDE_URL="\$BLACKSAND_GATEWAY_URL(\/[^"]+)"/.exec(AGENTS.agy.script)?.[1];
-  const aicode = /AICODE_ENDPOINT_URL="\$BLACKSAND_GATEWAY_URL(\/[^"]+)"/.exec(AGENTS.agy.script)?.[1];
+  const userinfo = /USER_INFO_OVERRIDE_URL="\$BLACKSAND_GATEWAY_URL(\/[^"]+)"/.exec(CLIENTS.agy.script)?.[1];
+  const aicode = /AICODE_ENDPOINT_URL="\$BLACKSAND_GATEWAY_URL(\/[^"]+)"/.exec(CLIENTS.agy.script)?.[1];
   assert.equal(aicode, "/antigravity/aicode");
   // Cloud Code calls sit under the Cloud Code base, AICode's under its base; agy's userinfo call is its override URL itself.
   for (const route of Object.values(p.providers.antigravity.routes) as { path: string }[]) assert.ok(route.path.startsWith(`${base}/`) || route.path.startsWith(`${aicode}/`) || route.path === userinfo, route.path);

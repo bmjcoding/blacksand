@@ -24,8 +24,8 @@
 //    issuer and fresh management bearers, only the scenario's routes and their logins, no MCP, tools, hooks or intranet, and the
 //    routes' URLs pointed at the stub's port. Its vendor host resolves to 127.0.0.1 and only the stub CA is trusted. Synthetic
 //    logins are imported and activated through the admin API, and one run is admitted with a PUT on control.
-// 4. The client is the launch profile (the substrate adapter's `launchProfile(agentNamed(<name>))`, as JSON), rendered with
-//    qualify.ts renderTemplate, the same renderer the adapters' sandbox launch uses: its files go into an inputs directory, and
+// 4. The client is the launch profile (src/profiles.ts `launchProfile(clientNamed(<name>))`, as JSON), rendered with
+//    qualify.ts renderTemplate, the same renderer a launch uses: its files go into an inputs directory, and
 //    `sh <inputs>/agent.sh` runs in an empty workspace with the prompt on stdin, the rendered env, and PATH. The client binary
 //    is `<--tools>/bin/<binary>`, as the client image mounts it. Its output is discarded.
 // 5. `evidence.md` and, when the capture passes, `qualified.json` (the record to paste into the signed policy; the route stays

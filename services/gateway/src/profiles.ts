@@ -1,41 +1,16 @@
-// Agent adapters: what runs in the sandbox for `--agent NAME`. Each renders a
-// fixed agent.sh; the prompt arrives on stdin (or as the read-only inputs
-// file) and the model in BLACKSAND_MODEL, so nothing the caller types is ever
-// spliced into a command line. Each agent talks to its vendor's native API
-// through the gateway (spec §5): an HTTPS base on the gateway's fixed name,
-// with the run key as its credential. The gateway swaps in the owner's
-// grant, which never enters the sandbox. The command adapter runs a fixed
-// argv instead of an agent: each argument is a read-only input file, so none
-// of it is ever parsed by a shell either.
+// The five CLI launch profiles (moved from the retired Kubernetes substrate's agents.ts, 2026-12-14, templates unchanged so their
+// profile hashes are the same): how Claude Code, Codex, Grok Build, Muse Code and agy are started against the gateway. Each is a
+// template (qualify.ts PROFILE_VARS): `${BLACKSAND_…}` placeholders for what differs between launches and the owner's capture,
+// `$NAME` for what the shell reads at run time. `launchProfile(client)` is what qualification evidence names by its hash
+// (`profileSha256`): the same template hashes the same wherever it runs.
 //
-// The rule: agents run with full access inside the sandbox; the sandbox is
-// the boundary. No inner sandbox, no approval prompts, no harness permission
-// modes: the Pod (gVisor, the node's egress floor, non-root, no
-// service-account token, no provider key) is what holds the agent, and
-// test/full-access.test.ts checks both halves for every adapter. What is
-// switched off is the vendor-run side: provider web search and fetch,
-// updaters, telemetry, feedback and remote discovery, which the gateway
-// refuses anyway.
-//
-// Every client setting below is a candidate contract until the owner's
-// qualification (spec §9) passes for that client. An adapter not yet proven
-// compatible (`qualified: false`) is refused unless the run explicitly
-// enables it, and the record names it.
+// The rule: a client runs with full access where it is launched; the VM is the boundary. No inner sandbox, no approval prompts,
+// no harness permission modes. What is switched off is the vendor-run side: provider web search and fetch, updaters, telemetry,
+// feedback and remote discovery, which the gateway refuses anyway. Every client setting is a candidate contract until the owner's
+// qualification (spec §9) passes for that client; `qualified: false` marks one not yet proven.
 
-import { renderProfile, renderTemplate, type LaunchProfile, type ProfileVar } from "../../../services/gateway/src/qualify.ts";
-import { HOME_MOUNT, TOOLS_MOUNT } from "./manifests.ts";
-import { assertModel } from "./policy.ts";
+import type { LaunchProfile } from "./qualify.ts";
 
-/** The sandbox's read-only inputs: agent.sh, the adapter's files, the prompt and the installation CA. */
-const INPUTS = "/run/blacksand/inputs";
-/** Where the installation CA is, inside the sandbox: one of the run's read-only inputs. */
-export const GATEWAY_CA = `${INPUTS}/gateway-ca.pem`;
-/** The placeholders that are fixed in every sandbox: its mounts. */
-const SANDBOX: Readonly<Partial<Record<ProfileVar, string>>> = { BLACKSAND_INPUTS: INPUTS, BLACKSAND_TOOLS: TOOLS_MOUNT, BLACKSAND_HOME: HOME_MOUNT, BLACKSAND_CA_FILE: GATEWAY_CA };
-
-// Every adapter is written once, as a template (see qualify.ts PROFILE_VARS): `${BLACKSAND_…}` placeholders for what differs
-// between a sandbox and the owner's capture, `$NAME` for what the shell reads at run time. Its sandbox script, files and
-// environment are that template rendered with the sandbox's values, and its launch profile is the template itself.
 const TOOLS_PATH = 'export PATH="${BLACKSAND_TOOLS}/bin:$PATH"';
 /**
  * Clients that replace their roots (OpenSSL, rustls with a file) get the system's bundle plus the installation CA, so the
@@ -46,59 +21,32 @@ const TRUST = [
   'export SSL_CERT_FILE="$HOME/.blacksand/roots.pem" GIT_PROXY_SSL_CAINFO="$BLACKSAND_GATEWAY_CA"',
 ].join("\n");
 
-export type AgentName = "fake" | "claude" | "codex" | "grok" | "muse" | "agy" | "command";
-/** The provider whose subscription an agent's calls bill to (its grant's billing class). */
+/** The provider whose subscription a client's calls bill to (its grant's billing class). */
 export type Provider = "anthropic" | "openai" | "grok" | "meta" | "antigravity";
+export type ClientName = "claude" | "codex" | "grok" | "muse" | "agy";
 
-export interface AgentContext {
-  /** `https://<gateway name>:<data port>`: the name hostAliases maps to the checked Pod IP. */
-  base: string;
-}
-
-export interface Agent {
-  name: AgentName;
-  /** Whose subscription its model calls use; null: none of its own (the command adapter, which takes the caller's billing). */
-  provider: Provider | null;
-  /** Proven compatible by the owner's qualification. False: refused unless the run explicitly enables it. */
+export interface Client {
+  name: ClientName;
+  provider: Provider;
+  /** Proven compatible by the owner's qualification. */
   qualified: boolean;
-  /** agent.sh, run in the repository with the prompt on stdin (the command adapter: in /workspace, stdin empty). */
-  script: string;
-  /** Extra input files, by name. */
-  files(ctx: AgentContext): Record<string, string>;
-  /** What `script` and `files` are rendered from (with the sandbox's values): the launch profile's files. */
-  template: { script: string; files: Readonly<Record<string, string>> };
-  /** What the agent's binary must be called on the image's PATH, for the docs and the preflight. */
+  /** What the client's binary is called on the tools PATH. */
   binary: string;
-  /** How the agent's harness is set to run (full access, no approvals, its effort), as the script and config render it. Recorded in the run record. */
+  /** How the client's harness is set to run (full access, no approvals, its effort), as the script and config render it. */
   settings: Readonly<Record<string, string>>;
   /** The model when the caller names none. */
   defaultModel?: string;
+  /** agent.sh, the entry point (a template). */
+  script: string;
+  /** Extra files the script reads from ${BLACKSAND_INPUTS}, by name (templates). */
+  files: Readonly<Record<string, string>>;
 }
 
-type AdapterTemplate = Omit<Agent, "script" | "files" | "template"> & { script: string; files?: Record<string, string> };
-
-/** An adapter from its template: the sandbox script and files are the template rendered with the sandbox's values. */
-function adapter({ script, files = {}, ...rest }: AdapterTemplate): Agent {
-  return {
-    ...rest,
-    template: { script, files },
-    script: renderTemplate(script, SANDBOX),
-    files: (ctx) => Object.fromEntries(Object.entries(files).map(([name, text]) => [name, renderTemplate(text, { ...SANDBOX, BLACKSAND_BASE_URL: ctx.base })])),
-  };
-}
-
-const fake = adapter({
-  name: "fake",
-  provider: "anthropic",
-  qualified: true,
-  binary: "node",
-  script: "exec node ${BLACKSAND_INPUTS}/fake-agent.ts\n", // fake-agent.ts is added by the runner, from sandbox/
-  settings: {}, // no harness: nothing to switch off
-});
+const adapter = (c: Omit<Client, "files"> & { files?: Record<string, string> }): Client => ({ ...c, files: c.files ?? {} });
 
 // Claude Code in print mode on its native Messages route, with the run key as
 // its OAuth token: no API key, no auth token, no apiKeyHelper (its config
-// directory is new and empty). Permissions are bypassed: the sandbox is the
+// directory is new and empty). Permissions are bypassed: the VM is the
 // boundary. WebSearch and WebFetch are removed: they run on the vendor's side,
 // outside the run's grants. Effort is CLAUDE_CODE_EFFORT_LEVEL, which takes
 // precedence over --effort and holds for its sub-agents too.
@@ -130,9 +78,7 @@ const claude = adapter({
 // catalog: Codex asks the gateway for its models, which relays the vendor's own
 // list cut to the run's grant (a local catalog would replace Codex's own
 // instructions with ours). Codex's own sandbox is off (danger-full-access) and
-// it never asks for approval: the Pod is the boundary. Its Linux sandbox
-// (bubblewrap) would need user namespaces, which a gVisor Pod doesn't grant,
-// and granting them would loosen the Pod. All of it is in config.toml, none in
+// it never asks for approval: the VM is the boundary. All of it is in config.toml, none in
 // flags. Its update checks, feedback, analytics and web search are off.
 const CODEX = { sandbox_mode: "danger-full-access", approval_policy: "never", model_reasoning_effort: "medium" } as const;
 const CODEX_HOME = "${BLACKSAND_HOME}/.codex";
@@ -247,8 +193,8 @@ const muse = adapter({
 // placeholder token file whose access token is the run key and whose expiry
 // is the run's deadline (so it never refreshes on its own; its refresh host
 // is refused anyway), file token storage, no updater, no browser, and its
-// three endpoint overrides on the gateway, one base each under the data port
-// (the floor admits no other port), with the installation CA.
+// three endpoint overrides on the gateway, one base each under the data URL,
+// with the installation CA.
 const agy = adapter({
   name: "agy",
   provider: "antigravity",
@@ -268,54 +214,15 @@ const agy = adapter({
   ].join("\n"),
 });
 
-// A fixed command, no agent and no prompt: for a caller that stages its own
-// program as frozen inputs (mounted read-only at /workspace/inputs) and wants
-// back the files it writes under /workspace. The runner writes argc and one
-// file per argument (argv.0, argv.1, …); this script reads each back whole and
-// execs the list, so an argument is only ever data: no eval, no splitting, no
-// globbing. The trailing x keeps trailing newlines, which $(…) would strip.
-const command = adapter({
-  name: "command",
-  provider: null,
-  qualified: true,
-  binary: "sh",
-  settings: {}, // no harness: nothing to switch off
-  script: [
-    "set -eu",
-    "n=$(cat ${BLACKSAND_INPUTS}/argc)",
-    "set --",
-    "i=0",
-    'while [ "$i" -lt "$n" ]; do',
-    '  arg=$(cat "${BLACKSAND_INPUTS}/argv.$i"; printf x)',
-    '  set -- "$@" "${arg%x}"',
-    "  i=$((i + 1))",
-    "done",
-    'exec "$@"',
-    "",
-  ].join("\n"), // argc and argv.N are added by the runner, from the run's argv
-});
+export const CLIENTS: Record<ClientName, Client> = { claude, codex, grok, muse, agy };
 
-export const AGENTS: Record<AgentName, Agent> = { fake, claude, codex, grok, muse, agy, command };
-
-export function agentNamed(name: string): Agent {
-  const agent = AGENTS[name as AgentName];
-  if (!agent || !Object.hasOwn(AGENTS, name)) throw new Error(`unknown agent ${JSON.stringify(name)}: one of ${Object.keys(AGENTS).join(", ")}`);
-  return agent;
+export function clientNamed(name: string): Client {
+  const client = CLIENTS[name as ClientName];
+  if (!client || !Object.hasOwn(CLIENTS, name)) throw new Error(`unknown client ${JSON.stringify(name)}: one of ${Object.keys(CLIENTS).join(", ")}`);
+  return client;
 }
 
-/** Where the sandbox reaches the gateway, by name and checked address. */
-export interface GatewayAddress {
-  name: string;
-  ip: string;
-  dataPort: number;
-  connectPort: number;
-}
-
-export const gatewayBase = (g: GatewayAddress) => `https://${g.name}:${g.dataPort}`;
-/** Where an agent calls intranet endpoints as the user: `$BLACKSAND_INTRANET_URL/<endpoint>/<path>`, the run key as its Bearer. */
-export const intranetUrl = (g: GatewayAddress) => `${gatewayBase(g)}/intranet`;
-
-/** The environment every agent gets, as a template; BLACKSAND_MODEL only when a model is granted. */
+/** The environment every client gets, as a template; BLACKSAND_MODEL only when a model is granted (always, for these five). */
 function envTemplate(withModel: boolean): Record<string, string> {
   return {
     HOME: "${BLACKSAND_HOME}",
@@ -338,31 +245,7 @@ function envTemplate(withModel: boolean): Record<string, string> {
   };
 }
 
-/**
- * The environment every agent gets: the run key, the gateway's HTTPS base and its CONNECT proxy (by name, so clients verify
- * the certificate; hostAliases maps the name to the checked IP), the installation CA, a HOME of its own, a git identity.
- * `extra` (the run's intranet and test settings) is outside the launch profile.
- */
-export function agentEnv(g: GatewayAddress, model: string | null, runKey: string, deadlineIso: string, extra: Record<string, string> = {}): Record<string, string> {
-  const vars: Partial<Record<ProfileVar, string>> = {
-    ...SANDBOX,
-    BLACKSAND_RUN_KEY: runKey,
-    BLACKSAND_BASE_URL: gatewayBase(g),
-    BLACKSAND_PROXY_URL: `https://run:${runKey}@${g.name}:${g.connectPort}`,
-    BLACKSAND_NO_PROXY: `${g.name},${g.ip}`,
-    BLACKSAND_GATEWAY_NAME: g.name,
-    BLACKSAND_DEADLINE: deadlineIso,
-    ...(model !== null ? { BLACKSAND_MODEL: assertModel(model) } : {}),
-  };
-  return { ...renderProfile({ env: envTemplate(model !== null), files: {} }, vars).env, ...extra };
-}
-
-/**
- * An adapter's launch profile: its environment and input files as templates, `agent.sh` the entry point. agentEnv, `script`
- * and `files` are this rendered with the sandbox's values; the capture harness renders it with its own (one renderer,
- * qualify.ts renderTemplate), so what is qualified is what is launched. Its hash (the gateway's profileSha256) is what
- * qualification evidence names: the same template hashes the same wherever and whenever it runs.
- */
-export function launchProfile(agent: Agent): LaunchProfile {
-  return { env: envTemplate(agent.provider !== null), files: { "agent.sh": agent.template.script, ...agent.template.files } };
+/** A client's launch profile: its environment and files as templates, `agent.sh` the entry point. */
+export function launchProfile(client: Client): LaunchProfile {
+  return { env: envTemplate(true), files: { "agent.sh": client.script, ...client.files } };
 }

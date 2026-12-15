@@ -7,9 +7,8 @@ Issues and pull requests are welcome. Follow the private reporting process in
 
 | Path | What it is |
 |---|---|
-| `cli/`, `blacksand` | The `blacksand` (and `bs`) CLI commands (`status`, `plan`, `verify`, `t3`, `merge`, `push`, `k8s`) |
+| `cli/`, `blacksand` | The `blacksand` (and `bs`) CLI commands (`status`, `plan`, `verify`, `t3`, `merge`, `push`) |
 | `src/` | Shared core runtime, platform discovery, and commit trust checks (`src/trust/`) |
-| `substrates/kubernetes/` | The Kubernetes sandbox: runner, gateway manifests, the finite service proxy and the EKS Terraform modules |
 | `services/gateway/` | The gateway: the one service between sandboxes and vendors, tools and intranet, holding the owner's logins, with its signed policy, records, journal and Kill Switch |
 | `tooling/blacksand-t3/` | blacksand-t3: builds T3 Code from upstream source with its calls home removed |
 | `ci/` | Owned CI: the job table (`ci/jobs.json`), job runner (`ci/run`), launcher, guests and images |
@@ -62,9 +61,7 @@ SHA-256 hash before writing `dist/blacksand`.
 Changes under `tooling/blacksand-t3/bin/` or `tooling/blacksand-t3/lib/` also need a full
 build: run `./blacksand t3 upgrade` (or `./blacksand t3 check --build`) on a Mac with the
 build account, or `ci/run build` in an isolated CI guest.
-[Testing](tooling/blacksand-t3/docs/security/testing.md) describes the suite. Changes to the
-Kubernetes sandbox also need its deep tests on a real cluster:
-`substrates/kubernetes/test/journey.deep.test.ts` lists the environment it needs.
+[Testing](tooling/blacksand-t3/docs/security/testing.md) describes the suite.
 
 ## Commits and sign-off
 
@@ -142,10 +139,6 @@ the change.
 | `package.json`, `package-lock.json`, `.npmrc` | the dev dependencies (TypeScript, Node's types, fast-check and esbuild), pinned with integrity hashes |
 | `services/gateway/src/policy.ts`, `providers.ts`, `wire.ts`, `guard.ts`, `transport.ts`, `connect.ts` | what a sandbox may reach through the gateway, which vendor operations and request fields pass, and what a reply may carry |
 | `services/gateway/src/grants.ts`, `runs.ts`, `records.ts`, `journal.ts` | how logins are held and refreshed, who may spend a run, and what is recorded and kept |
-| `substrates/kubernetes/sandbox/proxy.ts` | what a service principal's finite proxy may reach |
-| `substrates/kubernetes/src/node.ts` | the node egress floor |
-| `substrates/kubernetes/src/manifests.ts` | the sandbox Pod's lockdown |
-| `substrates/kubernetes/images/agent-tools.sh` | the pinned agent binaries |
 | `tooling/blacksand-t3/lib/rules.mjs`, `tooling/blacksand-t3/lib/features.mjs` | what is stripped and replaced, and which rules may be left out |
 | `tooling/blacksand-t3/lib/overrides.json`, `tooling/blacksand-t3/lib/known-resolutions.txt` | security overrides, and non-registry dependency sources |
 | `tooling/blacksand-t3/lib/pnpm.mjs` | the pinned pnpm and its digests |

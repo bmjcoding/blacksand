@@ -23,8 +23,6 @@ Everything in this repository is in scope:
 
 - the `blacksand` CLI, core library, and commit trust checks (`cli/`, `src/`, `.allowed_signers`);
 - the agent gateway (`services/gateway/`);
-- the Kubernetes sandbox, including its proxy, manifests, node egress floor, and run records
-  (`substrates/kubernetes/`);
 - blacksand-t3:
   - the strip rules and the files they inject (`tooling/blacksand-t3/lib/rules.mjs`,
     `tooling/blacksand-t3/lib/files/`);
@@ -52,20 +50,17 @@ Out of scope:
 
 - T3 Code itself, when blacksand-t3's changes didn't cause the issue. Report it to
   [pingdotgg/t3code](https://github.com/pingdotgg/t3code).
-- Third-party software: agent-sandbox, gVisor, Kubernetes, the agent CLIs, Tailscale,
+- Third-party software: the agent CLIs, Tailscale,
   macOS, Homebrew, npm packages and the rest. Report it to that project.
 - The limits each component documents. For T3, that's the non-goals and accepted limits
   in its [threat model](tooling/blacksand-t3/docs/security/threat-model.md#non-goals), such as
   network enforcement at runtime, root or the admin account on a host, and power loss
-  in the documented windows. For the Kubernetes sandbox, it's the list under
-  [What it protects against](substrates/kubernetes/README.md#what-it-protects-against)
-  that starts "It doesn't protect against".
+  in the documented windows.
 
 ## What to include
 
 - the commit (`git rev-parse HEAD`), macOS or Linux version, and CPU;
 - for T3, the role (`ui`, `host` or `both`) and the setup steps that matter;
-- for the Kubernetes sandbox, the k3s or EKS version and the gVisor version;
 - the account, network, or key an attacker needs;
 - steps to reproduce and what you expected to happen;
 - logs with secrets, hostnames, usernames, and home paths removed.
@@ -102,7 +97,6 @@ Machines ignore those tags. Machines running blacksand-t3 follow `main` through
 
 - [Threat model](docs/security/threat-model.md) for Blacksand
 - [Threat model](tooling/blacksand-t3/docs/security/threat-model.md) for blacksand-t3
-- [What the Kubernetes sandbox protects against](substrates/kubernetes/README.md#what-it-protects-against)
 - [Privacy](tooling/blacksand-t3/docs/security/privacy.md)
 - [Supply chain](tooling/blacksand-t3/docs/security/supply-chain.md)
 - [Keys and incidents](tooling/blacksand-t3/docs/security/keys-and-incidents.md)
