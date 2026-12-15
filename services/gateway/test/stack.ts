@@ -104,13 +104,14 @@ export interface Stack {
   /** Admit a run and return its key and id. */
   admit(grants?: Partial<RunGrants>): Promise<{ runId: string; sessionId: string; runKey: string }>;
   /** POST a Messages request on the data plane; resolves with status, headers and the whole body. */
-  messages(runKey: string, o?: { body?: unknown; headers?: Record<string, string> }): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>;
+  messages(runKey: string, o?: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal }): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>;
   close(): Promise<void>;
 }
 
-const call = (port: number | string, method: string, path: string, headers: Record<string, string>, body?: string): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+const call = (port: number | string, method: string, path: string, headers: Record<string, string>, body?: string, signal?: AbortSignal): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
   new Promise((resolve, reject) => {
-    const req = http.request({ ...(typeof port === "string" ? { socketPath: port } : { host: "127.0.0.1", port }), method, path, headers: { ...headers, ...(body === undefined ? {} : { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }) } }, (res) => {
+    // An aborted `signal` destroys the request: the promise settles (rejects) instead of waiting for an answer.
+    const req = http.request({ ...(typeof port === "string" ? { socketPath: port } : { host: "127.0.0.1", port }), ...(signal ? { signal } : {}), method, path, headers: { ...headers, ...(body === undefined ? {} : { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }) } }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (c: Buffer) => chunks.push(c));
       res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
@@ -205,7 +206,7 @@ async function build(v: Vendor, o: StackOptions): Promise<Stack> {
     },
     messages: (runKey, m = {}) =>
       call(data, "POST", "/anthropic/v1/messages?beta=true", { authorization: `Bearer ${runKey}`, "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20", "user-agent": UA, ...m.headers },
-        JSON.stringify(m.body ?? { model: "demo-model", max_tokens: 100, stream: true, messages: [{ role: "user", content: "hi" }] })),
+        JSON.stringify(m.body ?? { model: "demo-model", max_tokens: 100, stream: true, messages: [{ role: "user", content: "hi" }] }), m.signal),
     async close() {
       await gateway.close();
       await v.close();

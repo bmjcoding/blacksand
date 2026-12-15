@@ -922,3 +922,50 @@ ${RESOLVED}`, { cwd: dir });
   assert.deepEqual(result.stdout.trim().split("\n"), [`SHELL=${want} v26.15.0`, `CHILD=${want} v26.15.0`]);
   assert.doesNotMatch(result.stderr, /brew install/, "nothing installed: the Node 26 on PATH was kept");
 });
+
+// Protects (round 3 Astra F3): on macOS the final Git check runs on the PATH the rest of the install uses, after the selected
+// Node's directory is put first. Breaks if: a Node 26 directory that also holds Git 2.54 ends up supplying Git while
+// mac_setup reports success, because Git was checked before select_node moved that directory ahead of Homebrew's Git 2.56.
+test("F3 on macOS a Node 26 directory holding Git 2.54 can't supply Git: mac_setup stops on the PATH it leaves", () => {
+  const dir = tmp();
+  const node26 = fakeNodeDir(dir, "26.15.0");
+  fs.writeFileSync(path.join(node26, "git"), '#!/bin/sh\necho "git version 2.54.0"\n', { mode: 0o755 });
+  const brew = path.join(dir, "homebrew");
+  fs.mkdirSync(path.join(brew, "bin"), { recursive: true });
+  fs.copyFileSync(path.join(fakeNodeDir(dir, "27.0.0"), "node"), path.join(brew, "bin", "node"));
+  fs.writeFileSync(path.join(brew, "bin", "git"), '#!/bin/sh\necho "git version 2.56.0"\n', { mode: 0o755 });
+  const result = bash(`
+uname() { echo Darwin; }
+xcode-select() { return 0; }
+brew() { case "$1" in --prefix) echo ${JSON.stringify(brew)} ;; list) return 0 ;; *) echo "brew $*" >&2 ;; esac; }
+cargo() { :; }
+op() { :; }
+PATH=${JSON.stringify(`${node26}:/usr/bin:/bin`)}
+mac_setup >/dev/null
+echo "MAC_SETUP_OK"
+git_problem && echo "GIT_OK"`, { cwd: dir });
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.doesNotMatch(result.stdout, /MAC_SETUP_OK/, "mac_setup doesn't finish with Git 2.54 first on PATH");
+  assert.match(result.stderr, new RegExp(`git 2\\.54\\.0 is too old: .* \\(git on PATH: ${node26.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/git\\)`));
+});
+
+// Protects (round 3 Neon F2): a rerun with an older Node in ~/.local/bin and Node 26 already in $NODE_HOME uses that Node 26
+// and downloads nothing. Breaks if: linux_node calls install_node again on every rerun, or selects another Node.
+test("F2 on Linux a rerun selects the Node 26 already in $NODE_HOME, ahead of an older ~/.local/bin node, without downloading", () => {
+  const home = tmp();
+  const nodeHome = path.join(home, "node-home");
+  fs.mkdirSync(path.join(nodeHome, "bin"), { recursive: true });
+  fs.copyFileSync(path.join(fakeNodeDir(home, "26.15.0"), "node"), path.join(nodeHome, "bin", "node"));
+  fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+  fs.copyFileSync(path.join(fakeNodeDir(home, "24.22.2"), "node"), path.join(home, ".local", "bin", "node"));
+  const result = bash(`
+export HOME=${JSON.stringify(home)} NODE_HOME=${JSON.stringify(nodeHome)}
+install_node() { echo CALLED_INSTALL_NODE; }
+curl() { echo CALLED_CURL; return 1; }
+PATH=/usr/bin:/bin
+linux_node
+${RESOLVED}`, { cwd: home });
+  assert.equal(result.status, 0, result.stderr);
+  const want = `${nodeHome}/bin/node`;
+  assert.deepEqual(result.stdout.trim().split("\n"), [`SHELL=${want} v26.15.0`, `CHILD=${want} v26.15.0`], "no download, the $NODE_HOME Node selected");
+});
