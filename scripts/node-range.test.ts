@@ -24,9 +24,23 @@ test("A4/A8 both packages' engines and the root lockfile allow Node 26 only, the
 // Protects (N5): the supply-chain page says which Node the Linux installer fetches and how it is checked. Breaks if: the page
 // names another release than install.sh pins, or still describes a moving "latest" download.
 test("N5 the supply-chain page names the Node release the Linux installer pins", () => {
-  const pinned = /^ {2}local version=(v26\.\d+\.\d+)$/m.exec(fs.readFileSync(path.join(ROOT, "tooling/blacksand-t3/install.sh"), "utf8"))?.[1];
+  const pinned = /^NODE_LINUX_VERSION=(v26\.\d+\.\d+)$/m.exec(fs.readFileSync(path.join(ROOT, "tooling/blacksand-t3/install.sh"), "utf8"))?.[1];
   assert.ok(pinned, "install.sh pins a Node 26 release");
   const row = fs.readFileSync(path.join(ROOT, "tooling/blacksand-t3/docs/security/supply-chain.md"), "utf8").split("\n").find((l) => l.startsWith("| Node on Linux |"));
   assert.ok(row?.includes(`| Node on Linux | ${pinned} from nodejs.org`), row);
   assert.doesNotMatch(row!, /latest|24\.x/);
+});
+
+// Protects (CI thread, round 2): the update inventory finds each Node pin on exactly one line, and the installer's Linux
+// fallback Node is a top-level constant, so another function's `local version=` line can't make its pattern ambiguous.
+// Breaks if: a ci/upstreams.json pattern matches no line or several, or the fallback pin is read from inside a function.
+test("CI-6 each Node pin pattern in ci/upstreams.json matches exactly one line; the Linux fallback Node is the top-level NODE_LINUX_VERSION", () => {
+  const { upstreams } = read("ci/upstreams.json") as { upstreams: { name: string; pin: { file: string; regex?: string } }[] };
+  for (const { name, pin } of upstreams) {
+    if (!name.startsWith("node-") || !pin.regex) continue;
+    const text = fs.readFileSync(path.join(ROOT, pin.file), "utf8");
+    assert.equal([...text.matchAll(new RegExp(pin.regex, "gm"))].length, 1, `${name}: ${pin.regex} in ${pin.file}`);
+  }
+  const fallback = upstreams.find((u) => u.name === "node-linux-fallback");
+  assert.equal(fallback?.pin.regex, "^NODE_LINUX_VERSION=(\\S+)$");
 });

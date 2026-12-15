@@ -588,3 +588,20 @@ test("VM-1 a refused control PUT leaves its first deny line per (iss, run, reaso
   }
   assert.equal(denies().filter((r) => r.run === run.runId).length, 1);
 });
+
+// Protects (R4): every refused control PUT is counted once in controlRefusals, the route's own refusals (ID parsing, body
+// decoding) included, and none of them writes a line. Breaks if: an empty or malformed body, or an invalid ID, goes uncounted,
+// or a refusal that reaches the registry is counted twice.
+test("R4 a control PUT refused at the route (invalid ID, empty or malformed body) is counted once in controlRefusals, writing nothing", async () => {
+  const p = keep(await startPaths({ mutate: fast }));
+  const runs = p.gateway.gw.runs;
+  const runId = `cli-${Math.floor(Date.now() / 1000) + 600}.${"ab".repeat(8)}`;
+  const head = p.gateway.gw.records.head.seq;
+  const put = async (target: string, body?: unknown) => (await p.control("cli", "PUT", target, body)).headers["x-blacksand-refusal"];
+  assert.equal(await put(`/control/v1/runs/${runId}`), "invalid_request", "empty body");
+  assert.equal(await put(`/control/v1/runs/${runId}`, "{not json"), "invalid_request", "malformed body");
+  assert.equal(await put("/control/v1/runs/not%20an%20id", {}), "invalid_id", "invalid ID");
+  assert.equal(await put(`/control/v1/runs/${runId}`, {}), "invalid_request", "a body the registry refuses");
+  assert.deepEqual(Object.fromEntries(runs.controlRefusals), { invalid_request: 3, invalid_id: 1 });
+  assert.equal(p.gateway.gw.records.head.seq, head, "no line for any of them");
+});

@@ -71,6 +71,10 @@ const key = (iss: string, runId: string): string => `${iss}\n${runId}`;
 /** How many runs the registry does not hold may have first control refusals tracked; past it, new ones are only counted. */
 const CONTROL_DENIALS_MAX = 10_000;
 const bump = (counts: Map<string, number>, reason: string, by = 1): void => void counts.set(reason, Math.min(Number.MAX_SAFE_INTEGER, (counts.get(reason) ?? 0) + by));
+/** Raise each reason's count to the recorded total (at least 1: a recorded reason was refused). */
+const mergeMax = (counts: Map<string, number>, totals: Record<string, unknown>): void => {
+  for (const [reason, n] of Object.entries(totals)) counts.set(reason, Math.max(counts.get(reason) ?? 0, Number.isSafeInteger(n) && (n as number) > 0 ? (n as number) : 1));
+};
 /** A suspended issuer's refusal, the same before and after a restart (addendum §3 step 3). */
 const suspended = (): Refusal => new Refusal(403, "issuer_suspended", "The issuer is suspended.");
 /** The one answer for a run key that resolves to nothing on this path: unknown and wrong-path keys are indistinguishable. */
@@ -285,6 +289,8 @@ export class RunRegistry {
    * first line (S §8.2).
    */
   readonly #unheldDenials = new Map<string, { deadline: number; reasons: Map<string, number> }>();
+  /** During `rebuild` only: the runs the records admit or close. */
+  readonly #replayHeld = new Set<string>();
   #timers = new Map<string, NodeJS.Timeout>();
 
   constructor(options: RunsOptions) {
@@ -457,6 +463,11 @@ export class RunRegistry {
     const nowMs = this.#o.now();
     let lastT = 0;
     const credentialOpen = new Set<string>();
+    // Runs the records will hold (an admission or a close): their first refusals are kept whatever their deadline now, so the
+    // end line that closes them carries them (R1). Other runs' refusals are kept only while their ID can still be PUT.
+    for (const { record } of this.#o.records.replay()) {
+      if (record.kind === "control" && (record.event === "admit" || record.event === "closing") && record.iss !== undefined && record.run !== undefined) this.#replayHeld.add(key(record.iss, record.run));
+    }
     for (const { record } of this.#o.records.replay()) {
       lastT = Math.max(lastT, Date.parse(record.t));
       // Credential attempts (owner checks, refreshes, custody actions) carry no run: an accept without its end is an orphan too.
@@ -471,6 +482,7 @@ export class RunRegistry {
       }
       this.#replayLine(record);
     }
+    this.#replayHeld.clear();
     // Refuse service on clock rollback past the durable time watermark.
     if (nowMs < lastT) throw new Error(`the clock (${new Date(nowMs).toISOString()}) is behind the last record (${new Date(lastT).toISOString()}): refusing to start`);
     // An unpaired restore intent whose journal change reached disk is an unfinished loosening: refuse to start (S §8.1).
@@ -505,10 +517,14 @@ export class RunRegistry {
       this.#runs.set(k, run);
       this.#adoptDenials(run);
     }
+    // A run kill's line carries the totals flushed at the kill: never fewer at the end (R2).
+    const killed = r.kind === "control" && r.event === "kill" && r.scope === "run" && typeof r.denials === "object" && r.denials !== null ? (r.denials as Record<string, unknown>) : null;
     if (!run) {
-      if (r.kind === "deny" && typeof r.reason === "string") this.#replayUnheldDenial(r.iss!, r.run!, r.reason);
+      if (r.kind === "deny" && typeof r.reason === "string") this.#replayUnheldDenials(r.iss!, r.run!, { [r.reason]: 1 });
+      else if (killed) this.#replayUnheldDenials(r.iss!, r.run!, killed);
       return;
     }
+    if (killed) mergeMax(run.denials, killed);
     if (r.kind === "control") {
       if (r.event === "admit") {
         this.#reserve(String(r.keyHash), r.iss!, r.run!, Number(r.deadline));
@@ -648,11 +664,16 @@ export class RunRegistry {
       return await this.#admit(iss, runId, body, bound);
     } catch (error) {
       if (error instanceof Refusal && error.status !== 499) {
-        if (bound.deadline === undefined) bump(this.controlRefusals, error.code);
+        if (bound.deadline === undefined) this.countControlRefusal(error);
         else this.#controlDeny(iss, runId, bound.deadline, error);
       }
       throw error;
     }
+  }
+
+  /** Count a control PUT refused before any record could name its run (also the route's own refusals, control.ts). */
+  countControlRefusal(refusal: Refusal): void {
+    if (refusal.status !== 499) bump(this.controlRefusals, refusal.code);
   }
 
   /**
@@ -684,14 +705,17 @@ export class RunRegistry {
     }
   }
 
-  /** A replayed `deny` line of a run not (yet) held: its reason was written, unless the run's deadline has passed. */
-  #replayUnheldDenial(iss: string, runId: string, reason: string): void {
-    const prefix = this.#o.policy.principals.get(iss)?.prefix;
-    const deadline = prefix === undefined ? null : runIdDeadline(runId, prefix);
-    if (deadline === null || deadline <= Math.floor(this.#o.now() / 1000)) return;
+  /**
+   * Replayed first refusals (a `deny` line, or a run kill's totals) of a run not (yet) held. Kept for a run the records go on to
+   * admit or close, whatever its deadline; otherwise only while its ID can still be PUT.
+   */
+  #replayUnheldDenials(iss: string, runId: string, totals: Record<string, unknown>): void {
     const k = key(iss, runId);
+    const prefix = this.#o.policy.principals.get(iss)?.prefix;
+    const deadline = (prefix === undefined ? null : runIdDeadline(runId, prefix)) ?? 0;
+    if (!this.#replayHeld.has(k) && deadline <= Math.floor(this.#o.now() / 1000)) return;
     const entry = this.#unheldDenials.get(k) ?? { deadline, reasons: new Map<string, number>() };
-    entry.reasons.set(reason, Math.max(1, entry.reasons.get(reason) ?? 0));
+    mergeMax(entry.reasons, totals);
     this.#unheldDenials.set(k, entry);
   }
 
@@ -1153,8 +1177,10 @@ export class RunRegistry {
     const run = this.#runs.get(key(iss, runId));
     const { durable } = this.#o.journal.killRun(iss, runId, run?.sessionId || null, actor, reason);
     let recorded = true;
+    // The totals so far: the run's own, or, before its admission, the refusals recorded for its ID (R2).
+    const denials = run?.denials ?? this.#unheldDenials.get(key(iss, runId))?.reasons ?? new Map<string, number>();
     try {
-      this.write({ kind: "control", event: "kill", iss, run: runId, ...(run?.sessionId ? { session: run.sessionId } : {}), scope: "run", actor, reason, denials: run ? Object.fromEntries(run.denials) : {} }, false);
+      this.write({ kind: "control", event: "kill", iss, run: runId, ...(run?.sessionId ? { session: run.sessionId } : {}), scope: "run", actor, reason, denials: Object.fromEntries(denials) }, false);
     } catch {
       recorded = false;
     }
