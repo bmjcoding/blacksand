@@ -289,8 +289,10 @@ export class RunRegistry {
    * first line (S §8.2).
    */
   readonly #unheldDenials = new Map<string, { deadline: number; reasons: Map<string, number> }>();
-  /** During `rebuild` only: the runs the records admit or close. */
+  /** During `rebuild` only: the runs the records admit or close, and their first refusals before that, kept apart from the
+   *  bound on `#unheldDenials` (each is handed to its run when replay reaches its admission or close). */
   readonly #replayHeld = new Set<string>();
+  readonly #replayInterim = new Map<string, Map<string, number>>();
   #timers = new Map<string, NodeJS.Timeout>();
 
   constructor(options: RunsOptions) {
@@ -483,6 +485,7 @@ export class RunRegistry {
       this.#replayLine(record);
     }
     this.#replayHeld.clear();
+    this.#replayInterim.clear();
     // Refuse service on clock rollback past the durable time watermark.
     if (nowMs < lastT) throw new Error(`the clock (${new Date(nowMs).toISOString()}) is behind the last record (${new Date(lastT).toISOString()}): refusing to start`);
     // An unpaired restore intent whose journal change reached disk is an unfinished loosening: refuse to start (S §8.1).
@@ -550,6 +553,8 @@ export class RunRegistry {
       else if (r.event === "end") {
         run.state = "ended";
         run.endSeq = r.seq;
+        // The totals the end line flushed: a later kill never reports fewer (F2).
+        if (typeof r.denials === "object" && r.denials !== null) mergeMax(run.denials, r.denials as Record<string, unknown>);
       }
     } else if (r.kind === "call" || r.kind === "credential") {
       if (r.event === "accept" && typeof r.id === "string") {
@@ -707,14 +712,24 @@ export class RunRegistry {
 
   /**
    * Replayed first refusals (a `deny` line, or a run kill's totals) of a run not (yet) held. Kept for a run the records go on to
-   * admit or close, whatever its deadline; otherwise only while its ID can still be PUT.
+   * admit or close, whatever its deadline, apart from the bound; otherwise only while its ID can still be PUT, within the bound.
    */
   #replayUnheldDenials(iss: string, runId: string, totals: Record<string, unknown>): void {
+    // A kill with nothing refused yet takes no slot (F1).
+    if (Object.keys(totals).length === 0) return;
     const k = key(iss, runId);
+    if (this.#replayHeld.has(k)) {
+      const interim = this.#replayInterim.get(k) ?? new Map<string, number>();
+      mergeMax(interim, totals);
+      return void this.#replayInterim.set(k, interim);
+    }
     const prefix = this.#o.policy.principals.get(iss)?.prefix;
     const deadline = (prefix === undefined ? null : runIdDeadline(runId, prefix)) ?? 0;
-    if (!this.#replayHeld.has(k) && deadline <= Math.floor(this.#o.now() / 1000)) return;
-    const entry = this.#unheldDenials.get(k) ?? { deadline, reasons: new Map<string, number>() };
+    if (deadline <= Math.floor(this.#o.now() / 1000)) return;
+    let entry = this.#unheldDenials.get(k);
+    // The same bound as live refusals: past it, a recovered ID is not tracked (F1).
+    if (!entry && this.#unheldDenials.size >= (this.#o.controlDenialsMax ?? CONTROL_DENIALS_MAX)) return;
+    entry ??= { deadline, reasons: new Map<string, number>() };
     mergeMax(entry.reasons, totals);
     this.#unheldDenials.set(k, entry);
   }
@@ -722,6 +737,9 @@ export class RunRegistry {
   /** A run entering the registry takes over the first refusals recorded before it was held, counts included. */
   #adoptDenials(run: Run): void {
     const k = key(run.iss, run.runId);
+    const interim = this.#replayInterim.get(k);
+    this.#replayInterim.delete(k);
+    for (const [reason, n] of interim ?? []) bump(run.denials, reason, n);
     const entry = this.#unheldDenials.get(k);
     if (!entry) return;
     this.#unheldDenials.delete(k);
