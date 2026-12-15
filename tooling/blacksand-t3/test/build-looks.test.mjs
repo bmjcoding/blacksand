@@ -210,10 +210,10 @@ test("a new build whose server won't start is still checked for what it tried", 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("an update runs the network check on the staged build and fails on its attempts, before staging or installing", () => {
+test("an update runs the network check on a disposable copy of the staged build and re-verifies the staged digest before signing, staging or installing", () => {
   const t3 = fs.readFileSync(path.join(import.meta.dirname, "..", "bin", "t3"), "utf8");
   assert.match(
     t3,
-    /progress\("checking the app for network calls"\);\n\s*const egress = packagedEgress\(await networkCheck\(platform\.serverOf\(staged\)\)\);\n\s*if \(egress\) throw new Error\(egress\);\n\s*progress\(stageOnly\(\) \? "staging" : "installing"\);/,
+    /const preTripwireDigest = hashArtifact\(staged\);[\s\S]*?progress\("checking the app for network calls"\);\n\s*const tripwire = cloneForTripwire\(staged\);[\s\S]*?egress = packagedEgress\(await networkCheck\(platform\.serverOf\(tripwire\.copy\)\)\);[\s\S]*?if \(egress\) throw makeRoutedError\(egress, "maintainer", "tripwire_egress"\);\n\s*if \(hashArtifact\(staged\) !== preTripwireDigest\) \{[\s\S]*?\}\n\s*if \(platform\.sign\) \{\n\s*progress\("signing"\);\n\s*platform\.sign\(staged\);\n\s*\}[\s\S]*?progress\(stageOnly\(\) \? "staging" : "installing"\);/,
   );
 });

@@ -27,27 +27,34 @@ async function staging(name, configured = true, copyStderr = "") {
   process.env.BLACKSAND_T3_APPS = path.join(dir, "apps");
   try {
     const { default: platform } = await import(dataModule(source));
-    let error;
-    try { platform.stage(path.join(dir, "fixture.app")); } catch (caught) { error = caught; }
-    return { calls, error };
+    let stageError;
+    let signError;
+    let stagedPath;
+    try { stagedPath = platform.stage(path.join(dir, "fixture.app")); } catch (caught) { stageError = caught; }
+    const stageCalls = [...calls];
+    if (!stageError) {
+      try { platform.sign(stagedPath); } catch (caught) { signError = caught; }
+    }
+    return { calls, stageCalls, error: stageError ?? signError, stageError, signError };
   } finally {
     if (before === undefined) delete process.env.BLACKSAND_T3_APPS; else process.env.BLACKSAND_T3_APPS = before;
     delete globalThis.__blacksandSigningFixture;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
-test("the configured dedicated local identity signs by its hash without replacing it", async () => {
+test("stage leaves the app unsigned so scan and tripwire run before sign(), which signs by identity hash", async () => {
   const result = await staging("Blacksand T3 Local Signing");
   assert.equal(result.error, undefined);
+  assert.ok(result.stageCalls.every(([cmd]) => cmd !== "codesign"), "stage() never codesigns before scan/tripwire");
   const signatures = result.calls.filter(([cmd]) => cmd === "codesign");
   assert.equal(signatures.length, 1);
   assert.equal(signatures[0][1][signatures[0][1].indexOf("--sign") + 1], "A".repeat(40));
   assert.ok(result.calls.every(([cmd]) => cmd !== "op"));
 });
-test("missing or unrelated configured identities refuse staging without ad-hoc signing", async () => {
+test("missing or unrelated configured identities refuse signing without ad-hoc signing", async () => {
   for (const [name, configured] of [["Other Identity", true], ["Blacksand T3 Local Signing", false]]) {
     const result = await staging(name, configured);
-    assert.match(result.error?.message ?? "", /no configured signing identity/);
+    assert.match(result.signError?.message ?? "", /no configured signing identity/);
     assert.ok(result.calls.every(([cmd]) => cmd !== "codesign" && cmd !== "op"));
   }
 });

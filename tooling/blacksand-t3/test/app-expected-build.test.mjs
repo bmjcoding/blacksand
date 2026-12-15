@@ -89,7 +89,7 @@ test("poll never offers a build of another release than update's, one staged bef
 });
 
 /** cmdPoll from bin/t3, run against stubbed records. */
-function runPoll({ pending, target, rules }) {
+function runPoll({ pending, target, rules, policy = "p".repeat(64) }) {
   const source = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
   const start = source.indexOf("async function cmdPoll(opts)");
   const end = source.indexOf("\nconst waitFor =", start);
@@ -97,6 +97,7 @@ function runPoll({ pending, target, rules }) {
   const events = [];
   const context = vm.createContext({
     CURRENT: "current",
+    installConfig: { role: "ui" },
     console: { log: () => {} },
     process: { env: {} },
     readJson: () => installed,
@@ -106,18 +107,27 @@ function runPoll({ pending, target, rules }) {
     pollOffer,
     blacksandCommit: () => rules,
     blacksandDigest: () => rules,
+    policyDigest: () => policy,
     versionOf: (ref) => ref.replace(/^v/, ""),
     notesFor: () => [],
     heldLine: () => "held",
+    cliChannel: (channel) => channel,
+    appChannel: () => "nightly",
+    readNeedsState: () => null,
+    uiEvaluationProjection: () => null,
+    evaluationRepoRoot: () => null,
+    clearNeedsState: () => {},
     emit: (event) => events.push(event),
   });
   return vm.runInContext(`${source.slice(start, end)}\ncmdPoll({ offline: true, json: true })`, context).then(() => events);
 }
 
-test("the CLI's poll announces a build made with older rules as a download, which update rebuilds", async () => {
+test("the CLI's poll announces a build made with older rules or stale policyDigest as a download, which update rebuilds", async () => {
   const [stale] = await runPoll({ pending: staged(A, OLD_RULES), target: newer, rules: RULES });
   assert.deepEqual(JSON.parse(JSON.stringify(stale)), { type: "poll", update: { ref: "v0.1.7", sha: A, version: "0.1.7", staged: false, blacksand: null, releaseNotes: [] } });
-  const [built] = await runPoll({ pending: staged(A, RULES), target: newer, rules: RULES });
+  const [stalePolicy] = await runPoll({ pending: { ...staged(A, RULES), policyDigest: "0".repeat(64) }, target: newer, rules: RULES, policy: "1".repeat(64) });
+  assert.equal(stalePolicy.update.staged, false, "staged build under a different policyDigest is offered to rebuild");
+  const [built] = await runPoll({ pending: { ...staged(A, RULES), policyDigest: "1".repeat(64) }, target: newer, rules: RULES, policy: "1".repeat(64) });
   assert.equal(built.update.staged, true);
   assert.equal(built.update.blacksand, RULES, "apply is told the rules it was built with");
   const [fallback] = await runPoll({ pending: staged(B, OLD_RULES), target: same, rules: RULES });

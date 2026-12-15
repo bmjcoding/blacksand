@@ -1,6 +1,7 @@
-// pin.json: the upstream release each channel builds, updated locally with
-// `blacksand t3 upgrade` and committed with the owner's hardware key. Every
-// machine builds this exact release so desktops and SSH hosts converge.
+// pin.json: the signed channel policy each machine obeys.
+// Version 1 pins exact upstream releases per channel (ADR 0005).
+// Version 2 supports explicit channel modes ("floating" with a hardware-signed
+// floor, "pinned", "held", "disabled") per ADR 0006.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -12,10 +13,14 @@ import { ROOT } from "./util.mjs";
 export const PIN = path.join(ROOT, "pin.json");
 export const PIN_FILE = "pin.json";
 
-const CHANNELS = ["nightly", "preview", "stable"];
+export const CHANNELS = ["nightly", "preview", "stable"];
+export const CHANNEL_MODES = ["pinned", "floating", "held", "disabled"];
+
 const NUM = "(0|[1-9]\\d*)";
 const REF = new RegExp(`^v${NUM}\\.${NUM}\\.${NUM}(?:-(nightly|preview)\\.(\\d{4})(\\d{2})(\\d{2})\\.${NUM})?$`);
 const SHA = /^[0-9a-f]{40}$/;
+const FEATURE = /^[a-z][a-z0-9-]*$/;
+const CONTROL = /[\x00-\x1f\x7f]/;
 
 /** Whether `ref` is a canonical upstream release tag, on `channel` when one is given. */
 export function isReleaseTag(ref, channel = null) {
@@ -29,27 +34,102 @@ export function isReleaseTag(ref, channel = null) {
   return !channel || (kind ?? "stable") === channel;
 }
 
-/** Throws unless `pin` is version 1 with canonical channels; returns it. */
+const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+function validateReleaseFields(entry, channel, label, fail) {
+  if (!isReleaseTag(entry.ref)) fail(`${label}: ref ${entry.ref} isn't a release tag`);
+  const refChannel = entry.ref.includes("-nightly.") ? "nightly" : entry.ref.includes("-preview.") ? "preview" : "stable";
+  if (refChannel !== channel) fail(`${label}: ref ${entry.ref} is a ${refChannel} release`);
+  if (!SHA.test(String(entry.sha))) fail(`${label}: sha must be a full commit id`);
+  if (Number.isNaN(Date.parse(String(entry.evaluatedAt)))) fail(`${label}: evaluatedAt must be a date`);
+  if (!Array.isArray(entry.leftOut) || entry.leftOut.some((name) => typeof name !== "string" || !FEATURE.test(name))) {
+    fail(`${label}: leftOut must list feature names`);
+  }
+}
+
+function validateFloor(floor, channel, fail) {
+  if (!isObject(floor) || Object.keys(floor).sort().join(",") !== "evaluatedAt,leftOut,ref,sha") {
+    fail(`${channel}.floor: unexpected keys`);
+  }
+  validateReleaseFields(floor, channel, `${channel}.floor`, fail);
+}
+
+function validateReason(reason, channel, fail) {
+  if (typeof reason !== "string" || !reason.trim() || reason.length > 200 || CONTROL.test(reason)) {
+    fail(`${channel}: reason must be a non-empty single-line string up to 200 characters`);
+  }
+}
+
+function validateV2Channel(channel, entry, fail) {
+  if (!isObject(entry)) fail(`${channel}: must be an object`);
+  if (!CHANNEL_MODES.includes(entry.mode)) fail(`${channel}: mode must be one of ${CHANNEL_MODES.join(", ")}`);
+  const keys = Object.keys(entry).sort().join(",");
+  if (entry.mode === "pinned") {
+    if (keys !== "evaluatedAt,leftOut,mode,ref,sha") fail(`${channel}: unexpected keys`);
+    validateReleaseFields(entry, channel, channel, fail);
+    return;
+  }
+  if (entry.mode === "floating") {
+    if (keys !== "floor,mode" && keys !== "floor,mode,soakHours") fail(`${channel}: unexpected keys`);
+    validateFloor(entry.floor, channel, fail);
+    if ("soakHours" in entry) {
+      if (typeof entry.soakHours !== "number" || !Number.isFinite(entry.soakHours) || entry.soakHours < 0 || entry.soakHours > 720) {
+        fail(`${channel}: soakHours must be a number between 0 and 720`);
+      }
+    }
+    return;
+  }
+  if (entry.mode === "held") {
+    if (keys !== "mode,reason" && keys !== "floor,mode,reason") fail(`${channel}: unexpected keys`);
+    validateReason(entry.reason, channel, fail);
+    if ("floor" in entry) validateFloor(entry.floor, channel, fail);
+    return;
+  }
+  if (keys !== "mode" && keys !== "mode,reason") fail(`${channel}: unexpected keys`);
+  if ("reason" in entry) validateReason(entry.reason, channel, fail);
+}
+
+/** Throws unless `pin` is version 1 or 2 with canonical channels; returns it. */
 export function validatePin(pin) {
   const fail = (why) => {
     throw new Error(`pin.json is invalid: ${why}`);
   };
-  if (!pin || typeof pin !== "object" || Array.isArray(pin)) fail("not an object");
+  if (!isObject(pin)) fail("not an object");
   const keys = Object.keys(pin).sort().join(",");
   if (keys !== "channels,version") fail(`unexpected keys ${keys}`);
-  if (pin.version !== 1) fail("version must be 1");
-  if (!pin.channels || typeof pin.channels !== "object" || Array.isArray(pin.channels)) fail("channels must be an object");
+  if (pin.version !== 1 && pin.version !== 2) fail("version must be 1 or 2");
+  if (!isObject(pin.channels)) fail("channels must be an object");
   for (const [channel, entry] of Object.entries(pin.channels)) {
     if (!CHANNELS.includes(channel)) fail(`unknown channel ${channel}`);
-    if (!entry || typeof entry !== "object" || Array.isArray(entry) || Object.keys(entry).sort().join(",") !== "evaluatedAt,leftOut,ref,sha") fail(`${channel}: unexpected keys`);
-    if (!isReleaseTag(entry.ref)) fail(`${channel}: ref ${entry.ref} isn't a release tag`);
-    const refChannel = entry.ref.includes("-nightly.") ? "nightly" : entry.ref.includes("-preview.") ? "preview" : "stable";
-    if (refChannel !== channel) fail(`${channel}: ref ${entry.ref} is a ${refChannel} release`);
-    if (!SHA.test(entry.sha)) fail(`${channel}: sha must be a full commit id`);
-    if (Number.isNaN(Date.parse(entry.evaluatedAt))) fail(`${channel}: evaluatedAt must be a date`);
-    if (!Array.isArray(entry.leftOut) || entry.leftOut.some((name) => typeof name !== "string" || !/^[a-z][a-z0-9-]*$/.test(name))) fail(`${channel}: leftOut must list feature names`);
+    if (pin.version === 1) {
+      if (!isObject(entry) || Object.keys(entry).sort().join(",") !== "evaluatedAt,leftOut,ref,sha") fail(`${channel}: unexpected keys`);
+      validateReleaseFields(entry, channel, channel, fail);
+    } else {
+      validateV2Channel(channel, entry, fail);
+    }
   }
   return pin;
+}
+
+/** Normalizes a channel entry from v1 or v2 into `{ mode, ... }`, or null when absent. */
+export function channelEntry(pin, channel) {
+  const entry = pin?.channels?.[channel];
+  if (!entry) return null;
+  if (pin.version === 1) return { mode: "pinned", ...entry };
+  return entry;
+}
+
+/** The signed release reference anchored by a channel policy (pin or floor), or null. */
+export function pinReleaseOf(entry) {
+  if (!entry) return null;
+  if (!("mode" in entry)) return entry;
+  if (entry.mode === "pinned") {
+    const { ref, sha, evaluatedAt, leftOut } = entry;
+    return { ref, sha, evaluatedAt, leftOut };
+  }
+  if (entry.mode === "floating") return entry.floor;
+  if (entry.mode === "held") return entry.floor ?? null;
+  return null;
 }
 
 /**
@@ -73,7 +153,7 @@ export function writePin(pin, file = PIN) {
   fs.writeFileSync(file, `${JSON.stringify(pin, null, 2)}\n`);
 }
 
-export const emptyPin = () => ({ version: 1, channels: {} });
+export const emptyPin = (version = 2) => ({ version, channels: {} });
 
 /** Negative, zero or positive as release `a` is older than, same as, or newer than `b`. */
 export function compareRefs(a, b) {
@@ -97,13 +177,19 @@ export function upstreamTagCommit(ref, url = UPSTREAM_URL) {
   return sha;
 }
 
-/** Why `next` pins something other than real upstream releases, or null. */
+/** Why `next` anchors something other than real upstream releases (pins or floors), or null. */
 export function unreleasedPin(previous, next, url = UPSTREAM_URL) {
-  for (const [channel, entry] of Object.entries(next.channels)) {
-    const before = previous?.channels?.[channel];
-    if (before && before.ref === entry.ref && before.sha === entry.sha) continue;
-    const sha = upstreamTagCommit(entry.ref, url);
-    if (sha !== entry.sha) return `pins ${channel} to ${entry.ref} at ${entry.sha.slice(0, 10)}, but upstream's ${entry.ref} is ${sha ? sha.slice(0, 10) : "missing"}`;
+  for (const channel of Object.keys(next.channels)) {
+    const entry = channelEntry(next, channel);
+    const release = pinReleaseOf(entry);
+    if (!release) continue;
+    const before = pinReleaseOf(channelEntry(previous, channel));
+    if (before && before.ref === release.ref && before.sha === release.sha) continue;
+    const sha = upstreamTagCommit(release.ref, url);
+    if (sha !== release.sha) {
+      const kind = entry?.mode === "floating" || entry?.mode === "held" ? "sets floor for" : "pins";
+      return `${kind} ${channel} to ${release.ref} at ${release.sha.slice(0, 10)}, but upstream's ${release.ref} is ${sha ? sha.slice(0, 10) : "missing"}`;
+    }
   }
   return null;
 }

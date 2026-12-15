@@ -462,7 +462,7 @@ export function hostsIn(text) {
 export function findHosts(root, dirs) {
   const hosts = new Map();
   const base = fs.realpathSync(root);
-  const skipDir = /^(node_modules|dist|build|test|tests|__tests__|fixtures|__fixtures__)$|-testing$/;
+  const skipDir = /^(node_modules|dist|dist-electron|build|test|tests|__tests__|fixtures|__fixtures__)$|-testing$/;
   const skipFile = /\.(test|spec|testkit|bench)\.|\.(md|snap)$/;
   /** A symlinked file is read only when it resolves to a file inside the root; symlinked folders never. */
   const readableLink = (full) => {

@@ -40,6 +40,7 @@ test("optional features fail open: functional features plus restored visual bran
     "server/self-update-host-capability",
     "server/self-update-requests-host-build",
     "web/self-update-blacksand-host",
+    "web/self-update-blacksand-host-toast",
   ]);
   assert.equal(index.get("web/preview-pdf-viewer"), "pdf-preview");
   assert.equal(index.get("desktop/stage-pin-patched"), "stage-pins");

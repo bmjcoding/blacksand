@@ -54,13 +54,22 @@ test("configure with an empty, relative or in-clone BLACKSAND_T3_HOME never over
   }
 });
 
-test("a shim path that leads to the CLI is replaced, never written through", () => {
-  // The shim is a symlink to the CLI: replaced by the shim itself.
+test("a shim path that leads to the CLI is replaced on configure, never written through; unconfigured worktrees never touch the shim (B2)", () => {
+  // Unconfigured worktree/clone: an existing shim owned by the runtime install is untouched.
+  const worktree = clone();
+  const wtHome = path.join(worktree.home, ".blacksand/t3");
+  const existingShim = path.join(wtHome, "bin", "t3");
+  fs.mkdirSync(path.dirname(existingShim), { recursive: true });
+  fs.writeFileSync(existingShim, "#!/bin/sh\nexec '/runtime/install/bin/t3' \"$@\"\n", { mode: 0o755 });
+  assert.equal(worktree.run(["drift"], { BLACKSAND_T3_HOME: wtHome }).status, 0);
+  assert.match(fs.readFileSync(existingShim, "utf8"), /\/runtime\/install\/bin\/t3/, "unconfigured worktree never redirects the shim");
+
+  // Configured install: a symlink shim pointing to the CLI is replaced atomically, never written through.
   const link = clone();
   const t3bHome = path.join(link.home, ".blacksand/t3");
   fs.mkdirSync(path.join(t3bHome, "bin"), { recursive: true });
   fs.symlinkSync(link.launcher, path.join(t3bHome, "bin", "t3"));
-  assert.equal(link.run(["drift"], { BLACKSAND_T3_HOME: t3bHome }).status, 0);
+  assert.equal(link.run(["configure", "--role", "ui"], { BLACKSAND_T3_HOME: t3bHome }).status, 0);
   assert.ok(link.intact(), "the CLI is untouched");
   const shim = path.join(t3bHome, "bin", "t3");
   assert.equal(fs.lstatSync(shim).isSymbolicLink(), false);
@@ -70,6 +79,19 @@ test("a shim path that leads to the CLI is replaced, never written through", () 
   const other = path.join(folder.home, ".blacksand/t3");
   fs.mkdirSync(other, { recursive: true });
   fs.symlinkSync(path.join(folder.repo, "bin"), path.join(other, "bin"));
-  assert.equal(folder.run(["drift"], { BLACKSAND_T3_HOME: other }).status, 0);
+  assert.equal(folder.run(["configure", "--role", "ui"], { BLACKSAND_T3_HOME: other }).status, 0);
   assert.ok(folder.intact(), "the CLI is untouched");
+
+  // Second checkout refuses to hijack an existing live checkout's shim without --force (Opus M4).
+  const primary = clone();
+  const secondary = clone();
+  const sharedHome = path.join(primary.home, ".blacksand/t3");
+  assert.equal(primary.run(["configure", "--role", "ui"], { BLACKSAND_T3_HOME: sharedHome }).status, 0);
+  const hijack = secondary.run(["configure", "--role", "ui"], { BLACKSAND_T3_HOME: sharedHome });
+  assert.equal(hijack.status, 1, "worktree configure refuses to overwrite live shim without --force");
+  assert.match(hijack.stdout, /already points to another checkout/);
+  assert.match(fs.readFileSync(path.join(sharedHome, "bin", "t3"), "utf8"), new RegExp(primary.launcher.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  const forced = secondary.run(["configure", "--role", "ui", "--force"], { BLACKSAND_T3_HOME: sharedHome });
+  assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  assert.match(fs.readFileSync(path.join(sharedHome, "bin", "t3"), "utf8"), new RegExp(secondary.launcher.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });

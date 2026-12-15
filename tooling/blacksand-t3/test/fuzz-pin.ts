@@ -32,29 +32,59 @@ const ref = fc.oneof(
 );
 const sha = fc.stringMatching(/^[0-9a-f]{40}$/);
 
-/** A pin.json validatePin must accept: version 1 and each channel's release tag, commit and evaluation. */
-const pin = fc
+/** A pin.json validatePin must accept: version 1 (exact pins) or version 2 (explicit modes). */
+const pinV1 = fc
   .record({
     channels: fc.uniqueArray(fc.tuple(ref, sha, fc.uniqueArray(fc.stringMatching(/^[a-z][a-z0-9-]{0,8}$/), { maxLength: 2 })), { maxLength: 3, selector: ([r]) => r.channel }),
   })
   .map(({ channels }) => ({
-    version: 1,
+    version: 1 as const,
     channels: Object.fromEntries(channels.map(([r, s, leftOut]) => [r.channel, { ref: r.ref, sha: s, evaluatedAt: "2026-10-31T00:00:00.000Z", leftOut }])),
   }));
+
+const pinV2 = fc
+  .record({
+    channels: fc.uniqueArray(
+      fc.tuple(
+        ref,
+        sha,
+        fc.uniqueArray(fc.stringMatching(/^[a-z][a-z0-9-]{0,8}$/), { maxLength: 2 }),
+        fc.constantFrom("pinned", "floating", "held", "disabled"),
+      ),
+      { maxLength: 3, selector: ([r]) => r.channel },
+    ),
+  })
+  .map(({ channels }) => ({
+    version: 2 as const,
+    channels: Object.fromEntries(
+      channels.map(([r, s, leftOut, mode]) => {
+        const release = { ref: r.ref, sha: s, evaluatedAt: "2026-10-31T00:00:00.000Z", leftOut };
+        if (mode === "pinned") return [r.channel, { mode: "pinned", ...release }];
+        if (mode === "floating") return [r.channel, { mode: "floating", floor: release }];
+        if (mode === "held") return [r.channel, { mode: "held", reason: "emergency hold", floor: release }];
+        return [r.channel, { mode: "disabled", reason: "channel disabled" }];
+      }),
+    ),
+  }));
+
+const pin = fc.oneof(pinV1, pinV2);
 
 /** One edit that must be refused by validatePin. */
 const breakPin = fc.constantFrom<[string, (p: any) => void]>(
   ["an unknown key", (p) => (p.extra = true)],
   ["legacy deviceTools key", (p) => (p.deviceTools = [])],
-  ["version 2", (p) => (p.version = 2)],
+  ["version 3", (p) => (p.version = 3)],
   ["channels as a list", (p) => (p.channels = [])],
-  ["an unknown channel", (p) => (p.channels.beta = { ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
-  ["a stable ref on nightly", (p) => (p.channels.nightly = { ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
-  ["a leading zero", (p) => (p.channels.stable = { ref: "v01.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
-  ["a date that doesn't exist", (p) => (p.channels.nightly = { ref: "v0.1.0-nightly.20260230.1", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
-  ["a short commit", (p) => (p.channels.stable = { ref: "v1.0.0", sha: "abc1234", evaluatedAt: "2026-10-31", leftOut: [] })],
-  ["an uppercase commit", (p) => (p.channels.stable = { ref: "v1.0.0", sha: "A".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
-  ["a bad evaluation date", (p) => (p.channels.stable = { ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "soon", leftOut: [] })],
+  ["an unknown channel", (p) => (p.channels.beta = p.version === 2 ? { mode: "disabled" } : { ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
+  ["a stable ref on nightly", (p) => (p.channels.nightly = p.version === 2 ? { mode: "pinned", ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] } : { ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
+  ["a leading zero", (p) => (p.channels.stable = p.version === 2 ? { mode: "pinned", ref: "v01.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] } : { ref: "v01.0.0", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
+  ["a date that doesn't exist", (p) => (p.channels.nightly = p.version === 2 ? { mode: "floating", floor: { ref: "v0.1.0-nightly.20260230.1", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] } } : { ref: "v0.1.0-nightly.20260230.1", sha: "0".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
+  ["a short commit", (p) => (p.channels.stable = p.version === 2 ? { mode: "pinned", ref: "v1.0.0", sha: "abc1234", evaluatedAt: "2026-10-31", leftOut: [] } : { ref: "v1.0.0", sha: "abc1234", evaluatedAt: "2026-10-31", leftOut: [] })],
+  ["an uppercase commit", (p) => (p.channels.stable = p.version === 2 ? { mode: "pinned", ref: "v1.0.0", sha: "A".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] } : { ref: "v1.0.0", sha: "A".repeat(40), evaluatedAt: "2026-10-31", leftOut: [] })],
+  ["a bad evaluation date", (p) => (p.channels.stable = p.version === 2 ? { mode: "pinned", ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "soon", leftOut: [] } : { ref: "v1.0.0", sha: "0".repeat(40), evaluatedAt: "soon", leftOut: [] })],
+  ["floating without floor", (p) => ((p.version = 2), (p.channels = { nightly: { mode: "floating" } }))],
+  ["unknown v2 mode", (p) => ((p.version = 2), (p.channels = { nightly: { mode: "auto" } }))],
+  ["held without reason", (p) => ((p.version = 2), (p.channels = { nightly: { mode: "held" } }))],
 );
 
 export function define(tier: Tier) {
@@ -109,7 +139,9 @@ export function define(tier: Tier) {
       tier,
       fc.property(pin, breakPin, (p, [, edit]) => {
         assert.deepEqual(validatePin(JSON.parse(JSON.stringify(p))), p);
-        for (const { ref: r } of Object.values(p.channels) as Array<{ ref: string }>) {
+        for (const entry of Object.values(p.channels) as Array<{ ref?: string; floor?: { ref: string } }>) {
+          const r = entry.ref ?? entry.floor?.ref;
+          if (!r) continue;
           assert.ok(isReleaseTag(r), r);
           assert.equal(compareRefs(r, r), 0);
         }

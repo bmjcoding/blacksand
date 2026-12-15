@@ -130,6 +130,11 @@ export function validateInstallConfig(config, file = INSTALL_CONFIG) {
   if (!config || typeof config !== "object" || Array.isArray(config)) throw bad("not a JSON object");
   if (!ROLES.includes(config.role)) throw bad(`unknown role ${JSON.stringify(config.role)}`);
   if ("unisolatedBuild" in config && typeof config.unisolatedBuild !== "boolean") throw bad(`unisolatedBuild is ${JSON.stringify(config.unisolatedBuild)}, not true or false`);
+  if ("devRepo" in config && config.devRepo !== null) {
+    if (typeof config.devRepo !== "string" || !path.isAbsolute(config.devRepo) || /[\0\n\r]/.test(config.devRepo)) {
+      throw bad(`devRepo=${JSON.stringify(config.devRepo)} isn't an absolute path`);
+    }
+  }
   if (!config.env || typeof config.env !== "object" || Array.isArray(config.env)) throw bad("no env object");
   for (const [key, value] of Object.entries(config.env)) {
     if (!CONFIG_KEYS.includes(key)) throw bad(`unknown setting ${key}`);
@@ -181,7 +186,7 @@ export function applyInstallConfig(config, env = process.env) {
  * in `env`, replacing the file whole. An invalid saved file is overwritten only
  * when a role is given, since its role can't be trusted.
  */
-export function saveInstallConfig({ role, unisolatedBuild = false, env = startEnv, file = INSTALL_CONFIG } = {}) {
+export function saveInstallConfig({ role, unisolatedBuild = false, devRepo = undefined, env = startEnv, file = INSTALL_CONFIG } = {}) {
   let previous = null;
   try {
     previous = readInstallConfig(file);
@@ -193,7 +198,24 @@ export function saveInstallConfig({ role, unisolatedBuild = false, env = startEn
   const locations = locationsOf(env);
   const host = hostLocationProblem(chosen, locations);
   if (host) throw new Error(host);
-  const config = { role: chosen, unisolatedBuild: unisolatedBuild === true, env: locations, savedAt: new Date().toISOString() };
+  let chosenDevRepo = previous?.devRepo ?? null;
+  if (devRepo !== undefined) {
+    if (devRepo === null || devRepo === "") {
+      chosenDevRepo = null;
+    } else {
+      if (typeof devRepo !== "string" || !path.isAbsolute(devRepo) || /[\0\n\r]/.test(devRepo)) {
+        throw new Error(`--dev-repo=${devRepo} isn't an absolute path`);
+      }
+      chosenDevRepo = normal(devRepo);
+    }
+  }
+  const config = {
+    role: chosen,
+    unisolatedBuild: unisolatedBuild === true,
+    ...(chosenDevRepo !== null ? { devRepo: chosenDevRepo } : {}),
+    env: locations,
+    savedAt: new Date().toISOString(),
+  };
   validateInstallConfig(config, file);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   writeJsonAtomic(file, config);

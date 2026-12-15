@@ -29,7 +29,17 @@ export const MIRROR = path.join(DATA, "upstream");
 export const WORK = path.join(DATA, "work");
 /** The finished, unsigned app the build hands over for signing and install. */
 export const OUT = path.join(DATA, "out");
+/** Isolated output directory for `check --build` so worktree dry-runs never overwrite OUT. */
+export const OUT_CHECK = path.join(DATA, "out-check");
 export const STATE = IS_BUILDER ? path.join(BUILDER_HOME, "state") : (process.env.BLACKSAND_T3_STATE ?? path.join(ROOT, "state"));
+/** Owner-only state shared across the runtime install and dev worktrees (capsules, needs, machine-wide lock). */
+export const SHARED_STATE = IS_BUILDER
+  ? path.join(BUILDER_HOME, "state")
+  : (process.env.BLACKSAND_T3_SHARED_STATE ?? path.join(T3B_HOME, "state"));
+export const UPDATE_LOCK = process.env.BLACKSAND_T3_LOCK ?? path.join(SHARED_STATE, "update.lock");
+export const UPDATE_LOCK_HOLDER = `${UPDATE_LOCK}.pid`;
+/** Machine-wide lock serializing access to shared `_blacksand-build` directories across distinct BLACKSAND_T3_HOME installs. */
+export const BUILDER_LOCK = process.env.BLACKSAND_T3_BUILDER_LOCK ?? path.join(os.homedir(), ".blacksand", "t3", "builder.lock");
 
 /** The build account's tools and shared tools outside the owner's home. */
 export function builderPath() {

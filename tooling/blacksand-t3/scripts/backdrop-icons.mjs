@@ -39,9 +39,9 @@ import * as path from "node:path";
 import { gitConfigArgs, gitEnv } from "../lib/git.mjs";
 import { BACKDROP_FLAT, GLOW_SOURCE } from "../lib/icon-backdrop.mjs";
 import { findChrome, launchChrome, openOfflineTarget } from "../lib/looks.mjs";
-import { readPin } from "../lib/pin.mjs";
+import { channelEntry, pinReleaseOf, readPin } from "../lib/pin.mjs";
 
-const [checkout, outDir, commit = readPin()?.channels?.nightly?.sha] = process.argv.slice(2);
+const [checkout, outDir, commit = pinReleaseOf(channelEntry(readPin(), "nightly"))?.sha] = process.argv.slice(2);
 if (!checkout || !outDir) {
   console.error("usage: node scripts/backdrop-icons.mjs <upstream checkout> <out dir> [commit]");
   process.exit(2);
