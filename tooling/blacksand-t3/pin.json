@@ -4,9 +4,9 @@
     "nightly": {
       "mode": "floating",
       "floor": {
-        "ref": "v0.1.17-nightly.20261212.6120",
-        "sha": "5637ac704f4a8fd40232386e75d41b4171fc63e8",
-        "evaluatedAt": "2026-12-12T22:37:28.485Z",
+        "ref": "v0.1.17-nightly.20261214.6183",
+        "sha": "9399eccfe4076de1f74151ce0f837a3a05ff8f28",
+        "evaluatedAt": "2026-12-15T02:40:52.000Z",
         "leftOut": []
       }
     }

@@ -58,11 +58,16 @@ test("the Mac package stages no Apple Speech helper, and a script without it is 
     '      ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),\n' +
     "  ];\n" +
     "  yield* stageAppleSpeech({\n    repoRoot,\n    stageResourcesDir,\n    platform: options.platform,\n    arch: options.arch,\n    verbose: options.verbose,\n  });\n" +
-    '  const bin = path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6");\n';
+    "  const bin = yield* assertStagedPathWithinStageDir(\n" +
+    "    stageDir,\n" +
+    '    path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6"),\n' +
+    '    "prune onnxruntime-node bindings",\n' +
+    "  );\n";
   const root = tree({ [file]: staged });
   assert.deepEqual(applyRules(root, [rule]), []);
   const out = fs.readFileSync(path.join(root, file), "utf8");
   assert.doesNotMatch(out, /MAC_APPLE_SPEECH_EXTRA_RESOURCES|stageAppleSpeech/);
+  assert.ok(out.indexOf("if (!(yield* fs.exists(rawBin))) return;") < out.indexOf("assertStagedPathWithinStageDir"), "checks existence before realPath");
   fs.rmSync(root, { recursive: true });
   const moved = tree({ [file]: "  const resources = [];\n" });
   const failures = applyRules(moved, [rule]);

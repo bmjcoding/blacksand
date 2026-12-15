@@ -730,6 +730,35 @@ export const makeRules = ({ updater }) => [
     ],
   },
   {
+    id: "provider/claude-usage-limits-probe",
+    why: "Allow T3's short-lived Claude usage limits probe to call /api/oauth/usage while keeping telemetry, crash reporting, and auto-updates off and keeping normal sessions in essential-traffic-only mode",
+    file: "apps/server/src/provider/ClaudeProvider.ts",
+    edits: [
+      {
+        find:
+          "            abortController: abort,\n" +
+          "            environment: claudeEnvironment,\n" +
+          "            cwd,\n",
+        replace:
+          "            abortController: abort,\n" +
+          "            environment: (() => {\n" +
+          "              if (!includeUsage) return claudeEnvironment;\n" +
+          "              const { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: _dropNonessential, ...rest } = claudeEnvironment;\n" +
+          "              return {\n" +
+          "                ...rest,\n" +
+          '                DISABLE_TELEMETRY: "1",\n' +
+          '                DISABLE_ERROR_REPORTING: "1",\n' +
+          '                DISABLE_AUTOUPDATER: "1",\n' +
+          '                DISABLE_BUG_COMMAND: "1",\n' +
+          '                CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",\n' +
+          '                DO_NOT_TRACK: "1",\n' +
+          "              };\n" +
+          "            })(),\n" +
+          "            cwd,\n",
+      },
+    ],
+  },
+  {
     id: "usage/hub-vendor-accounts-off",
     why: "A CLIProxyAPI hub calls Anthropic's, xAI's, ChatGPT's and Google's internal usage APIs with sign-in tokens",
     file: "apps/server/src/usage/cliproxyApi.ts",
@@ -1444,15 +1473,21 @@ export const makeRules = ({ updater }) => [
         find:
           "    allowDowngrade: boolean,\n  ) {\n" +
           "    const restoreDowngrade = yield* electronUpdater.allowDowngrade;\n" +
-          "    if (allowDowngrade) yield* electronUpdater.setAllowDowngrade(true);\n" +
-          "    return yield* electronUpdater.checkForUpdates.pipe(",
+          "    if (allowDowngrade && !manualInstall) yield* electronUpdater.setAllowDowngrade(true);\n" +
+          "    return yield* electronUpdater\n" +
+          "      .checkForUpdates(manualInstall)\n" +
+          "      .pipe(",
         replace:
           "    allowDowngrade: boolean,\n" +
           "    reason?: string,\n" +
           "  ) {\n" +
           "    const restoreDowngrade = yield* electronUpdater.allowDowngrade;\n" +
-          "    if (allowDowngrade) yield* electronUpdater.setAllowDowngrade(true);\n" +
-          "    return yield* (\n      reason !== undefined && BlacksandUpdater.isManualCheck(reason)\n        ? BlacksandUpdater.checkUpstream\n        : electronUpdater.checkForUpdates\n    ).pipe(",
+          "    if (allowDowngrade && !manualInstall) yield* electronUpdater.setAllowDowngrade(true);\n" +
+          "    return yield* (\n" +
+          "      reason !== undefined && BlacksandUpdater.isManualCheck(reason)\n" +
+          "        ? BlacksandUpdater.checkUpstream\n" +
+          "        : electronUpdater.checkForUpdates(manualInstall)\n" +
+          "    ).pipe(",
       },
       {
         find: "      return yield* runUpdaterCheck(allowDowngrade).pipe(\n",
@@ -1693,8 +1728,20 @@ export const makeRules = ({ updater }) => [
         replace: "",
       },
       {
-        find: '  const bin = path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6");\n',
-        replace: '  const bin = path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6");\n  if (!(yield* fs.exists(bin))) return;\n',
+        find:
+          "  const bin = yield* assertStagedPathWithinStageDir(\n" +
+          "    stageDir,\n" +
+          '    path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6"),\n' +
+          '    "prune onnxruntime-node bindings",\n' +
+          "  );\n",
+        replace:
+          '  const rawBin = path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6");\n' +
+          "  if (!(yield* fs.exists(rawBin))) return;\n" +
+          "  const bin = yield* assertStagedPathWithinStageDir(\n" +
+          "    stageDir,\n" +
+          "    rawBin,\n" +
+          '    "prune onnxruntime-node bindings",\n' +
+          "  );\n",
       },
     ],
   },

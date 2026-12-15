@@ -268,7 +268,7 @@ export const make = ElectronUpdater.ElectronUpdater.of({
     }),
   setFullChangelog: () => Effect.void,
   setDisableDifferentialDownload: () => Effect.void,
-  checkForUpdates: check(true),
+  checkForUpdates: (_manualInstall?: boolean) => check(true),
   downloadUpdate: Effect.suspend(() => {
     const target = announced;
     const downloadChannel = channel;

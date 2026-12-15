@@ -485,8 +485,10 @@ test("OSC 7501 emitter formats host-only frames and suppresses non-TTY output", 
 test("new provider-update-advisories and update-drift-handoff features fail open and skill stays lean", () => {
   const rules = makeRules({ updater: { node: "/usr/bin/node", launcher: "/opt/t3b/bin/t3", path: "/usr/bin" }, build: null });
   const index = featureIndex(rules);
+  assert.ok(featureByName("claude-usage-limits"));
   assert.ok(featureByName("provider-update-advisories"));
   assert.ok(featureByName("update-drift-handoff"));
+  assert.equal(index.get("provider/claude-usage-limits-probe"), "claude-usage-limits");
   assert.equal(index.get("provider/blacksand-provider-versions-advisory"), "provider-update-advisories");
   assert.equal(index.get("web/blacksand-sidebar-update-drift"), "update-drift-handoff");
   assert.equal(index.get("contracts/blacksand-evaluation-state"), "update-drift-handoff");

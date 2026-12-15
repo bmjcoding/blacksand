@@ -64,6 +64,12 @@ export const features = [
     rules: ["build/linux-glibc-*"],
   },
   {
+    name: "claude-usage-limits",
+    label: "Claude usage limits probe",
+    description: "Unsets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC only on T3's short-lived Claude usage probe (keeping telemetry, error reporting, and auto-updates off, and keeping chat sessions in essential-traffic-only mode)",
+    rules: ["provider/claude-usage-limits-probe"],
+  },
+  {
     name: "provider-update-advisories",
     label: "Local 4h-gated provider CLI update advisories",
     description: "Reads local provider-versions.json produced by blacksand-t3 under a 4h release-age gate so provider updates surface with zero boot egress",
