@@ -22,7 +22,7 @@
 #   identity from 1Password (from your Apple Development certificate on the
 #   first Mac), builds, installs.
 # Linux (Omarchy/Arch, Ubuntu/Debian, Fedora/RHEL): installs system packages
-#   with the distro package manager and Node 24 into your home directory, then
+#   with the distro package manager and Node 26 into your home directory, then
 #   builds and installs. No signing step: Linux keyrings don't tie access to an
 #   app's signature.
 # Both: creates a separate, unprivileged build account (_blacksand-build) so the
@@ -69,12 +69,12 @@ HOUR="${BLACKSAND_T3_UPDATE_HOUR:-4}"
 DAY="${BLACKSAND_T3_UPDATE_DAY:-hourly}"
 VAULT="${BLACKSAND_T3_VAULT:-Personal}"
 OP_ITEM="Blacksand T3 code signing"
-NODE_MAJOR=24
+NODE_MAJOR=26
 
 have() { command -v "$1" >/dev/null 2>&1; }
 # The oldest patched release on each line Node supports (Oct 2026 security release:
 # Brotli RCE CVE-2026-111497 and TLS hostname bypasses). Raise when Node ships a new one.
-NODE_PATCHED='{"22":"22.23.4","24":"24.22.1","26":"26.12.1"}'
+NODE_PATCHED='{"26":"26.12.1"}'
 NODE_CHECK='
   const [maj, min, pat] = process.versions.node.split(".").map(Number);
   const floor = JSON.parse(process.argv[1])[maj];
@@ -434,7 +434,7 @@ mac_setup() {
   fi
   hash -r
   problem="$(git_problem)" || die "$problem (git on PATH: $(command -v git || echo none)). Run: brew install git"
-  node_ok || die "Node $NODE_MAJOR or newer with the Oct 2026 security fixes is required (24.22.1 or later on 24.x, or 26.12.1 or later; found $(node --version)). Run: brew upgrade node"
+  node_ok || die "Node $NODE_MAJOR or newer with the Oct 2026 security fixes is required (26.12.1 or later; found $(node --version)). Run: brew upgrade node"
 
   if bin/t3 signing status | grep -q "not set up"; then
     have op || { say "Installing the 1Password CLI"; brew install --cask 1password-cli; }

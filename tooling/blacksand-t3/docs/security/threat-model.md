@@ -186,7 +186,7 @@ These are out of scope by design. Nothing in the code tries to cover them.
   TLS-inspecting VPN or security tool, a corporate proxy, an MDM-installed root. The
   trust only adds. A distrust setting in the operating system doesn't revoke a
   certificate that Node's bundled store supplies, so this isn't a browser's trust
-  policy ([Node 24.22.1's `--use-system-ca`](https://nodejs.org/download/release/v24.22.1/docs/api/cli.html#--use-system-ca)).
+  policy ([Node 26.12.1's `--use-system-ca`](https://nodejs.org/download/release/v26.12.1/docs/api/cli.html#--use-system-ca)).
   Trusting a new root on macOS takes an admin password for every account, or your own
   password in a system dialog for your account alone. On Linux it takes root.
   The app's `t3` command-line launchers and the device tools' native-file download

@@ -38,7 +38,7 @@ It works with Claude Code, Codex, or your own agents.
 
 ## Install
 
-You need Node.js 24 or later and git. Run Blacksand as your own user. It refuses to run as root.
+You need Node.js 26 or later and git. Run Blacksand as your own user. It refuses to run as root.
 
 Use the block in the [cloning guide](tooling/blacksand-t3/docs/install/clone.md#put-it-at-the-commit-you-trust).
 It fetches the repository without checking out files. It uses your system's `git` and

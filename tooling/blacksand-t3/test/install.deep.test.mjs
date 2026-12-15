@@ -304,7 +304,7 @@ test("the build account's Node must meet the security floor", () => {
   const cwd = tmp();
   const result = bash(`${BUILDER_STUBS}\nsetup_builder\necho REACHED`, { cwd, env: { HOME: cwd, FAKE_OLD_NODE: "1" } });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /isn't Node 24\+ with the Oct 2026 security fixes/);
+  assert.match(result.stderr, /isn't Node 26\+ with the Oct 2026 security fixes/);
   assert.equal(fs.existsSync(path.join(cwd, "builder", ".blacksand-builder")), false);
 });
 
@@ -552,8 +552,7 @@ test("node_ok checks the given Node against the security floor", () => {
     return file;
   };
   const ok = (version) => bash(`node_ok ${JSON.stringify(fake(version))} -- && echo yes || echo no`).stdout.trim();
-  assert.equal(ok("24.22.1"), "yes");
-  assert.equal(ok("24.22.0"), "no");
+  assert.equal(ok("24.22.1"), "no", "under NODE_MAJOR");
   assert.equal(ok("22.23.4"), "no", "under NODE_MAJOR");
   assert.equal(ok("26.12.1"), "yes");
   assert.equal(ok("26.11.9"), "no");

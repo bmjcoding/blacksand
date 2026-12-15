@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=26"
   },
   "scripts": {
     "test": "node scripts/test.ts fast",
@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tooling/blacksand-t3"
   },
   "devDependencies": {
-    "@types/node": "24.19.2",
+    "@types/node": "26.6.12",
     "esbuild": "0.28.2",
     "fast-check": "4.10.2",
     "typescript": "7.0.2"

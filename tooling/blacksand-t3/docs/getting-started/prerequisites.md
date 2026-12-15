@@ -14,7 +14,7 @@ as a comment, so a trailing note would become arguments.
 | What | Minimum | Why |
 |---|---|---|
 | git | 2.55.0 | The first release that filters a server's terminal control codes (CVE-2024-52005). It includes every earlier fix. `install.sh` and every git call blacksand-t3 makes refuse older versions. Apple's git (2.54.0, Apple Git-157) counts as 2.54.0. |
-| Node | 24.22.1 on 24.x, or 26.12.1 | Fixes a Brotli decoder RCE (CVE-2026-111497) and TLS hostname bypasses from the October 2026 security release. `install.sh` refuses older versions. |
+| Node | 26.12.1 | Fixes a Brotli decoder RCE (CVE-2026-111497) and TLS hostname bypasses from the October 2026 security release. `install.sh` refuses older versions. |
 | pnpm | exactly 12.14.0 | Pinned by digest. `install.sh` installs it. Don't install it yourself ([raising the pin](../updates/pnpm-pin.md)). |
 | Tailscale | 1.104.4 | 1.104.2 rejects the compromised eMudhra intermediate CAs (TS-2026-013). 1.104.4 fixes TS-2026-014, -016 and -017. You need it only if you use Tailscale. |
 
@@ -83,7 +83,7 @@ These steps work on Apple silicon or Intel. Run them from your admin account.
    The app's server adds the root certificates macOS trusts to Node's bundled ones,
    so a VPN or security tool that decrypts and re-signs HTTPS doesn't break its npm
    checks or usage limits. A distrust setting in macOS doesn't revoke a root Node
-   bundles ([Node's docs](https://nodejs.org/download/release/v24.22.1/docs/api/cli.html#--use-system-ca)).
+   bundles ([Node's docs](https://nodejs.org/download/release/v26.12.1/docs/api/cli.html#--use-system-ca)).
    The provider CLIs keep their own trust, so whether each one works under it is up
    to that CLI. The tool can read the traffic it re-signs
    ([threat model](../security/threat-model.md#non-goals)).
@@ -108,7 +108,7 @@ x64 or arm64. Linux supports no other role yet.
   packages (build tools, libsecret, pkg-config, ImageMagick, Python), and it creates
   the build account.
 - **Node.** You don't need to install it first. If no Node on your `PATH` meets the
-  floor, `install.sh` installs Node 24 from nodejs.org into
+  floor, `install.sh` installs Node 26 from nodejs.org into
   `~/.local/share/blacksand/t3/node`. It checks the download against the
   `SHASUMS256.txt` that nodejs.org publishes beside it.
 - **Network time.** Turn it on so the clock is right

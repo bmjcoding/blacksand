@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 export const FIXTURE_FILE = fileURLToPath(new URL("./contract/v6-contract-fixture-v2.json", import.meta.url));
 /** The fixture bytes both repositories pin. A change to the fixture is a change to this digest, in both. */
-export const FIXTURE_SHA256 = "ad1adfad86044b8c6f775bdb61b9ee8deb2406c298b79b42294339dc482f1893";
+export const FIXTURE_SHA256 = "107845e5e68c9d976730cb0f468232092741a3b9fe852e1c8de3264bdc186d57";
 
 export interface ContractCase {
   id: string;

@@ -56,4 +56,4 @@ guidance for disk encryption, a firewall, automatic security updates and network
 time. blacksand-t3 itself needs only network time and sudo for the installer. The
 app's server adds the system's certificate bundle to Node's bundled roots, as on
 macOS. Removing a root from the system bundle doesn't revoke it where Node bundles it
-([Node's docs](https://nodejs.org/download/release/v24.22.1/docs/api/cli.html#--use-system-ca)).
+([Node's docs](https://nodejs.org/download/release/v26.12.1/docs/api/cli.html#--use-system-ca)).

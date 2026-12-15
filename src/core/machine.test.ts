@@ -13,7 +13,7 @@ export const CONFIG = {
   firewall: { enabled: true, stealth: true },
   disk_encryption: true,
   tailscale: true,
-  tools: { git: ">=2.55.0", node: "24.x", pnpm: "12.14.0" },
+  tools: { git: ">=2.55.0", node: "26.x", pnpm: "12.14.0" },
 };
 
 test("a machine config reads back with sshd keywords lowercased, single values as strings and repeated ones as lists", () => {

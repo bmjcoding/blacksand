@@ -17,7 +17,7 @@ Issues and pull requests are welcome. Follow the private reporting process in
 
 ## Set up
 
-You need Node.js 24 or later, git, and [ShellCheck](https://www.shellcheck.net/) for shell
+You need Node.js 26 or later, git, and [ShellCheck](https://www.shellcheck.net/) for shell
 scripts. Run these commands once per clone:
 
 ```sh

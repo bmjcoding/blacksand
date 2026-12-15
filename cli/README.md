@@ -1,7 +1,7 @@
 # Blacksand CLI (`cli/`)
 
 The `blacksand` (and `bs`) CLI entry point, command registry, and core commands live here.
-The repo root [blacksand](../blacksand) launcher executes `cli/main.ts` directly with Node 24+
+The repo root [blacksand](../blacksand) launcher executes `cli/main.ts` directly with Node 26+
 (native TypeScript type stripping, zero build step).
 
 ## Commands

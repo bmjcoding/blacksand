@@ -139,7 +139,7 @@ test("every entry point is packed and runs offline from the package; the real ta
       execFileSync(keygen, ["-Y", "sign", "-f", key, "-n", "git", path.join(release, "manifest.json")], { env: {}, stdio: "ignore" });
       const allowed = path.join(dir, "allowed_signers");
       fs.writeFileSync(allowed, `blacksand-maintainer namespaces="git" ${fs.readFileSync(`${key}.pub`, "utf8").trim()}\n`);
-      const verify = () => verifyRelease({ dir: release, allowedSigners: allowed, sshKeygen: keygen, platform: "linux-arm64", nodeVersion: "24.0.0" });
+      const verify = () => verifyRelease({ dir: release, allowedSigners: allowed, sshKeygen: keygen, platform: "linux-arm64", nodeVersion: "26.0.0" });
       assert.equal(verify().sha256, manifest.sha256);
       fs.appendFileSync(path.join(release, path.basename(tarball)), "x");
       assert.throws(verify, (e: unknown) => e instanceof ReleaseError && e.code === "digest_mismatch");

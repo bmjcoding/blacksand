@@ -1,4 +1,4 @@
-// The Blacksand gateway: one Node 24 process per installation. Policy v3 (addendum §2) names its listeners; each physical bind
+// The Blacksand gateway: one Node 26 process per installation. Policy v3 (addendum §2) names its listeners; each physical bind
 // serves exactly one plane of one logical path, with its own route table and its own connection, handshake and work budget:
 //
 //   data     admitted runs of the issuers that name this path: native model operations, POST /mcp, /intranet/…, GET /healthz

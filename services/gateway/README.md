@@ -1,6 +1,6 @@
 # Blacksand gateway
 
-One Node 24 process per installation between sandboxed agents and everything they reach outside the sandbox: the vendors'
+One Node 26 process per installation between sandboxed agents and everything they reach outside the sandbox: the vendors'
 model APIs, the MCP tools server, intranet services and granted public hosts. It holds the owner's approved CLI subscription
 logins (Claude Code, Codex, Grok Build, Muse Code, Antigravity `agy`) and the Anthropic credit key, relays each genuine CLI's
 own native requests with the right login swapped in, meters usage and quota into one hash-chained record stream, and keeps

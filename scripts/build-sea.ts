@@ -29,7 +29,7 @@ import { parseArgs } from "node:util";
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DIST = path.join(ROOT, "dist");
 /** The Node every binary embeds: bumped on purpose, never whatever is installed. */
-const NODE_VERSION = "v26.13.0";
+const NODE_VERSION = "v26.15.0";
 /**
  * SHA-256 of bin/node in the official NODE_VERSION archive, by platform; a
  * platform not here isn't built until its digest is added. Adding or bumping
@@ -37,12 +37,12 @@ const NODE_VERSION = "v26.13.0";
  * SHASUMS256.txt.sig from https://nodejs.org/dist/VERSION/; check the signature
  * (gpgv --keyring KEYRING SHASUMS256.txt.sig SHASUMS256.txt) with a key whose
  * full fingerprint is in that version's README.md "Release keys" list
- * (v26.13.0 was signed by C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C); check the
+ * (v26.15.0 was signed by 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356); check the
  * archive's line in SHASUMS256.txt (shasum -a 256 -c --ignore-missing); then
  * pin `tar -xOf ARCHIVE node-VERSION-PLATFORM/bin/node | shasum -a 256`.
  */
 const NODE_SHA256: Readonly<Record<string, string>> = {
-  "darwin-arm64": "533bd644c5ae0e0ea3a80e433aad16b817447ccba1e1eea701875eac80cb75d4",
+  "darwin-arm64": "01664f317e265db40aafb46abcc7c3800fda6f315a07349219d9041da0722e8b",
 };
 
 function fail(text: string): never {
