@@ -22,7 +22,7 @@
 #   identity from 1Password (from your Apple Development certificate on the
 #   first Mac), builds, installs.
 # Linux (Omarchy/Arch, Ubuntu/Debian, Fedora/RHEL): installs system packages
-#   with the distro package manager and Node 24 into your home directory, then
+#   with the distro package manager and Node 26 into your home directory, then
 #   builds and installs. No signing step: Linux keyrings don't tie access to an
 #   app's signature.
 # Both: creates a separate, unprivileged build account (_blacksand-build) so the
@@ -69,24 +69,62 @@ HOUR="${BLACKSAND_T3_UPDATE_HOUR:-4}"
 DAY="${BLACKSAND_T3_UPDATE_DAY:-hourly}"
 VAULT="${BLACKSAND_T3_VAULT:-Personal}"
 OP_ITEM="Blacksand T3 code signing"
-NODE_MAJOR=24
-
 have() { command -v "$1" >/dev/null 2>&1; }
-# The oldest patched release on each line Node supports (Oct 2026 security release:
-# Brotli RCE CVE-2026-111497 and TLS hostname bypasses). Raise when Node ships a new one.
-NODE_PATCHED='{"22":"22.23.4","24":"24.22.1","26":"26.12.1"}'
+# Every Blacksand process runs on Node 26, and on no other major (the release
+# manifest's range is >=26 <27). The floor is the oldest patched 26 release (Oct
+# 2026 security release: Brotli RCE CVE-2026-111497 and TLS hostname bypasses).
+# Raise it when Node ships a new fix.
+NODE_FLOOR=26.12.1
 NODE_CHECK='
   const [maj, min, pat] = process.versions.node.split(".").map(Number);
-  const floor = JSON.parse(process.argv[1])[maj];
-  const [fmaj, fmin, fpat] = (floor ?? "0.0.0").split(".").map(Number);
-  const patched = floor ? (min > fmin || (min === fmin && pat >= fpat)) : maj > 26;
-  process.exit(maj >= Number(process.argv[2]) && patched ? 0 : 1);
+  const [fmaj, fmin, fpat] = process.argv[1].split(".").map(Number);
+  process.exit(maj === fmaj && (min > fmin || (min === fmin && pat >= fpat)) ? 0 : 1);
 '
-# Whether node ($1, default the one on PATH) is Node $NODE_MAJOR+ with the security floor.
-# shellcheck disable=SC2120 # $1 is for tests; the script itself checks the node on PATH
+NODE_NEED="Node 26, $NODE_FLOOR or a later 26 release (Oct 2026 security fixes)"
+# The Node the Linux fallback installs when no Node on PATH meets the floor: the
+# release #10's CI images pin (ci/images/linux.sh), nodejs.org's SHASUMS256.txt
+# for v26.15.0 (2026-12-09), checked with gpgv against Node's release key
+# 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 when pinned. No keyring ships on a
+# fresh Linux, so the signature is checked when the pin moves, not here; the
+# pinned hash is. Move all three together, to a release at least 24 hours old.
+NODE_LINUX_VERSION=v26.15.0
+NODE_LINUX_SHA256_X64=8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
+NODE_LINUX_SHA256_ARM64=9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af
+# Whether node ($1, default the one on PATH) is Node 26 at or above the floor.
 node_ok() {
   local node="${1:-node}"
-  have "$node" && "$node" -e "$NODE_CHECK" "$NODE_PATCHED" "$NODE_MAJOR"
+  have "$node" && "$node" -e "$NODE_CHECK" "$NODE_FLOOR"
+}
+
+# The Node this run selected, kept first on PATH for the rest of the run (R3):
+# its directory and its version.
+NODE_BIN=""
+NODE_SELECTED=""
+# Select node $1 (default: the one PATH finds now) if it passes node_ok, and pin it.
+select_node() {
+  hash -r
+  local node="${1:-$(command -v node || true)}"
+  [[ -n "$node" ]] && node_ok "$node" || return 1
+  NODE_BIN="$(cd "$(dirname "$node")" && pwd)"
+  NODE_SELECTED="$("$NODE_BIN/node" --version)"
+  pin_node
+}
+# Put the selected Node's directory first on PATH (again, after anything that
+# prepends to PATH), forget the shell's remembered commands, and check that a
+# fresh child runs exactly that Node.
+pin_node() {
+  [[ -n "$NODE_BIN" ]] || die "no Node selected"
+  local rest=":$PATH:"
+  rest="${rest//:$NODE_BIN:/:}"
+  rest="${rest#:}"
+  rest="${rest%:}"
+  export PATH="$NODE_BIN${rest:+:$rest}"
+  hash -r
+  local child version
+  child="$(env PATH="$PATH" bash -c 'command -v node')" || child=""
+  version="$(env PATH="$PATH" bash -c '"$(command -v node)" --version')" || version=""
+  [[ "$child" == "$NODE_BIN/node" && "$version" == "$NODE_SELECTED" ]] ||
+    die "the selected Node ($NODE_BIN/node, $NODE_SELECTED) isn't the one a new process runs (${child:-none}, ${version:-no version})"
 }
 
 # git's floor, the same as lib/git.mjs checks before every git it runs: every fix
@@ -414,6 +452,10 @@ mac_setup() {
     [[ -x /opt/homebrew/bin/brew ]] || die "Homebrew is required (https://brew.sh). Install it, then rerun ./install.sh"
     eval "$(/opt/homebrew/bin/brew shellenv)"
   fi
+  # A Node 26 already first on PATH (say Homebrew's node@26) is kept: Homebrew's
+  # bin, put first next, may hold a later major.
+  local node=""
+  if node_ok; then node="$(command -v node || true)"; fi
   homebrew_first
 
   local missing=() problem
@@ -425,7 +467,7 @@ mac_setup() {
       missing+=(git)
     fi
   fi
-  node_ok || missing+=(node)
+  [[ -n "$node" ]] || node_ok || missing+=(node)
   # pnpm comes pinned (install_pnpm), not from Homebrew.
   have cargo || missing+=(rust)
   if ((${#missing[@]})); then
@@ -434,7 +476,7 @@ mac_setup() {
   fi
   hash -r
   problem="$(git_problem)" || die "$problem (git on PATH: $(command -v git || echo none)). Run: brew install git"
-  node_ok || die "Node $NODE_MAJOR or newer with the Oct 2026 security fixes is required (24.22.1 or later on 24.x, or 26.12.1 or later; found $(node --version)). Run: brew upgrade node"
+  select_node "$node" || die "$NODE_NEED is required (found $(node --version)). Run: brew upgrade node, or, once Homebrew's node is a later major, brew install node@26 and put \"\$(brew --prefix node@26)/bin\" first on PATH"
 
   if bin/t3 signing status | grep -q "not set up"; then
     have op || { say "Installing the 1Password CLI"; brew install --cask 1password-cli; }
@@ -461,25 +503,31 @@ mac_setup() {
 # --- Linux ----------------------------------------------------------------------
 NODE_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/blacksand/t3/node"
 
+# Install NODE_LINUX_VERSION into NODE_HOME, checked against its pinned SHA-256.
 install_node() {
-  local arch
+  local arch want
   case "$(uname -m)" in
-    x86_64) arch=x64 ;;
-    aarch64 | arm64) arch=arm64 ;;
+    x86_64) arch=x64 want=$NODE_LINUX_SHA256_X64 ;;
+    aarch64 | arm64) arch=arm64 want=$NODE_LINUX_SHA256_ARM64 ;;
     *) die "unsupported CPU: $(uname -m)" ;;
   esac
-  local base="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x" tmp sums file want
+  local file="node-$NODE_LINUX_VERSION-linux-$arch.tar.xz" tmp
   tmp="$(mktemp -d)"
-  sums="$(curl -fsSL "$base/SHASUMS256.txt")"
-  file="$(awk -v suffix="linux-$arch.tar.xz" '$2 ~ suffix"$" { print $2; exit }' <<<"$sums")"
-  want="$(awk -v f="$file" '$2 == f { print $1 }' <<<"$sums")"
-  [[ -n "$file" && -n "$want" ]] || die "couldn't find a Node $NODE_MAJOR download for linux-$arch"
   say "Installing $file into $NODE_HOME"
-  curl -fsSL "$base/$file" -o "$tmp/$file"
+  curl -fsSL "https://nodejs.org/dist/$NODE_LINUX_VERSION/$file" -o "$tmp/$file"
   echo "$want  $tmp/$file" | sha256sum -c - >/dev/null || die "Node download failed its checksum"
   rm -rf "$NODE_HOME" && mkdir -p "$NODE_HOME"
   tar -xJf "$tmp/$file" -C "$NODE_HOME" --strip-components=1
   rm -rf "$tmp"
+}
+
+# Select a Node 26 on PATH, or install the pinned one and select that, even when
+# an older node sits earlier on PATH (~/.local/bin) or was already looked up.
+linux_node() {
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$NODE_HOME/bin:$PATH"
+  select_node && return
+  install_node
+  select_node "$NODE_HOME/bin/node" || die "the Node installed in $NODE_HOME isn't $NODE_NEED"
 }
 
 linux_setup() {
@@ -531,8 +579,7 @@ linux_setup() {
       ;;
   esac
 
-  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$NODE_HOME/bin:$PATH"
-  node_ok || install_node
+  linux_node
   local problem
   problem="$(git_problem)" || die "$problem (git on PATH: $(command -v git || echo none)). Install a newer git than ${PRETTY_NAME:-this distro} ships (e.g. Ubuntu: the git-core PPA), then rerun ./install.sh"
 
@@ -667,14 +714,14 @@ setup_builder() {
   # Its own toolchain where yours lives in your home (which it can't read). On
   # macOS it shares Homebrew's Node and Rust, which mac_setup checked.
   if [[ "$(uname -s)" == Linux ]]; then
-    if ! as_builder node -e "$NODE_CHECK" "$NODE_PATCHED" "$NODE_MAJOR" 2>/dev/null; then
-      as_builder bash -c "set -euo pipefail; $(declare -f say die install_node); NODE_MAJOR=$NODE_MAJOR NODE_HOME=$BUILDER_HOME/node install_node"
+    if ! as_builder node -e "$NODE_CHECK" "$NODE_FLOOR" 2>/dev/null; then
+      as_builder bash -c "set -euo pipefail; $(declare -f say die install_node); NODE_LINUX_VERSION=$NODE_LINUX_VERSION NODE_LINUX_SHA256_X64=$NODE_LINUX_SHA256_X64 NODE_LINUX_SHA256_ARM64=$NODE_LINUX_SHA256_ARM64 NODE_HOME=$BUILDER_HOME/node install_node"
     fi
     [[ -x "$BUILDER_HOME/.cargo/bin/cargo" ]] || install_rust as_builder
   fi
   install_build_pnpm sudo
-  as_builder node -e "$NODE_CHECK" "$NODE_PATCHED" "$NODE_MAJOR" ||
-    die "$BUILDER's Node ($(as_builder node --version 2>&1)) isn't Node $NODE_MAJOR+ with the Oct 2026 security fixes"
+  as_builder node -e "$NODE_CHECK" "$NODE_FLOOR" ||
+    die "$BUILDER's Node ($(as_builder node --version 2>&1)) isn't $NODE_NEED"
   as_builder cargo --version >/dev/null || die "$BUILDER can't run cargo (on macOS it uses Homebrew's: brew install rust)"
   local problem
   problem="$(git_problem as_builder git)" || die "$BUILDER's git: $problem"
@@ -705,6 +752,7 @@ setup_own_toolchain() {
   if ! have cargo; then
     if [[ "$(uname -s)" == Linux ]]; then install_rust; else brew install rust; fi
   fi
+  pin_node
 }
 
 # --- main -----------------------------------------------------------------------
@@ -721,6 +769,7 @@ main() {
   # build account refuses to build.
   if builder_sudo; then
     setup_builder
+    pin_node
     bin/t3 configure --role "$ROLE"
   else
     setup_own_toolchain

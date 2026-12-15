@@ -78,7 +78,7 @@ function release(o: { principal?: string; namespace?: string; entries?: [string,
   fs.writeFileSync(file, manifestBytes(manifest as unknown as ReleaseManifest));
   execFileSync(SSH_KEYGEN!, ["-Y", "sign", "-f", key, "-n", o.namespace ?? "git", file], { env: {}, stdio: "ignore" });
   if (o.extra) fs.writeFileSync(path.join(dir, o.extra), "x");
-  const verify = (v: Partial<Parameters<typeof verifyRelease>[0]> = {}) => verifyRelease({ dir, allowedSigners: allowed, sshKeygen: SSH_KEYGEN!, platform: "darwin-arm64", nodeVersion: "24.3.0", ...v });
+  const verify = (v: Partial<Parameters<typeof verifyRelease>[0]> = {}) => verifyRelease({ dir, allowedSigners: allowed, sshKeygen: SSH_KEYGEN!, platform: "darwin-arm64", nodeVersion: "26.3.0", ...v });
   return { dir, file, allowed, manifest, verify };
 }
 const code = (c: string) => (e: unknown) => e instanceof ReleaseError && e.code === c;
@@ -176,8 +176,8 @@ test("manifest: archive listing reads ustar and pax paths; Node ranges compare n
   assert.throws(() => tarEntries(tgz([["PaxHeader", record("linkpath", "/etc/passwd"), "x"], ["package/x", "y"]])), code("unsafe_archive"));
   assert.throws(() => checkArchive(Buffer.from("not gzip")), code("unsafe_archive"));
   assert.throws(() => checkArchive(tgz([...PACKAGE, ["package/dist/main.js", "again"]])), code("unsafe_archive"));
-  assert.equal(nodeSatisfies(">=24.0.0 <25.0.0", "v24.10.0"), true);
-  assert.equal(nodeSatisfies(">=24.0.0 <25.0.0", "24.0.0"), true);
-  assert.equal(nodeSatisfies(">=24.0.0 <25.0.0", "25.0.0"), false);
-  assert.equal(nodeSatisfies(">=24.0.0 <25.0.0", "24.0.0-pre"), false);
+  assert.equal(nodeSatisfies(">=26.0.0 <27.0.0", "v26.10.0"), true);
+  assert.equal(nodeSatisfies(">=26.0.0 <27.0.0", "26.0.0"), true);
+  assert.equal(nodeSatisfies(">=26.0.0 <27.0.0", "27.0.0"), false);
+  assert.equal(nodeSatisfies(">=26.0.0 <27.0.0", "26.0.0-pre"), false);
 });

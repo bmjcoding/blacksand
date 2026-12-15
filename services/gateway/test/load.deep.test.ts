@@ -2,20 +2,22 @@
 //
 // Deep tier: real wall time, real fsync on this machine's disk, hundreds of requests. Run it on the target disk (the Builder's)
 // to measure there; elsewhere it is development evidence only.
-// Protects: other runs complete while a killed run floods; the flood writes a bounded number of lines; the kill is durable; record
-// accepts stay within the policy's p95 target. Breaks if: refusals of a killed run each write a line, or a flood starves streams.
+// Protects: other runs complete while a killed run floods (the flood is refusing before they start and until they all end, by
+// count, never by wall time); the flood writes a bounded number of lines; the kill is durable; record accepts stay within the
+// policy's p95 target. Breaks if: refusals of a killed run each write a line, or a flood starves streams.
 
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 
 import { request as httpRequest } from "node:http";
 
+import { besideFlood } from "./flood.ts";
 import { UA, messagesStream, startStack, type Stack } from "./stack.ts";
 
 let stack: Stack | null = null;
 after(async () => stack?.close());
 
-test("eight streams finish beside a flooding killed run, with bounded denies, a durable kill and p95 accept on target", async () => {
+test("eight streams finish beside a flooding killed run, with bounded denies, a durable kill and p95 accept on target", { timeout: 120_000 }, async () => {
   stack = await startStack({
     handler: (_q, res) => {
       // A slow stream: a few events spaced out, as a model answers.
@@ -64,32 +66,29 @@ test("eight streams finish beside a flooding killed run, with bounded denies, a 
   assert.equal((await s.control("POST", `/control/v1/runs/${killed.runId}/kill`)).status, 200);
   const headBefore = records.head.seq;
 
-  let flooding = true;
-  let denied = 0;
-  const flood = (async () => {
-    const lanes = Array.from({ length: 16 }, async () => {
-      while (flooding) {
-        const r = await s.messages(killed.runKey);
-        if (r.status === 403 || r.status === 0) denied++;
-      }
-    });
-    await Promise.all(lanes);
-  })();
+  // The flood is counted, not timed (L1, Node 26 rerun): it is already refusing before the streams start, it runs until they
+  // have all finished, and it reaches 100 refusals whatever the machine's speed. It cannot hang or hide a failure (A3/N6, R5:
+  // test/flood.ts): any answer but a refusal (403, or a reset under load) or a lane's exception fails the test at once, during
+  // the streams too; attempts are bounded, and so is the test.
   const firstBytes: number[] = [];
-  const streams = await Promise.all(runs.map(async (run) => {
-    const out = [];
-    for (let i = 0; i < 5; i++) {
-      const r = await streamed(run.runKey);
-      firstBytes.push(r.firstByteMs);
-      out.push(r.status === 200 && r.complete);
-    }
-    return out;
-  }));
-  flooding = false;
-  await flood;
+  const { result: streams, atStart: deniedAtStart, atEnd: deniedAtEnd, refusals: denied } = await besideFlood({
+    call: async () => (await s.messages(killed.runKey)).status,
+    refused: (status) => status === 403 || status === 0,
+    lanes: 16, startAfter: 16, minRefusals: 100, maxAttempts: 50_000,
+    work: () => Promise.all(runs.map(async (run) => {
+      const out = [];
+      for (let i = 0; i < 5; i++) {
+        const r = await streamed(run.runKey);
+        firstBytes.push(r.firstByteMs);
+        out.push(r.status === 200 && r.complete);
+      }
+      return out;
+    })),
+  });
 
   assert.ok(streams.flat().every(Boolean), "every other run's stream completes through its terminal frame");
-  assert.ok(denied > 100, `the flood ran (${denied} refusals)`);
+  assert.ok(deniedAtEnd > deniedAtStart, `the flood ran while the streams did (${deniedAtStart} → ${deniedAtEnd} refusals)`);
+  assert.ok(denied >= 100, `the flood ran (${denied} refusals)`);
   // The killed run's refusals write nothing: only the eight runs' 40 calls (accept + end + budget blocks) were added.
   const added = records.head.seq - headBefore;
   assert.ok(added <= 40 * 2 + 8 * 10, `bounded lines while flooding (${added})`);

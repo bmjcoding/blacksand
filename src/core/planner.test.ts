@@ -26,7 +26,7 @@ test("a machine that already matches its config plans no steps and no warnings",
       firewall: { enabled: true, stealth: true },
       disk_encryption: true,
       tailscale: true,
-      tools: { git: ">=2.55.0", node: "24.x" },
+      tools: { git: ">=2.55.0", node: "26.x" },
     }),
   );
   assert.deepEqual(planned.steps, []);

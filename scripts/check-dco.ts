@@ -14,7 +14,6 @@
 
 import { spawnSync } from "node:child_process";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 
 export interface PullCommit {
   sha: string;
@@ -59,7 +58,7 @@ export function pullCommits(repo: string, base: string, head: string): PullCommi
   });
 }
 
-if (import.meta.url.startsWith("file:") && process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const args = process.argv.slice(2);
   const repo = args[0] === "--repo" ? path.resolve(args[1] ?? ".") : process.cwd();
   const [base, head] = args[0] === "--repo" ? args.slice(2) : args;

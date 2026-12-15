@@ -113,9 +113,21 @@ export async function handleControl(o: ControlOptions, principal: Principal, req
   const method = request.method ?? "";
   const run = /^\/control\/v1\/runs\/([^/]+)(?:\/(receipt|kill))?$/.exec(url.pathname);
   if (run) {
-    const runId = idParam(run[1]!, "run");
     const action = run[2];
-    if (action === undefined && method === "PUT") return sendJson(response, 200, await o.runs.admit(iss, runId, await jsonBody(request, false)));
+    if (action === undefined && method === "PUT") {
+      // The route's own refusals are counted with the registry's (R4); one that reaches `admit` is counted there, once.
+      let runId: string;
+      let body: unknown;
+      try {
+        runId = idParam(run[1]!, "run");
+        body = await jsonBody(request, false);
+      } catch (error) {
+        if (error instanceof Refusal) o.runs.countControlRefusal(error);
+        throw error;
+      }
+      return sendJson(response, 200, await o.runs.admit(iss, runId, body));
+    }
+    const runId = idParam(run[1]!, "run");
     if (action === undefined && method === "DELETE") return sendJson(response, 200, { receipt: await o.runs.close(iss, runId, "delete") });
     if (action === "receipt" && method === "GET") {
       const q = pageQuery(url);

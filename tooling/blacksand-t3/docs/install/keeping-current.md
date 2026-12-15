@@ -4,7 +4,7 @@
 
 The hourly updater keeps blacksand-t3 itself current
 ([how updates arrive](../updates/how-updates-arrive.md)). `install.sh` installs only
-what's missing or below a floor the code enforces: Node 24.22.1 or 26.12.1, git
+what's missing or below a floor the code enforces: Node 26.12.1, git
 2.55.0, and exactly the pinned pnpm. It doesn't upgrade anything else. You keep the
 rest current.
 

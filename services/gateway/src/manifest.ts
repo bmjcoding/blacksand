@@ -34,7 +34,7 @@ export const SIGNATURE = { principal: "blacksand-maintainer", namespace: "git", 
 export const MANIFEST_FILE = "manifest.json";
 export const PLATFORMS = ["darwin-arm64", "linux-arm64", "linux-x64"] as const;
 export type Platform = (typeof PLATFORMS)[number];
-export const NODE_RANGE = ">=24.0.0 <25.0.0";
+export const NODE_RANGE = ">=26.0.0 <27.0.0";
 export const ENTRY_POINTS = {
   gateway: "dist/main.js", egress: "dist/egress.js", signer: "dist/signer.js", "blacksand-run": "dist/blacksand-run.js",
   "blacksand-run-token": "dist/blacksand-run-token.js", validate: "dist/validate.js",

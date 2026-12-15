@@ -23,7 +23,6 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { checkHistory } from "../src/trust/check.ts";
@@ -197,4 +196,4 @@ export async function main(argv: readonly string[], io: Io = STDIO, cwd = proces
   return report.result === "passed" ? 0 : 1;
 }
 
-if (import.meta.url.startsWith("file:") && process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
+if (import.meta.main) process.exitCode = await main(process.argv.slice(2));

@@ -68,7 +68,7 @@ test("machine config: any JSON is a config or a ConfigError; an accepted one kee
           schema: fc.constantFrom("blacksand.machine/1", "blacksand.machine/2"),
           machine: fc.record({ id: fc.constantFrom("m", "Agent", "agent-host"), role: fc.constantFrom("host", "desktop", "root") }),
           sshd: fc.record({ enabled: fc.oneof(fc.boolean(), fc.jsonValue()), settings: fc.dictionary(fc.constantFrom("PasswordAuthentication", "passwordauthentication", "Banner", "PermitRootLogin", "Port", "MaxAuthTries", "AllowUsers"), fc.oneof(fc.constantFrom("no", "yes", "YES", "without-password", "prohibit-password", " no", "0", "3", "101", ["22"], ["70000"], ["owner", "owner"], ["owner"], ["a b"]), fc.jsonValue())) }, { requiredKeys: [] }),
-          tools: fc.dictionary(fc.constantFrom("git", "node", "pnpm", "python"), fc.oneof(fc.constantFrom(">=2.55.0", "24.x", "latest", "^1 || 2"), fc.jsonValue())),
+          tools: fc.dictionary(fc.constantFrom("git", "node", "pnpm", "python"), fc.oneof(fc.constantFrom(">=2.55.0", "26.x", "latest", "^1 || 2"), fc.jsonValue())),
         }, { requiredKeys: ["schema", "machine"] }),
       ),
       (value) => {

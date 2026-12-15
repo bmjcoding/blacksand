@@ -554,3 +554,54 @@ test("R2-9 N4 a gateway whose bind fails leaves no suspend publisher running", a
   await assert.rejects(startPaths({ standing: publisher, mutate: fast, dir }), (e: unknown) => (e as { code?: string }).code === "bind_unsafe");
   assert.deepEqual([publisher.published.length, publisher.closed], [0, 0], "the channel was never opened");
 });
+
+// VM Node 26 rerun (control under load): one run's admission and its ten renewals were 403 and left no record line. The only
+// 403 a valid, correctly bound admission can get is `issuer_suspended` (a suspended issuer, or the resume fence: iat at or
+// before notBeforeIat, inside the ≤ 30 s cooldown after a resume), so this reproduces that case: the refusals are now readable,
+// one `deny` line per (iss, run, reason), as data-plane refusals are; a held run's refused renewal coalesces through its own.
+test("VM-1 a refused control PUT leaves its first deny line per (iss, run, reason), repeats counted, readable from the records", async () => {
+  const p = keep(await startPaths({ standing: new FakePublisher(), mutate: fast }));
+  assert.equal((await p.admin("POST", "/admin/v1/issuers/cli/suspend", { reason: "operator" })).status, 200);
+  assert.equal((await p.admin("POST", "/admin/v1/issuers/cli/resume", { generation: 1 })).status, 200);
+  // Inside the cooldown: the first admission and ten renewals of one run, all refused.
+  const refused = (await p.admit("cli").then(() => assert.fail("admitted inside the resume cooldown"), (e: { answer: Answer }) => e.answer)) as Answer;
+  assert.equal(refused.headers["x-blacksand-refusal"], "issuer_suspended");
+  const denies = () => [...p.gateway.gw.records.replay()].map((x) => x.record).filter((r) => r.kind === "deny" && r.operation === "control.put");
+  assert.equal(denies().length, 1, "the refused admission is in the records");
+  const line = denies()[0]!;
+  assert.deepEqual([line.iss, line.reason, line.status], ["cli", "issuer_suspended", 403]);
+  assert.match(String(line.run), /^cli-/);
+  // The same run's renewals: same (iss, run, reason), no new line.
+  const signer = p.signers.cli;
+  const deadline = Number(String(line.run).slice(4).split(".")[0]);
+  for (let i = 1; i <= 10; i++) {
+    const token = signer.sign({ runId: String(line.run), sessionId: "cli-sretry", deadline, subject: "agent", grants: { allowedTools: [], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false, repos: {} }, nowSeconds: Math.floor(Date.now() / 1000) + i });
+    const r = await p.control("cli", "PUT", `/control/v1/runs/${line.run}`, { token, runKeySha256: "a".repeat(64), deadline, delegations: {} });
+    assert.equal(r.headers["x-blacksand-refusal"], "issuer_suspended");
+  }
+  assert.equal(denies().length, 1, "repeats are counted, not written");
+  // A held run's refused renewal (one that changes its key binding, 409) coalesces through the run's own denials: one line.
+  const run = await p.admit("sandbox");
+  for (let i = 0; i < 3; i++) {
+    const rebound = { ...run.renewal(Math.floor(Date.now() / 1000) + 5 + i).body, runKeySha256: "b".repeat(64) };
+    assert.equal((await p.control("sandbox", "PUT", `/control/v1/runs/${run.runId}`, rebound)).headers["x-blacksand-refusal"], "run_conflict");
+  }
+  assert.equal(denies().filter((r) => r.run === run.runId).length, 1);
+});
+
+// Protects (R4): every refused control PUT is counted once in controlRefusals, the route's own refusals (ID parsing, body
+// decoding) included, and none of them writes a line. Breaks if: an empty or malformed body, or an invalid ID, goes uncounted,
+// or a refusal that reaches the registry is counted twice.
+test("R4 a control PUT refused at the route (invalid ID, empty or malformed body) is counted once in controlRefusals, writing nothing", async () => {
+  const p = keep(await startPaths({ mutate: fast }));
+  const runs = p.gateway.gw.runs;
+  const runId = `cli-${Math.floor(Date.now() / 1000) + 600}.${"ab".repeat(8)}`;
+  const head = p.gateway.gw.records.head.seq;
+  const put = async (target: string, body?: unknown) => (await p.control("cli", "PUT", target, body)).headers["x-blacksand-refusal"];
+  assert.equal(await put(`/control/v1/runs/${runId}`), "invalid_request", "empty body");
+  assert.equal(await put(`/control/v1/runs/${runId}`, "{not json"), "invalid_request", "malformed body");
+  assert.equal(await put("/control/v1/runs/not%20an%20id", {}), "invalid_id", "invalid ID");
+  assert.equal(await put(`/control/v1/runs/${runId}`, {}), "invalid_request", "a body the registry refuses");
+  assert.deepEqual(Object.fromEntries(runs.controlRefusals), { invalid_request: 3, invalid_id: 1 });
+  assert.equal(p.gateway.gw.records.head.seq, head, "no line for any of them");
+});

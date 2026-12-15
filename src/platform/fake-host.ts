@@ -28,7 +28,7 @@ export function fakeHost(machine: FakeMachine = {}): FakeHost {
     platform: machine.platform ?? "darwin-arm64",
     uid: machine.uid ?? 501,
     home: machine.home ?? "/Users/owner",
-    node: { path: "/usr/local/lib/blacksand/node/bin/node", version: "v24.22.2" },
+    node: { path: "/usr/local/lib/blacksand/node/bin/node", version: "v26.15.0" },
     ran,
     exec(file, args, env) {
       ran.push([...(env ? Object.entries(env).map(([k, v]) => `${k}=${v}`) : []), file, ...args]);

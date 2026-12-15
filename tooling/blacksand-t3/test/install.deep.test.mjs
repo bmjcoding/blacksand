@@ -92,6 +92,7 @@ linux_setup() { step linux_setup; }
 ${noSudo ? "have() { [[ \"$1\" != sudo ]] && command -v \"$1\" >/dev/null 2>&1; }" : ""}
 sudo() { step "sudo $*"; ${sudoWorks ? "return 0" : "return 1"}; }
 setup_builder() { step setup_builder; }
+pin_node() { step pin_node; }
 setup_own_toolchain() { step setup_own_toolchain; }
 UNISOLATED=${unisolated ? 1 : 0}
 main
@@ -120,6 +121,7 @@ test("with sudo, the build account is set up and the config requires it", () => 
   assert.ok(!steps.includes("setup_own_toolchain"));
   assert.ok(steps.includes("t3 configure --role ui"), steps.join("\n"));
   assert.ok(steps.indexOf("setup_builder") < steps.indexOf("t3 update"));
+  assert.ok(steps.indexOf("setup_builder") < steps.indexOf("pin_node") && steps.indexOf("pin_node") < steps.indexOf("t3 configure --role ui"), "R3: the selected Node first again before bin/t3 runs");
   assert.doesNotMatch(result.stderr, /builds as you/);
 });
 
@@ -304,7 +306,7 @@ test("the build account's Node must meet the security floor", () => {
   const cwd = tmp();
   const result = bash(`${BUILDER_STUBS}\nsetup_builder\necho REACHED`, { cwd, env: { HOME: cwd, FAKE_OLD_NODE: "1" } });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /isn't Node 24\+ with the Oct 2026 security fixes/);
+  assert.match(result.stderr, /isn't Node 26, 26\.12\.1 or a later 26 release \(Oct 2026 security fixes\)/);
   assert.equal(fs.existsSync(path.join(cwd, "builder", ".blacksand-builder")), false);
 });
 
@@ -538,7 +540,7 @@ test("add-agent-account.sh and add-phone-service.sh run each command as another 
 
 // ------------------------------------------------------- Node and git --
 
-test("node_ok checks the given Node against the security floor", () => {
+test("A4 node_ok accepts Node 26 at or above the security floor, and no other major", () => {
   const dir = tmp();
   const fake = (version) => {
     const file = path.join(dir, `node-${version}`);
@@ -552,11 +554,40 @@ test("node_ok checks the given Node against the security floor", () => {
     return file;
   };
   const ok = (version) => bash(`node_ok ${JSON.stringify(fake(version))} -- && echo yes || echo no`).stdout.trim();
-  assert.equal(ok("24.22.1"), "yes");
-  assert.equal(ok("24.22.0"), "no");
+  assert.equal(ok("24.22.1"), "no", "under NODE_MAJOR");
   assert.equal(ok("22.23.4"), "no", "under NODE_MAJOR");
   assert.equal(ok("26.12.1"), "yes");
+  assert.equal(ok("26.15.0"), "yes");
   assert.equal(ok("26.11.9"), "no");
+  assert.equal(ok("26.12.0"), "no");
+  assert.equal(ok("27.0.0"), "no", "a later major: Node 26 only");
+  assert.equal(ok("28.1.0"), "no", "a later major: Node 26 only");
+});
+
+// Protects (A5): the Linux fallback installs the reviewed release by its pinned digest, never "latest". Breaks if: it reads a
+// moving index or checksum list, or installs a download whose digest is not the pin.
+test("A5 install_node downloads the pinned v26.15.0 by exact URL and refuses a download whose SHA-256 isn't the pin", () => {
+  const dir = tmp();
+  const log = path.join(dir, "curl.log");
+  const run = (machine, bytes) => bash(`
+uname() { [[ "$1" == -m ]] && echo ${machine} || command uname "$@"; }
+curl() { local out; while (($#)); do [[ "$1" == -o ]] && out="$2"; [[ "$1" == http* ]] && echo "$1" >>${JSON.stringify(log)}; shift; done; printf %s ${JSON.stringify(bytes)} >"$out"; }
+sha256sum() { local want file; read -r want file; [[ "$(command shasum -a 256 "$file" | cut -d' ' -f1)" == "$want" ]]; }
+tar() { :; }
+NODE_HOME=${JSON.stringify(path.join(dir, "node"))}
+install_node && echo INSTALLED`);
+  for (const machine of ["x86_64", "aarch64"]) {
+    const refused = run(machine, "not node");
+    assert.notEqual(refused.status, 0, machine);
+    assert.match(refused.stderr, /Node download failed its checksum/, machine);
+  }
+  assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), [
+    "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.xz",
+    "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-arm64.tar.xz",
+  ], "the exact pinned release, nothing else fetched");
+  assert.equal(bash('echo "$NODE_LINUX_VERSION $NODE_LINUX_SHA256_X64 $NODE_LINUX_SHA256_ARM64"').stdout.trim(),
+    "v26.15.0 8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6 9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af");
+  assert.doesNotMatch(bash("declare -f install_node").stdout, /latest|SHASUMS256/);
 });
 
 /** A git that reports `output` for --version (or fails), and records any other use in `ran`. */
@@ -623,6 +654,7 @@ brew() {
   esac
 }
 node_ok() { return 0; }
+select_node() { return 0; }
 cargo() { :; }
 op() { :; }
 PATH=${JSON.stringify(startPath(apple, path.join(brew, "bin")))}
@@ -821,4 +853,72 @@ const REAL = process.env.BLACKSAND_T3_REAL_PNPM;
 test("real pnpm: the pinned binary counts as installed", { skip: !REAL && "set BLACKSAND_T3_REAL_PNPM to the pinned pnpm (<prefix>/lib/node_modules/pnpm/pnpm)" }, () => {
   const prefix = path.resolve(REAL, "..", "..", "..", "..");
   assert.equal(bash(`pnpm_installed ${JSON.stringify(prefix)} && echo YES || echo NO`).stdout.trim(), "YES");
+});
+
+/** A `node` in a new directory of `dir` that reports `version`, to --version and to install.sh's check, and runs nothing else. */
+function fakeNodeDir(dir, version) {
+  const bin = fs.mkdtempSync(path.join(dir, `node-${version}-`));
+  const shim = [
+    `const real = globalThis.process; const versions = { ...real.versions, node: "${version}" };`,
+    'const process = new Proxy(real, { get: (t, k) => (k === "versions" ? versions : typeof t[k] === "function" ? t[k].bind(t) : t[k]) });',
+    "eval(real.env.T3B_CHECK);",
+  ].join(" ");
+  fs.writeFileSync(path.join(bin, "node"), `#!/bin/sh\nif [ "$1" = --version ]; then echo v${version}; exit 0; fi\n[ "$1" = -e ] || exit 1\nshift\nT3B_CHECK="$1"; export T3B_CHECK; shift\nexec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(shim)} "$@"\n`, { mode: 0o755 });
+  return bin;
+}
+
+const RESOLVED = `echo "SHELL=$(command -v node) $(node --version)"
+echo "CHILD=$(bash -c 'command -v node; node --version' | paste -sd ' ' -)"`;
+
+// Protects (R3): the Node install.sh selects is the one everything after it runs, in this shell and in new processes. Breaks if:
+// an older node earlier on PATH (~/.local/bin, put first again for an unisolated build) or the shell's remembered lookup of an
+// older node wins after the Linux fallback installs Node 26.
+test("R3 on Linux the selected Node runs in the shell and in a new process, ahead of an older ~/.local/bin node or a remembered lookup", () => {
+  for (const where of ["local-bin", "remembered"]) {
+    const home = tmp();
+    const nodeHome = path.join(home, "node-home");
+    const fresh = fakeNodeDir(home, "26.15.0");
+    const old = fakeNodeDir(home, "24.22.2");
+    fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+    if (where === "local-bin") fs.copyFileSync(path.join(old, "node"), path.join(home, ".local", "bin", "node"));
+    const result = bash(`
+export HOME=${JSON.stringify(home)} NODE_HOME=${JSON.stringify(nodeHome)}
+install_node() { mkdir -p "$NODE_HOME/bin" && cp ${JSON.stringify(path.join(fresh, "node"))} "$NODE_HOME/bin/node"; }
+pnpm_installed() { return 0; }
+cargo() { :; }
+PATH=${JSON.stringify(`${old}:/usr/bin:/bin`)}
+node --version >/dev/null
+linux_node
+${RESOLVED}
+setup_own_toolchain
+${RESOLVED}`, { cwd: home });
+    assert.equal(result.status, 0, `${where}: ${result.stderr}`);
+    const want = `${nodeHome}/bin/node`;
+    assert.deepEqual(result.stdout.trim().split("\n"), [`SHELL=${want} v26.15.0`, `CHILD=${want} v26.15.0`, `SHELL=${want} v26.15.0`, `CHILD=${want} v26.15.0`], where);
+  }
+});
+
+// Protects (R3): on macOS a Node 26 first on PATH (the node@26 the error message suggests) stays selected when Homebrew's bin,
+// put first for git, holds a later major. Breaks if: Homebrew's unversioned node 27 takes over after the check.
+test("R3 on macOS a Node 26 first on PATH stays the one that runs when Homebrew's bin holds Node 27", () => {
+  const dir = tmp();
+  const node26 = fakeNodeDir(dir, "26.15.0");
+  const brew = path.join(dir, "homebrew");
+  fs.mkdirSync(path.join(brew, "bin"), { recursive: true });
+  fs.copyFileSync(path.join(fakeNodeDir(dir, "27.0.0"), "node"), path.join(brew, "bin", "node"));
+  const result = bash(`
+uname() { echo Darwin; }
+xcode-select() { return 0; }
+brew() { case "$1" in --prefix) echo ${JSON.stringify(brew)} ;; *) echo "brew $*" >&2 ;; esac; }
+git_ok() { return 0; }
+git_problem() { return 0; }
+cargo() { :; }
+op() { :; }
+PATH=${JSON.stringify(`${node26}:/usr/bin:/bin`)}
+mac_setup >/dev/null
+${RESOLVED}`, { cwd: dir });
+  assert.equal(result.status, 0, result.stderr);
+  const want = `${node26}/node`;
+  assert.deepEqual(result.stdout.trim().split("\n"), [`SHELL=${want} v26.15.0`, `CHILD=${want} v26.15.0`]);
+  assert.doesNotMatch(result.stderr, /brew install/, "nothing installed: the Node 26 on PATH was kept");
 });

@@ -13,7 +13,7 @@
 //     "firewall": { "enabled": true, "stealth": true },
 //     "disk_encryption": true,
 //     "tailscale": true,
-//     "tools":  { "git": ">=2.55.0", "node": "24.x", "pnpm": "12.14.0" } }
+//     "tools":  { "git": ">=2.55.0", "node": "26.x", "pnpm": "12.14.0" } }
 //
 // Tool versions are npm ranges. sshd settings take the values sshd -G prints,
 // one string for a single-valued keyword and a list for one sshd repeats

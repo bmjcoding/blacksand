@@ -2,7 +2,7 @@
   "schema": "blacksand.v6-contract/2",
   "fixtureOnly": true,
   "versions": {"release":1,"gatewayPolicy":3,"egressPolicy":1,"signerPolicy":1,"gatewayState":1,"suspend":1,"fetch":1,"signerRpc":1,"egressState":1,"signerState":1},
-  "node": ">=24.0.0 <25.0.0",
+  "node": ">=26.0.0 <27.0.0",
   "entryPoints": {
     "gateway": "dist/main.js",
     "egress": "dist/egress.js",

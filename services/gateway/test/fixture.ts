@@ -10,7 +10,7 @@ import { createEd25519Authority, newRunId, newRunKey, runKeySha256, type Ed25519
 import type { Journal } from "../src/journal.ts";
 import { validatePolicy, type GatewayPolicy, type LoadContext } from "../src/policy.ts";
 import type { Records } from "../src/records.ts";
-import { RunRegistry } from "../src/runs.ts";
+import { RunRegistry, type RunsOptions } from "../src/runs.ts";
 import { initState, openState } from "../src/state.ts";
 import { TokenVerifier } from "../src/tokens.ts";
 
@@ -55,7 +55,7 @@ export interface Opened {
 }
 
 /** Open a state directory under `policy` and rebuild runs from its records, as the server does at start. */
-export async function openRegistry(dir: string, policy: GatewayPolicy, now: () => number): Promise<Opened> {
+export async function openRegistry(dir: string, policy: GatewayPolicy, now: () => number, extra: Partial<RunsOptions> = {}): Promise<Opened> {
   const { records, journal, volumeId } = openState(dir, { ...policy.records, now });
   records.append({ kind: "start", event: "start", volume: volumeId, image: IMAGE, policy: POLICY_SHA, torn: records.torn ?? null });
   const verifier = new TokenVerifier(policy.principals, { now, fetch: async () => Buffer.alloc(0) });
@@ -63,7 +63,7 @@ export async function openRegistry(dir: string, policy: GatewayPolicy, now: () =
     const r = policy.routes.get(op);
     return r !== undefined && (r.route === "on" || (r.route === "qualify" && policy.qualifyIssuer === iss));
   };
-  const runs = new RunRegistry({ policy, policySha256: POLICY_SHA, imageDigest: IMAGE, records, journal, verifier, now, usableOperation });
+  const runs = new RunRegistry({ policy, policySha256: POLICY_SHA, imageDigest: IMAGE, records, journal, verifier, now, usableOperation, ...extra });
   runs.rebuild();
   await runs.finishInterrupted();
   return { runs, records, journal, close: () => (runs.stop(), records.close()) };
