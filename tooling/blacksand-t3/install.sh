@@ -475,8 +475,10 @@ mac_setup() {
     brew install "${missing[@]}"
   fi
   hash -r
-  problem="$(git_problem)" || die "$problem (git on PATH: $(command -v git || echo none)). Run: brew install git"
   select_node "$node" || die "$NODE_NEED is required (found $(node --version)). Run: brew upgrade node, or, once Homebrew's node is a later major, brew install node@26 and put \"\$(brew --prefix node@26)/bin\" first on PATH"
+  # Git is checked on the PATH the rest of the install uses: the selected Node's
+  # directory is first now, and may hold a git of its own (F3).
+  problem="$(git_problem)" || die "$problem (git on PATH: $(command -v git || echo none)). Run: brew install git$([[ "$(command -v git)" == "$NODE_BIN/git" ]] && echo ", and remove the older git from $NODE_BIN, the selected Node's directory, which stays first on PATH")"
 
   if bin/t3 signing status | grep -q "not set up"; then
     have op || { say "Installing the 1Password CLI"; brew install --cask 1password-cli; }
@@ -526,6 +528,8 @@ install_node() {
 linux_node() {
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$NODE_HOME/bin:$PATH"
   select_node && return
+  # The Node 26 an earlier run installed, behind an older one on PATH: no second download.
+  select_node "$NODE_HOME/bin/node" && return
   install_node
   select_node "$NODE_HOME/bin/node" || die "the Node installed in $NODE_HOME isn't $NODE_NEED"
 }

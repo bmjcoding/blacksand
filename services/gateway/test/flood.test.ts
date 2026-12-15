@@ -8,7 +8,7 @@ import { test } from "node:test";
 
 import { besideFlood } from "./flood.ts";
 
-const options = (call: () => Promise<number>, work: () => Promise<string>) => ({ call, work, refused: (s: number) => s === 403, lanes: 4, startAfter: 16, minRefusals: 40, maxAttempts: 1000 });
+const options = (call: (signal: AbortSignal) => Promise<number>, work: () => Promise<string>) => ({ call, work, refused: (s: number) => s === 403, lanes: 4, startAfter: 16, minRefusals: 40, maxAttempts: 1000 });
 const tick = () => new Promise((r) => setImmediate(r));
 
 test("R5 a flood lane failing after the startup barrier fails the run at once, while the work is stalled, and every lane settles", { timeout: 5_000 }, async () => {
@@ -31,4 +31,24 @@ test("R5 a failure before the barrier fails the run without starting the work; a
   const ok = await besideFlood(options(async () => (await tick(), 403), async () => (await tick(), "done")));
   assert.equal(ok.result, "done");
   assert.ok(ok.atStart >= 16 && ok.refusals >= 40, JSON.stringify(ok));
+});
+
+// Protects (round 3 Astra F4): the first lane failure aborts flood calls still in flight, so cleanup settles every lane at once
+// and the first error is the one reported. Breaks if: cleanup waits on a call that never answers (the test HTTP helper has no
+// deadline of its own), so a failure hangs until the outer test's timeout.
+test("F4 a lane failure aborts the flood calls in flight: with call 23 held open and call 24 answered 401, the helper rejects at once", { timeout: 5_000 }, async () => {
+  let calls = 0;
+  let held: AbortSignal | null = null;
+  const call = (signal: AbortSignal) => {
+    const n = ++calls;
+    if (n === 23) {
+      held = signal;
+      // Never answered: only the abort settles it.
+      return new Promise<number>((_, reject) => signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    }
+    return tick().then(() => (n >= 24 ? 401 : 403));
+  };
+  const stalled = () => new Promise<string>(() => {});
+  await assert.rejects(besideFlood({ ...options(call, stalled), lanes: 16 }), /answered 401, not refused/, "the first error, not the abort");
+  assert.equal((held as AbortSignal | null)?.aborted, true, "call 23 was aborted, never released");
 });

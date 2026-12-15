@@ -72,7 +72,7 @@ test("eight streams finish beside a flooding killed run, with bounded denies, a 
   // the streams too; attempts are bounded, and so is the test.
   const firstBytes: number[] = [];
   const { result: streams, atStart: deniedAtStart, atEnd: deniedAtEnd, refusals: denied } = await besideFlood({
-    call: async () => (await s.messages(killed.runKey)).status,
+    call: async (signal) => (await s.messages(killed.runKey, { signal })).status,
     refused: (status) => status === 403 || status === 0,
     lanes: 16, startAfter: 16, minRefusals: 100, maxAttempts: 50_000,
     work: () => Promise.all(runs.map(async (run) => {
