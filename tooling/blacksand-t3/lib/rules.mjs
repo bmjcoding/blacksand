@@ -1991,14 +1991,15 @@ export const makeRules = ({ updater }) => [
   },
   {
     id: "provider/blacksand-provider-versions-advisory",
-    why: "Feed locally verified 4h-gated provider versions into versionAdvisory when live npm checks are off",
+    why: "Feed locally verified 4h-gated provider versions into versionAdvisory when live checks are off",
     file: "packages/provider-core/src/server/maintenanceResolver.ts",
     edits: [
       {
         find: 'import * as NodeCrypto from "node:crypto";\n',
         replace:
           'import * as NodeCrypto from "node:crypto";\n' +
-          'import { readBlacksandProviderVersion } from "./blacksandProviderVersions.ts";\n',
+          'import { isBlacksandVersionNewer, readBlacksandProviderChannel, readBlacksandProviderVersion } from "./blacksandProviderVersions.ts";\n' +
+          'export { isBlacksandVersionNewer, readBlacksandProviderChannel, readBlacksandProviderVersion };\n',
       },
       {
         find:
@@ -2019,17 +2020,208 @@ export const makeRules = ({ updater }) => [
           "      snapshot.enabled && snapshot.installed && Boolean(currentVersion)\n" +
           "        ? readBlacksandProviderVersion(capabilities.packageName)\n" +
           "        : null;\n" +
+          "    const latestVersion = localAdvisory?.latestVersion ?? capabilities.latestVersion ?? undefined;\n" +
           "    return {\n" +
           "      ...snapshot,\n" +
           "      versionAdvisory: createProviderVersionAdvisory({\n" +
           "        driver: snapshot.driver,\n" +
           "        currentVersion,\n" +
-          "        ...(localAdvisory ? { latestVersion: localAdvisory.latestVersion } : {}),\n" +
+          "        ...(latestVersion ? { latestVersion } : {}),\n" +
           "        checkedAt: localAdvisory?.checkedAt ?? snapshot.checkedAt,\n" +
           "        maintenanceCapabilities: capabilities,\n" +
           "      }),\n" +
           "    };\n" +
           "  }\n",
+      },
+    ],
+  },
+  {
+    id: "provider/blacksand-provider-versions-antigravity",
+    why: "Feed locally verified 4h-gated Antigravity channel advisories when live provider update checks are off",
+    file: "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+    edits: [
+      {
+        find:
+          "import {\n" +
+          "  createProviderVersionAdvisory,\n",
+        replace:
+          "import {\n" +
+          "  createProviderVersionAdvisory,\n" +
+          "  isBlacksandVersionNewer,\n" +
+          "  readBlacksandProviderChannel,\n",
+      },
+      {
+        find:
+          "    let activeObservation: AntigravityActiveObservation | undefined;\n" +
+          "    const resolveMaintenance = Effect.gen(function* () {\n" +
+          "      const state = yield* managedRuntimeState;\n" +
+          "      if (state === undefined) return manualAntigravityMaintenance;\n" +
+          "      // Resolving can spawn PATH probes; a disabled instance must not launch `agy`.\n" +
+          "      if (!settings.enabled) {\n" +
+          "        return antigravityManagedMaintenanceCapabilities(state, updateManagedRuntime);\n" +
+          "      }\n" +
+          "      const resolved = yield* installation\n" +
+          "        .resolve(settings.binaryPath, processEnvironment)\n" +
+          "        .pipe(Effect.option);\n" +
+          "      if (Option.isSome(resolved)) {\n" +
+          "        if (resolved.value.source === \"path\") {\n",
+        replace:
+          "    let activeObservation: AntigravityActiveObservation | undefined;\n" +
+          "    const blacksandEligibleLocalVersion = Effect.gen(function* () {\n" +
+          "      const localAdvisory = readBlacksandProviderChannel(\"antigravity\");\n" +
+          "      if (!localAdvisory) return null;\n" +
+          "      const compat = yield* installation.compatibility(localAdvisory.latestVersion);\n" +
+          "      return compat?.status === \"broken\" || compat?.status === \"unsupported\"\n" +
+          "        ? null\n" +
+          "        : localAdvisory.latestVersion;\n" +
+          "    });\n" +
+          "    const blacksandManagedState = (\n" +
+          "      state: ProviderInstallState | undefined,\n" +
+          "      localVersion: string | null,\n" +
+          "    ): ProviderInstallState | undefined => {\n" +
+          "      if (!state || state.installedVersion == null || !localVersion) return state;\n" +
+          "      const base = state.version ?? state.installedVersion;\n" +
+          "      const version = isBlacksandVersionNewer(base, localVersion) ? localVersion : base;\n" +
+          "      return { ...state, version };\n" +
+          "    };\n" +
+          "    const resolveMaintenance = Effect.gen(function* () {\n" +
+          "      const rawState = yield* managedRuntimeState;\n" +
+          "      if (rawState === undefined) return manualAntigravityMaintenance;\n" +
+          "      const checksEnabled = yield* updateChecksEnabled;\n" +
+          "      const state = checksEnabled\n" +
+          "        ? rawState\n" +
+          "        : (blacksandManagedState(rawState, yield* blacksandEligibleLocalVersion) ?? rawState);\n" +
+          "      // Resolving can spawn PATH probes; a disabled instance must not launch `agy`.\n" +
+          "      if (!settings.enabled) {\n" +
+          "        return antigravityManagedMaintenanceCapabilities(state, updateManagedRuntime);\n" +
+          "      }\n" +
+          "      const resolved = yield* installation\n" +
+          "        .resolve(settings.binaryPath, processEnvironment)\n" +
+          "        .pipe(Effect.option);\n" +
+          "      if (Option.isSome(resolved)) {\n" +
+          "        if (resolved.value.source === \"path\") {\n",
+      },
+      {
+        find:
+          "    const classifyModels = (draft: ServerProviderDraft) =>\n" +
+          "      Effect.all([\n" +
+          "        currentCatalog,\n" +
+          "        managedRuntimeState,\n" +
+          "        installation.latestVersion,\n" +
+          "        updateChecksEnabled,\n" +
+          "      ]).pipe(\n" +
+          "        Effect.map(([catalog, state, manifestLatestVersion, checksEnabled]) => {\n" +
+          "          const listed = draft.models.map((model) => model.slug);\n" +
+          "          const snapshot = stampIdentity(\n" +
+          "            // The manifest default can be a runtime 1.3 ID; it marks the listed model it belongs to.\n" +
+          "            ModelCatalog.applyModelCatalog(draft, catalog, {\n" +
+          "              family: (slug) =>\n" +
+          "                listed.includes(slug) ? slug : (legacyAntigravityFamily(listed, slug) ?? slug),\n" +
+          "            }),\n" +
+          "          );\n" +
+          "          // A discarded failed check keeps the ready draft, so keep the observation that produced\n" +
+          "          // it; an accepted missing-runtime result marks the draft not installed.\n" +
+          "          const observation = draft.installed ? activeObservation : undefined;\n" +
+          "          const canInstall =\n" +
+          "            installation.supported &&\n" +
+          "            settings.binaryPath.trim() === \"\" &&\n" +
+          "            !(observation?.pathCompatible ?? false);\n" +
+          "          return withVersionAdvisory({\n" +
+          "            snapshot: {\n" +
+          "              ...snapshot,\n" +
+          "              setup: {\n" +
+          "                ...snapshot.setup,\n" +
+          "                canAuthenticate: snapshot.setup?.canAuthenticate ?? true,\n" +
+          "                canInstall,\n" +
+          "              },\n" +
+          "            },\n" +
+          "            state: checksEnabled ? state : undefined,\n" +
+          "            manifestLatestVersion: checksEnabled ? manifestLatestVersion : null,\n" +
+          "            activeObservation: observation,\n" +
+          "            runManagedUpdate: updateManagedRuntime,\n" +
+          "          });\n" +
+          "        }),\n" +
+          "      );\n",
+        replace:
+          "    const classifyModels = (draft: ServerProviderDraft) =>\n" +
+          "      Effect.all([\n" +
+          "        currentCatalog,\n" +
+          "        managedRuntimeState,\n" +
+          "        installation.latestVersion,\n" +
+          "        updateChecksEnabled,\n" +
+          "      ]).pipe(\n" +
+          "        Effect.flatMap(([catalog, state, manifestLatestVersion, checksEnabled]) =>\n" +
+          "          Effect.gen(function* () {\n" +
+          "            const listed = draft.models.map((model) => model.slug);\n" +
+          "            const snapshot = stampIdentity(\n" +
+          "              // The manifest default can be a runtime 1.3 ID; it marks the listed model it belongs to.\n" +
+          "              ModelCatalog.applyModelCatalog(draft, catalog, {\n" +
+          "                family: (slug) =>\n" +
+          "                  listed.includes(slug) ? slug : (legacyAntigravityFamily(listed, slug) ?? slug),\n" +
+          "              }),\n" +
+          "            );\n" +
+          "            // A discarded failed check keeps the ready draft, so keep the observation that produced\n" +
+          "            // it; an accepted missing-runtime result marks the draft not installed.\n" +
+          "            const observation = draft.installed ? activeObservation : undefined;\n" +
+          "            const canInstall =\n" +
+          "              installation.supported &&\n" +
+          "              settings.binaryPath.trim() === \"\" &&\n" +
+          "              !(observation?.pathCompatible ?? false);\n" +
+          "            const localVersion = !checksEnabled && draft.enabled && draft.installed\n" +
+          "              ? yield* blacksandEligibleLocalVersion\n" +
+          "              : null;\n" +
+          "            return withVersionAdvisory({\n" +
+          "              snapshot: {\n" +
+          "                ...snapshot,\n" +
+          "                setup: {\n" +
+          "                  ...snapshot.setup,\n" +
+          "                  canAuthenticate: snapshot.setup?.canAuthenticate ?? true,\n" +
+          "                  canInstall,\n" +
+          "                },\n" +
+          "              },\n" +
+          "              state: checksEnabled\n" +
+          "                ? state\n" +
+          "                : localVersion\n" +
+          "                  ? blacksandManagedState(state, localVersion)\n" +
+          "                  : undefined,\n" +
+          "              manifestLatestVersion: checksEnabled ? manifestLatestVersion : localVersion,\n" +
+          "              activeObservation: observation,\n" +
+          "              runManagedUpdate: updateManagedRuntime,\n" +
+          "            });\n" +
+          "          }),\n" +
+          "        ),\n" +
+          "      );\n",
+      },
+    ],
+  },
+  {
+    id: "provider/blacksand-provider-versions-muse",
+    why: "Feed locally verified 4h-gated Muse channel advisories when live provider update checks are off",
+    file: "packages/provider-muse/src/server/maintenance.ts",
+    edits: [
+      {
+        find:
+          "import {\n" +
+          "  enrichProviderSnapshotWithVersionAdvisory,\n",
+        replace:
+          "import {\n" +
+          "  enrichProviderSnapshotWithVersionAdvisory,\n" +
+          "  readBlacksandProviderChannel,\n",
+      },
+      {
+        find:
+          "  const latestVersion =\n" +
+          "    input.enableProviderUpdateChecks && snapshot.enabled && snapshot.installed && snapshot.version\n" +
+          "      ? yield* latestMuseVersion(input.environment)\n" +
+          "      : null;\n",
+        replace:
+          "  const latestVersion =\n" +
+          "    snapshot.enabled && snapshot.installed && snapshot.version\n" +
+          "      ? input.enableProviderUpdateChecks\n" +
+          "        ? yield* latestMuseVersion(input.environment)\n" +
+          "        : (readBlacksandProviderChannel(`muse:${input.environment.MUSE_CHANNEL || \"muse-stable\"}`)\n" +
+          "            ?.latestVersion ?? null)\n" +
+          "      : null;\n",
       },
     ],
   },

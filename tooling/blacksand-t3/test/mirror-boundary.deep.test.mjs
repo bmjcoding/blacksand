@@ -105,6 +105,10 @@ cp.spawn = (command, args, opts) => {
   return realSpawn(process.execPath, ["-e", "process.exit(0)"], { cwd: "/", stdio: ["ignore", "pipe", "pipe"] });
 };
 syncBuiltinESMExports();
+const prevT3bHome = process.env.BLACKSAND_T3_HOME;
+const prevBuilderLock = process.env.BLACKSAND_T3_BUILDER_LOCK;
+process.env.BLACKSAND_T3_HOME = path.join(dir, "t3b-home");
+process.env.BLACKSAND_T3_BUILDER_LOCK = path.join(dir, "builder.lock");
 const upstream = await import("../lib/upstream.mjs");
 const util = await import("../lib/util.mjs");
 const { runAsBuilder } = await import("../lib/builder.mjs");
@@ -117,24 +121,43 @@ const section = (start, end) => {
 };
 const quiet = () => {};
 const pin = { ref: tag, sha };
+const pinPolicy = { version: 2, channels: { nightly: { mode: "pinned", ...pin } } };
 function cli(extra = {}) {
   return vm.createContext({
     ...upstream, ...util, runAsBuilder,
     console: { log: quiet }, log: quiet, progress: quiet, emit: quiet,
-    requireBuilder: quiet, CURRENT: "current", LAST_FAILURE: "last-failure", readJson: () => ({}), readPending: () => null,
-    pinnedFor: () => pin, appChannel: () => "nightly", blacksandDigest: () => "b".repeat(40),
-    expectedBuild: () => null, isExpectedBuild: () => true, recordFailure: quiet, clearFailure: quiet,
+    requireBuilder: quiet, CURRENT: "current", LAST_FAILURE: "last-failure", RECEIPT: "receipt",
+    readJson: () => ({}), readPending: () => null, readPin: () => pinPolicy,
+    channelEntry: (_p, ch) => pinPolicy.channels[ch] ?? null,
+    policyFor: (ch) => pinPolicy.channels[ch] ?? null,
+    requirePinned: quiet, compareRefs: () => 0,
+    appChannel: () => "nightly", blacksandDigest: () => "b".repeat(40),
+    policyDigest: () => "p".repeat(64), repoHeadCommit: () => null,
+    expectedBuild: () => null, isExpectedBuild: () => true,
+    recordFailure: quiet, clearFailure: quiet, recordVerdict: quiet,
+    clearNeedsState: quiet, recordCapsuleAndNeeds: () => ({ driftId: null, shouldNotify: false }),
+    readNeedsState: () => null, uiEvaluationProjection: () => null, evaluationRepoRoot: () => null,
+    publishHostStatus: quiet, emitOsc7501: quiet, refreshProviders: async () => {},
+    classifyError: () => ({ needs: "retry", reasonClass: "error" }),
+    isPendingEligible: () => false, readActivationReceipt: () => null, verifyActivationReceipt: () => ({ ok: false }),
+    verifyBuildCheckout: () => ({ result: "verified", head: null, message: "fixture signed pin" }),
+    installConfig: null,
     platform: { isRunning: () => false, notify: quiet },
     acquireLock: async () => quiet, process: { exitCode: 0 },
     ...extra,
   });
 }
-const fetchBody = section("async function fetchUpstream()", "/** Reads `pnpm-lock.yaml`");
+const fetchBody = section("async function fetchUpstream({ verifiedHead = null } = {})", "/** Reads `pnpm-lock.yaml`");
 const targetBody = section("function target(opts, current)", "/** Downloads the pricing");
-const updateBody = section("async function buildStageVerifyAndActivate(build, current, opts)", "/**\n * Single owner command");
+const authBody = section("function authorizePolicy({ channel, ref = null, requireClean = true })", "/** Single eligibility predicate");
+const updateBody = section("async function buildStageVerifyAndActivate(build, current, opts, { lockText = null, verifiedHead = null } = {})", "/**\n * Single owner command");
 const choose = async (context, current = {}) => vm.runInContext(`${targetBody}\ntarget({}, ${JSON.stringify(current)})`, context);
 
 after(() => {
+  if (prevT3bHome === undefined) delete process.env.BLACKSAND_T3_HOME;
+  else process.env.BLACKSAND_T3_HOME = prevT3bHome;
+  if (prevBuilderLock === undefined) delete process.env.BLACKSAND_T3_BUILDER_LOCK;
+  else process.env.BLACKSAND_T3_BUILDER_LOCK = prevBuilderLock;
   cp.spawnSync = realSpawnSync; cp.spawn = realSpawn; fs.existsSync = realExists;
   syncBuiltinESMExports();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -158,11 +181,11 @@ test("fresh pinned update reads the builder-private mirror after a successful pr
   const context = cli({
     chooseTarget: async () => ({ ...await choose(context), held: [] }),
     platform: { isRunning: () => false, notify: quiet }, installConfig: { role: "ui" },
-    verifyHead: () => { verified++; return { result: "verified", message: "fixture signed pin" }; },
+    verifyBuildCheckout: () => { verified++; return { result: "verified", head: null, message: "fixture signed pin" }; },
     buildUpstream: async (...args) => { built = args; throw new Error("fixture build stop"); },
     fs: { rmSync: quiet },
   });
-  await vm.runInContext(`${fetchBody}\n${updateBody}\nupdate({ force: true, 'stage-only': true })`, context);
+  await vm.runInContext(`${fetchBody}\n${authBody}\n${updateBody}\nupdate({ force: true, 'stage-only': true })`, context);
   assert.equal(context.process.exitCode, 1, "the deliberate stop reaches update's failure handler");
   assert.equal(workerFetches, 1);
   assert.equal(mutations, 1, "only the explicit worker fetch syncs its snapshot");
@@ -254,13 +277,16 @@ test("missing/invalid metadata never becomes a pin, zero timestamp or a successf
   } finally { output = null; }
   failure = { status: 1, stdout: "", stderr: "sudo: permission denied" };
   try {
+    const errors = [];
     const context = cli({
       fetchUpstream: async () => {},
-      verifyHead: () => assert.fail("unavailable metadata cannot become a verified pin"),
+      emit: (event) => errors.push(event),
       buildUpstream: () => assert.fail("unavailable metadata cannot build"),
     });
     context.chooseTarget = async () => ({ ...await choose(context), held: [] });
-    await assert.rejects(vm.runInContext(`${updateBody}\nupdate({})`, context), /permission denied/);
+    await vm.runInContext(`${authBody}\n${updateBody}\nupdate({})`, context);
+    assert.equal(context.process.exitCode, 1);
+    assert.match(errors.find((e) => e.type === "error")?.message ?? "", /permission denied/);
     context.emit = () => assert.fail("an unavailable mirror cannot report an offline offer");
     await assert.rejects(vm.runInContext(`${section("async function cmdPoll(opts)", "\nconst waitFor =")}\ncmdPoll({ offline: true, json: true })`, context), /permission denied/);
   } finally { failure = null; }
