@@ -58,7 +58,7 @@ export function testFiles(tier: Tier): string[] {
   return all.filter((file) => tier === "all" || isDeep(file) === (tier === "deep")).sort();
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const [tier, ...options] = process.argv.slice(2);
   if (!TIERS.includes(tier as Tier)) {
     console.error(`usage: node scripts/test.ts ${TIERS.join("|")} [node --test options]`);

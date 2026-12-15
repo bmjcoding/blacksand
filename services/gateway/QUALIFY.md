@@ -2,7 +2,7 @@
 
 A route moves from `qualify` to `on` only when the owner has qualified it (spec §9) and signed a new policy commit that carries
 its `qualified` record. Registration, owner approval and successful qualification are three separate facts. No test in this
-repository qualifies a route: socket, cluster and stub tests prove the gateway's handling, and only this owner procedure can
+repository qualifies a route: socket and stub tests prove the gateway's handling, and only this owner procedure can
 authorize production (§10 "Owner suite").
 
 Qualify each client, billing class, grant kind and operation separately. Any change to the client binary or version, the gateway
@@ -10,16 +10,15 @@ image, the launch profile or the route's contract needs a new qualification.
 
 ## What you need
 
-- An isolated gateway installation for qualification: its own host or cluster namespace, its own state directory, no production
-  callers.
+- An isolated gateway installation for qualification: its own host, its own state directory, no production callers.
 - A signed qualification policy: `qualifyIssuer` names its one issuer, the route is `"route": "qualify"`, the provider's
   `acknowledgement` matches §3.4, and `qualified` is `null`. Set the route's `fixtures.qualificationUserAgent` to the exact
   User-Agent of the pinned client version (§4.3); the gateway learns or sends no other string.
-- The pinned client binary and its version, and a tools directory whose `bin/` holds it under the adapter's binary name (`claude`,
-  `codex`, `grok`, `muse`, `agy`), as the client image mounts it in the sandbox.
+- The pinned client binary and its version, and a tools directory whose `bin/` holds it under the client's binary name (`claude`,
+  `codex`, `grok`, `muse`, `agy`). The capture puts that `bin/` first on the client's `PATH`.
 - The gateway image digest (`sha256:<64 hex>`).
-- The launch profile: the client's own (`src/profiles.ts`), written as JSON. Do not write one by hand; a launch uses exactly this
-  template, rendered by the same function the capture uses (`renderTemplate` in `src/qualify.ts`):
+- The launch profile: the client's own (`src/profiles.ts`), written as JSON. Do not write one by hand. The capture renders this
+  template with `renderProfile` (`src/qualify.ts`):
 
   ```sh
   node --input-type=module -e 'import { clientNamed, launchProfile } from "./services/gateway/src/profiles.ts";
@@ -27,7 +26,14 @@ image, the launch profile or the route's contract needs a new qualification.
   ```
 
   Its hash is `qualified.profileSha256`. A change to the client's script, files or environment changes the hash and needs a new
-  qualification.
+  qualification (`test/profiles.test.ts` pins each client's hash).
+
+  Nothing else in this repository renders the template. A VM run on the Builder is `blacksand-run -- <client> …`: it starts the
+  client exactly as given, adding only the run's carriers (`BLACKSAND_RUN_TOKEN_FILE`, `BLACKSAND_RUN_ID`, `BLACKSAND_RUN_KEY`,
+  `BLACKSAND_GATEWAY_URL`) to the environment it inherits. The client's settings inside the VM (its base URL, CA, config files
+  and flags) are dotfiles' client configuration, outside this repository. So the hash names what was captured; that the VM
+  launches the same settings is yours to check in step 1, by comparing dotfiles' configuration for the client with this profile
+  rendered.
 - A dedicated grant for the provider, or the grant's other home stopped for the duration.
 - For the capture: a stub CA certificate, and a server certificate and key it signs whose names include the route's vendor host
   (for example `api.anthropic.com`) and `127.0.0.1`. Make them yourself and keep them out of every trust store but the capture's.
@@ -37,6 +43,7 @@ image, the launch profile or the route's contract needs a new qualification.
 
 Install the signed `qualify` policy on the isolated gateway. Production refuses this state, so it cannot leak into a live
 installation. Pin and write down the client binary and version, the gateway image, the launch profile and the route.
+Check that dotfiles' configuration for the client in the VM sets what the rendered launch profile sets, and nothing it doesn't.
 
 ## Step 2: capture against a stub
 
@@ -54,7 +61,7 @@ node services/gateway/scripts/qualify-capture.ts \
   --out capture/ [--prompt "write a haiku"] [--model <model>]
 ```
 
-The profile's placeholders, and what the capture fills them with (the sandbox fills the same names with its own values):
+The profile's placeholders, and what the capture fills them with:
 
 | Placeholder | Capture value |
 |---|---|
@@ -115,7 +122,7 @@ nothing about billing, limits, refresh, the vendor's acceptance of the call, or 
 
 ## Step 3: live
 
-Restore the candidate vendor destination. Verify that only the run key is present in the sandbox. Use your actual login.
+Restore the candidate vendor destination. Verify that only the run key is present in the VM. Use your actual login.
 Complete a multi-turn coding task including a local tool, a large request and a stream. Inspect refusals (`GET
 /admin/v1/records`) and hidden client retries. Inventory each call, side calls and usage commands included, as relayed, disabled
 locally or refused in the table in `evidence.md`. No required feature may silently disappear.
@@ -155,7 +162,7 @@ the route's contract. Nothing else enables a route: no API, no tool, no automati
 | Codex | Confirm account selection, native JSON refresh and the named limit headers/events. Capture the actual status operation |
 | Grok | Check the shell command, base, both marks and compression on small and large requests. Exercise the billing command. Require a paid-plan signal from a genuine read if inference lacks one |
 | Muse | Apply §5.4 exactly. No successful result outside this route counts; any failed prerequisite means Muse is unsupported |
-| Antigravity | Linux sandbox with the §5.4 settings. Refuse each non-inference row in turn and keep only the required ones. Capture the refresh registration. Confirm subscription billing from the quota summary |
+| Antigravity | Linux VM with the §5.4 settings. Refuse each non-inference row in turn and keep only the required ones. Capture the refresh registration. Confirm subscription billing from the quota summary |
 | Usage reads (b), (c) | Separately qualify the exact read, grant, path and projection. A CLI read (b) requires an emitted request and a working reduced reply. Test an owner check (c) through isolated admin only, with one GET and zero follow-ups (the `owner-check` capture above) |
 
 What each gate proves and where it stops: the capture proves header and field handling; the live task proves the client works
