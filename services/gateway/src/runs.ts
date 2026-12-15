@@ -68,8 +68,9 @@ export interface Attempt {
 }
 
 const key = (iss: string, runId: string): string => `${iss}\n${runId}`;
-/** How many distinct (iss, run, reason) control refusals of unheld runs are recorded before repeats are only counted. */
+/** How many runs the registry does not hold may have first control refusals tracked; past it, new ones are only counted. */
 const CONTROL_DENIALS_MAX = 10_000;
+const bump = (counts: Map<string, number>, reason: string, by = 1): void => void counts.set(reason, Math.min(Number.MAX_SAFE_INTEGER, (counts.get(reason) ?? 0) + by));
 /** A suspended issuer's refusal, the same before and after a restart (addendum §3 step 3). */
 const suspended = (): Refusal => new Refusal(403, "issuer_suspended", "The issuer is suspended.");
 /** The one answer for a run key that resolves to nothing on this path: unknown and wrong-path keys are indistinguishable. */
@@ -198,6 +199,8 @@ export interface RunsOptions {
   usableOperation: (iss: string, operation: string) => boolean;
   /** The grant store's blocked flag (an unfinished loosening of a grant file). */
   grantsBlocked?: () => boolean;
+  /** How many runs not held may have first control denials tracked (default CONTROL_DENIALS_MAX; tests lower it). */
+  controlDenialsMax?: number;
 }
 
 /** Restore intents in the record stream with no `restore` or `restore-failed` after them, by issuer and session. */
@@ -274,8 +277,14 @@ export class RunRegistry {
   readonly #credentialEnds = new Map<string, { use(n?: number): void; release(): void }>();
   /** Saturating counts of refusals before authentication: memory only (S §8.2). */
   readonly unauthenticated = new Map<string, number>();
-  /** First refusals of control PUTs for runs the registry does not hold, by (iss, run, reason): see `#controlDeny`. */
-  readonly #controlDenials = new Map<string, number>();
+  /** Saturating counts of refused control PUTs that leave no record line, by reason: memory only (S §8.2). See `admit`. */
+  readonly controlRefusals = new Map<string, number>();
+  /**
+   * First control-PUT refusals, by (iss, run), of runs the registry does not hold: each reason's count, its first line written.
+   * Rebuilt from the records on restart and handed to the run when it is admitted or closed, so a reason never gets a second
+   * first line (S §8.2).
+   */
+  readonly #unheldDenials = new Map<string, { deadline: number; reasons: Map<string, number> }>();
   #timers = new Map<string, NodeJS.Timeout>();
 
   constructor(options: RunsOptions) {
@@ -494,8 +503,12 @@ export class RunRegistry {
       run = new Run(r.iss!, r.run!, typeof r.session === "string" ? r.session : "", Number(r.deadline));
       run.firstSeq = r.seq;
       this.#runs.set(k, run);
+      this.#adoptDenials(run);
     }
-    if (!run) return;
+    if (!run) {
+      if (r.kind === "deny" && typeof r.reason === "string") this.#replayUnheldDenial(r.iss!, r.run!, r.reason);
+      return;
+    }
     if (r.kind === "control") {
       if (r.event === "admit") {
         this.#reserve(String(r.keyHash), r.iss!, r.run!, Number(r.deadline));
@@ -623,49 +636,88 @@ export class RunRegistry {
     return out;
   }
 
-  /** PUT /control/v1/runs/:runId by an authenticated issuer. */
+  /**
+   * PUT /control/v1/runs/:runId by an authenticated issuer. A refusal leaves a record line only once the issuer's token has
+   * verified and names this run and deadline: then the first per (iss, run, reason) is written, as a data-plane refusal is (S §8.2
+   * `deny`; the Linux VM Node 26 rerun found ten refused PUTs had left nothing to read). Before that point the ID is the caller's
+   * and is never written: the refusal is counted in `controlRefusals` only.
+   */
   async admit(iss: string, runId: string, body: unknown): Promise<{ runId: string; sessionId: string; leaseExpiresAt: string; policySha256: string; imageDigest: string }> {
-    const idDeadline = this.checkId(iss, runId);
+    const bound: { deadline?: number } = {};
     try {
-      return await this.#admit(iss, runId, idDeadline, body);
+      return await this.#admit(iss, runId, body, bound);
     } catch (error) {
-      if (error instanceof Refusal) this.#controlDeny(iss, runId, error);
+      if (error instanceof Refusal && error.status !== 499) {
+        if (bound.deadline === undefined) bump(this.controlRefusals, error.code);
+        else this.#controlDeny(iss, runId, bound.deadline, error);
+      }
       throw error;
     }
   }
 
   /**
-   * A refused admission or renewal PUT (an ID that passed `checkId`) leaves the first refusal per (iss, run, reason) in the
-   * records, as a data-plane refusal does (S §8.2 `deny`; Linux VM Node 26 rerun: ten refused PUTs had left nothing to read).
-   * A run the registry holds coalesces through its own denials; any other through a bounded map, past which repeats are only
-   * counted. A line that cannot be written leaves the refusal as it was.
+   * A refused PUT whose token verified for this run. A run the registry holds coalesces through its own denials, unless it is
+   * closing or ended: its receipt is frozen, so the refusal is counted outside it. Any other run through `#unheldDenials`, bounded
+   * by `controlDenialsMax` runs. A refusal is marked written only once its line is; one that cannot be written, or arrives past
+   * the bound, is counted in `controlRefusals`.
    */
-  #controlDeny(iss: string, runId: string, refusal: Refusal): void {
-    if (refusal.status === 499) return;
+  #controlDeny(iss: string, runId: string, deadline: number, refusal: Refusal): void {
+    const k = key(iss, runId);
+    const run = this.#runs.get(k);
+    if (run && (run.state === "closing" || run.state === "ended")) return bump(this.controlRefusals, refusal.code);
     try {
-      const run = this.#runs.get(key(iss, runId));
       if (run) return this.deny(run, refusal.code, refusal.status, "control.put");
-      const k = `${key(iss, runId)}\n${refusal.code}`;
-      const seen = this.#controlDenials.get(k);
-      if (seen !== undefined) return void this.#controlDenials.set(k, Math.min(Number.MAX_SAFE_INTEGER, seen + 1));
-      if (this.#controlDenials.size >= CONTROL_DENIALS_MAX) return void this.unauthenticated.set(refusal.code, (this.unauthenticated.get(refusal.code) ?? 0) + 1);
-      this.#controlDenials.set(k, 1);
+      const entry = this.#unheldDenials.get(k);
+      if (entry?.reasons.has(refusal.code)) return bump(entry.reasons, refusal.code);
+      if (!entry && this.#unheldDenials.size >= (this.#o.controlDenialsMax ?? CONTROL_DENIALS_MAX)) {
+        const nowS = Math.floor(this.#o.now() / 1000);
+        for (const [other, e] of this.#unheldDenials) if (e.deadline <= nowS) this.#unheldDenials.delete(other);
+        if (this.#unheldDenials.size >= (this.#o.controlDenialsMax ?? CONTROL_DENIALS_MAX)) return bump(this.controlRefusals, refusal.code);
+      }
       this.write({ kind: "deny", event: "deny", iss, run: runId, reason: refusal.code, status: refusal.status, operation: "control.put" });
+      const held = entry ?? { deadline, reasons: new Map<string, number>() };
+      held.reasons.set(refusal.code, 1);
+      this.#unheldDenials.set(k, held);
     } catch {
-      // Records unavailable: the caller still gets its refusal.
+      // Records unavailable: the caller still gets its refusal, and the next one tries the line again.
+      bump(this.controlRefusals, refusal.code);
     }
   }
 
-  async #admit(iss: string, runId: string, idDeadline: number, body: unknown): Promise<{ runId: string; sessionId: string; leaseExpiresAt: string; policySha256: string; imageDigest: string }> {
+  /** A replayed `deny` line of a run not (yet) held: its reason was written, unless the run's deadline has passed. */
+  #replayUnheldDenial(iss: string, runId: string, reason: string): void {
+    const prefix = this.#o.policy.principals.get(iss)?.prefix;
+    const deadline = prefix === undefined ? null : runIdDeadline(runId, prefix);
+    if (deadline === null || deadline <= Math.floor(this.#o.now() / 1000)) return;
+    const k = key(iss, runId);
+    const entry = this.#unheldDenials.get(k) ?? { deadline, reasons: new Map<string, number>() };
+    entry.reasons.set(reason, Math.max(1, entry.reasons.get(reason) ?? 0));
+    this.#unheldDenials.set(k, entry);
+  }
+
+  /** A run entering the registry takes over the first refusals recorded before it was held, counts included. */
+  #adoptDenials(run: Run): void {
+    const k = key(run.iss, run.runId);
+    const entry = this.#unheldDenials.get(k);
+    if (!entry) return;
+    this.#unheldDenials.delete(k);
+    for (const [reason, n] of entry.reasons) bump(run.denials, reason, n);
+  }
+
+  async #admit(iss: string, runId: string, body: unknown, bound: { deadline?: number }): Promise<{ runId: string; sessionId: string; leaseExpiresAt: string; policySha256: string; imageDigest: string }> {
+    const idDeadline = this.checkId(iss, runId);
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Refusal(400, "invalid_request", "The body must be an object.");
     const b = body as Record<string, unknown>;
     const keys = Object.keys(b).sort().join(",");
     if (keys !== "deadline,delegations,runKeySha256,token") throw new Refusal(400, "invalid_request", "The body is {token, runKeySha256, deadline, delegations}.");
     if (typeof b.token !== "string" || typeof b.runKeySha256 !== "string" || !/^[0-9a-f]{64}$/.test(b.runKeySha256) || b.deadline !== idDeadline) throw new Refusal(400, "invalid_request", "The body's fields are not valid.");
     const claims = await this.#o.verifier.verify(iss, b.token);
+    const matches = claims.runId === runId && claims.deadline === idDeadline;
+    // From here a refusal may be recorded: the ID is the one the issuer signed.
+    if (matches) bound.deadline = idDeadline;
     // Suspension right after verification, before any lookup or closed-run conflict (addendum §3 step 3).
     this.#assertIssuerOpen(iss, claims.iat);
-    if (claims.runId !== runId || claims.deadline !== idDeadline) throw new Refusal(400, "invalid_id", "The token is for another run or deadline.");
+    if (!matches) throw new Refusal(400, "invalid_id", "The token is for another run or deadline.");
     const principal = this.#principal(iss);
     const k = key(iss, runId);
     let existing = this.#runs.get(k) ?? this.#pending.get(k);
@@ -722,6 +774,7 @@ export class RunRegistry {
         Object.assign(existing, { keyHash, subjectDigest: subject, highestIat: claims.iat, payloadDigest: payload, ceiling: effective, firstSeq: line.seq, policySha256: this.#o.policySha256, imageDigest: this.#o.imageDigest, denyLines: RUN_DENY_LINES });
         this.#reserves.set(existing, reserve);
         this.#runs.set(k, existing);
+        this.#adoptDenials(existing);
         this.#schedule(existing);
       } else {
         // The binding is immutable: same key, session, subject and deadline.
@@ -1014,6 +1067,7 @@ export class RunRegistry {
       run.policySha256 = this.#o.policySha256;
       run.imageDigest = this.#o.imageDigest;
       this.#runs.set(k, run);
+      this.#adoptDenials(run);
       this.#schedule(run);
     }
     const target = run;

@@ -16,7 +16,7 @@ import { UA, messagesStream, startStack, type Stack } from "./stack.ts";
 let stack: Stack | null = null;
 after(async () => stack?.close());
 
-test("eight streams finish beside a flooding killed run, with bounded denies, a durable kill and p95 accept on target", async () => {
+test("eight streams finish beside a flooding killed run, with bounded denies, a durable kill and p95 accept on target", { timeout: 120_000 }, async () => {
   stack = await startStack({
     handler: (_q, res) => {
       // A slow stream: a few events spaced out, as a model answers.
@@ -66,36 +66,53 @@ test("eight streams finish beside a flooding killed run, with bounded denies, a 
   const headBefore = records.head.seq;
 
   // The flood is counted, not timed (L1, Node 26 rerun): it is already refusing before the streams start, it runs until they
-  // have all finished, and it reaches MIN_REFUSALS whatever the machine's speed.
+  // have all finished, and it reaches MIN_REFUSALS whatever the machine's speed. It cannot hang (A3/N6): any answer but a
+  // refusal (403, or a reset under load) or a lane's exception fails the test at once, attempts are bounded, and so is the test.
   const MIN_REFUSALS = 100;
+  const MAX_ATTEMPTS = 50_000;
   let flooding = true;
+  let stop = false;
   let denied = 0;
+  let attempts = 0;
   let underway!: () => void;
   const started = new Promise<void>((r) => (underway = r));
-  const flood = (async () => {
-    const lanes = Array.from({ length: 16 }, async () => {
-      while (flooding || denied < MIN_REFUSALS) {
-        const r = await s.messages(killed.runKey);
-        if (r.status === 403 || r.status === 0) denied++;
-        if (denied >= 16) underway();
-      }
-    });
-    await Promise.all(lanes);
-  })();
-  await started;
-  const deniedAtStart = denied;
-  const firstBytes: number[] = [];
-  const streams = await Promise.all(runs.map(async (run) => {
-    const out = [];
-    for (let i = 0; i < 5; i++) {
-      const r = await streamed(run.runKey);
-      firstBytes.push(r.firstByteMs);
-      out.push(r.status === 200 && r.complete);
+  const flood = Promise.all(Array.from({ length: 16 }, async () => {
+    while (!stop && (flooding || denied < MIN_REFUSALS)) {
+      if (++attempts > MAX_ATTEMPTS) throw new Error(`the flood made ${MAX_ATTEMPTS} attempts without finishing (${denied} refusals)`);
+      const r = await s.messages(killed.runKey);
+      if (r.status !== 403 && r.status !== 0) throw new Error(`the killed run's call was answered ${r.status}, not refused`);
+      denied++;
+      if (denied >= 16) underway();
     }
-    return out;
   }));
-  const deniedAtEnd = denied;
-  flooding = false;
+  const firstBytes: number[] = [];
+  let deniedAtStart = 0;
+  let deniedAtEnd = 0;
+  let streams: boolean[][] = [];
+  let failed = false;
+  try {
+    await Promise.race([started, flood]);
+    deniedAtStart = denied;
+    streams = await Promise.all(runs.map(async (run) => {
+      const out = [];
+      for (let i = 0; i < 5; i++) {
+        const r = await streamed(run.runKey);
+        firstBytes.push(r.firstByteMs);
+        out.push(r.status === 200 && r.complete);
+      }
+      return out;
+    }));
+    deniedAtEnd = denied;
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    flooding = false;
+    if (failed) {
+      stop = true;
+      await flood.catch(() => {});
+    }
+  }
   await flood;
 
   assert.ok(streams.flat().every(Boolean), "every other run's stream completes through its terminal frame");

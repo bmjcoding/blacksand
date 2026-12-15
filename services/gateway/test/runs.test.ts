@@ -527,3 +527,137 @@ test("a deadline beyond the timer cap closes at the deadline, not at the cap", a
   assert.equal(g.runs.find("lab", r.runId)!.state, "ended", "closed once the deadline passed");
   g.close();
 });
+
+// Control-PUT refusals in the records (cleanup round 1). A refused PUT leaves its first deny line per (iss, run, reason) only
+// once the issuer's token has verified and names that run and deadline; everything else is counted in memory.
+const controlDenies = (g: { records: { replay(): Iterable<{ record: Record<string, unknown> }> } }) =>
+  [...g.records.replay()].map((x) => x.record).filter((r) => r.kind === "deny" && r.operation === "control.put");
+const deniedDelegation = (r: ReturnType<typeof runFor>, token?: string) => ({ ...r.body(token), delegations: { "not-granted": "a.b.c" } });
+
+// Protects (N1, high): no caller-supplied ID reaches a record before the issuer's JWT verifies it. Breaks if: a PUT with no token,
+// a forged token, or a valid token for another run writes the URL's run ID, or the refusal is counted as unauthenticated traffic.
+test("N1 a control PUT refused before its token verifies and names the run writes no line; it is counted in memory only", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const target = runFor(lab, T0, { random: "deadbeef00000000" });
+  const other = runFor(lab, T0, { deadline: target.deadline });
+  const head = g.records.head.seq;
+  await assert.rejects(g.runs.admit("lab", target.runId, {}), refusal("invalid_request"));
+  await assert.rejects(g.runs.admit("lab", target.runId, { ...target.body(), token: `${target.token().slice(0, -4)}AAAA` }));
+  await assert.rejects(g.runs.admit("lab", target.runId, target.body(other.token())), refusal("invalid_id"));
+  const held = runFor(lab, T0);
+  await g.runs.admit("lab", held.runId, held.body());
+  const admitted = g.records.head.seq;
+  await assert.rejects(g.runs.admit("lab", held.runId, {}), refusal("invalid_request"));
+  assert.equal(g.records.head.seq, admitted, "nothing written for an unverified PUT, held run or not");
+  assert.equal(admitted, head + 1, "only the admission was written");
+  assert.ok(!JSON.stringify([...g.records.replay()]).includes("deadbeef00000000"), "the caller's ID is in no record");
+  assert.equal(g.runs.controlRefusals.get("invalid_request"), 2);
+  assert.equal(g.runs.controlRefusals.get("invalid_id"), 1);
+  assert.equal([...g.runs.controlRefusals.values()].reduce((a, b) => a + b, 0), 4);
+  assert.equal(g.runs.unauthenticated.size, 0, "a control PUT's refusal is not data-plane unauthenticated traffic");
+  g.close();
+});
+
+// Protects (N2): a closed run's receipt is frozen. Breaks if: a refused PUT to a closing or ended run writes a deny line after
+// its end, or changes the denials its end line and receipt carry.
+test("N2 a refused PUT to an ended run writes nothing onto the frozen run; it is counted outside it", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const r = runFor(lab, T0);
+  await g.runs.admit("lab", r.runId, r.body());
+  await g.runs.close("lab", r.runId, "delete");
+  const ended = g.records.head.seq;
+  now += 1000;
+  for (let i = 0; i < 3; i++) await assert.rejects(g.runs.admit("lab", r.runId, r.body(r.token({ nowSeconds: T0 + 1 + i }))), refusal("run_conflict"));
+  assert.equal(g.records.head.seq, ended, "nothing after the end line");
+  assert.deepEqual([...g.runs.find("lab", r.runId)!.denials], [], "the frozen run's denials are unchanged");
+  assert.equal(g.runs.controlRefusals.get("run_conflict"), 3);
+  g.close();
+});
+
+// Protects (N4): a first denial is marked written only once its line is. Breaks if: a line refused at the records' reserve is
+// never retried, so that reason is never in the records, or the refusal goes uncounted.
+test("N4 a first control denial that could not be written is written by the next refusal; the failed one is counted", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }), () => now);
+  const r = runFor(lab, T0);
+  const claim = g.records.claim.bind(g.records);
+  g.records.claim = () => null;
+  await assert.rejects(g.runs.admit("lab", r.runId, deniedDelegation(r)), refusal("policy_denied"));
+  assert.equal(controlDenies(g).length, 0, "at the reserve: no line");
+  assert.equal(g.runs.controlRefusals.get("policy_denied"), 1);
+  g.records.claim = claim;
+  await assert.rejects(g.runs.admit("lab", r.runId, deniedDelegation(r)), refusal("policy_denied"));
+  await assert.rejects(g.runs.admit("lab", r.runId, deniedDelegation(r)), refusal("policy_denied"));
+  assert.deepEqual(controlDenies(g).map((d) => [d.iss, d.run, d.reason, d.status]), [["lab", r.runId, "policy_denied", 403]]);
+  assert.equal(g.runs.controlRefusals.get("policy_denied"), 1);
+  g.close();
+});
+
+// Protects (A2, spec §8.2 "Rebuild first-seen reasons on restart"): a reason's first line is written once per (iss, run), across
+// a restart and across the run's admission and close, and its repeats are carried into the run's counts. Breaks if: a restart
+// or an admission forgets a reason already in the records, so the same reason gets a second first line.
+test("A2 a first control denial survives a restart and the run's admission: one line per reason, counts carried", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab });
+  const dir = stateDir();
+  let g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0);
+  await assert.rejects(g.runs.admit("lab", r.runId, deniedDelegation(r)), refusal("policy_denied"));
+  g.close();
+  now += 1000;
+  g = await openRegistry(dir, policy, () => now);
+  await assert.rejects(g.runs.admit("lab", r.runId, deniedDelegation(r)), refusal("policy_denied"));
+  assert.equal(controlDenies(g).length, 1, "rebuilt on restart: no second line");
+  await g.runs.admit("lab", r.runId, r.body());
+  assert.equal(g.runs.find("lab", r.runId)!.denials.get("policy_denied"), 2, "the counts before admission are the run's");
+  await assert.rejects(g.runs.admit("lab", r.runId, deniedDelegation(r, r.token({ nowSeconds: T0 + 1 }))), refusal("policy_denied"));
+  assert.equal(controlDenies(g).length, 1, "adopted on admission: no second line");
+  g.close();
+  now += 1000;
+  g = await openRegistry(dir, policy, () => now);
+  await assert.rejects(g.runs.admit("lab", r.runId, deniedDelegation(r, r.token({ nowSeconds: T0 + 2 }))), refusal("policy_denied"));
+  assert.equal(controlDenies(g).length, 1, "a line before the admission still counts after a restart");
+  // A run a DELETE closes before any admission takes its earlier refusals into its end line.
+  const early = runFor(lab, T0);
+  await assert.rejects(g.runs.admit("lab", early.runId, deniedDelegation(early)), refusal("policy_denied"));
+  await assert.rejects(g.runs.admit("lab", early.runId, deniedDelegation(early)), refusal("policy_denied"));
+  await g.runs.close("lab", early.runId, "delete");
+  const end = [...g.records.replay()].map((x) => x.record).find((x) => x.kind === "control" && x.event === "end" && x.run === early.runId);
+  assert.deepEqual(end?.denials, { policy_denied: 2 });
+  g.close();
+});
+
+// Protects (N4, the bound): past `controlDenialsMax` runs not held, a new run's first control denial is counted in
+// controlRefusals, never written and never counted as unauthenticated; runs whose deadline has passed free their room. Breaks
+// if: the overflow writes a line or lands in `unauthenticated`, or expired runs hold the bound until restart.
+test("N4 past the bound on runs with first control denials, a new one is counted in controlRefusals only, until deadlines free room", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }, (p) => (p.principals.lab.limits.runSeconds = 60)), () => now, { controlDenialsMax: 4 });
+  // A deadline past runSeconds: verified and bound, so recorded, and refused before any admission.
+  const refuse = (deadline: number) => {
+    const r = runFor(lab, T0, { deadline });
+    return assert.rejects(g.runs.admit("lab", r.runId, r.body()), refusal("policy_denied"));
+  };
+  for (const deadline of [T0 + 120, T0 + 120, T0 + 3600, T0 + 3600]) await refuse(deadline);
+  const full = g.records.head.seq;
+  await refuse(T0 + 7200);
+  assert.equal(g.records.head.seq, full, "past the bound: no line");
+  assert.equal(g.runs.controlRefusals.get("policy_denied"), 1);
+  assert.equal(g.runs.unauthenticated.size, 0);
+  // Two of the four deadlines pass: their room is freed, and new runs' first denials are written again.
+  now = (T0 + 121) * 1000;
+  await refuse(T0 + 7200);
+  await refuse(T0 + 7200);
+  assert.equal(g.records.head.seq, full + 2, "expired runs no longer hold the bound");
+  await refuse(T0 + 7200);
+  assert.equal(g.records.head.seq, full + 2, "full again");
+  assert.equal(g.runs.controlRefusals.get("policy_denied"), 2);
+  g.close();
+});

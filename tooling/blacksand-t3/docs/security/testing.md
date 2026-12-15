@@ -10,7 +10,7 @@ npm test            # the fast tier, a few seconds
 npm run test:deep   # the deep tier: signed histories, installer runs, property sweeps
 ```
 
-The suite needs Node 26 or later and git 2.55.0 or later. The deep tier takes about a
+The suite needs Node 26 (not a later major) and git 2.55.0 or later. The deep tier takes about a
 minute on a recent Mac. [CONTRIBUTING.md](../../../../CONTRIBUTING.md) says what
 belongs in each tier. The suite works in throwaway folders, repositories and SSH keys,
 with local fakes for npm, GitHub, OSV and tailscaled. It doesn't touch your clone,

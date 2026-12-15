@@ -47,8 +47,9 @@ On macOS, it also:
 On Linux, it also:
 
 - Installs system packages with pacman, apt or dnf. Unless a Node on your `PATH`
-  meets the floor, it installs Node 26 into `~/.local/share/blacksand/t3/node`. The
-  build account gets its own Node, the pinned pnpm, and Rust 1.99.1. rustup 1.29.2
+  meets the floor, it installs Node v26.15.0, checked against a pinned SHA-256,
+  into `~/.local/share/blacksand/t3/node`. The build account gets its own Node,
+  the pinned pnpm, and Rust 1.99.1. rustup 1.29.2
   installs that Rust, and the installer checks rustup by digest.
 - On Ubuntu 23.10 and later, adds a one-line AppArmor profile so Electron's sandbox
   can start under Ubuntu's user-namespace restriction.

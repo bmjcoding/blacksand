@@ -14,7 +14,7 @@ as a comment, so a trailing note would become arguments.
 | What | Minimum | Why |
 |---|---|---|
 | git | 2.55.0 | The first release that filters a server's terminal control codes (CVE-2024-52005). It includes every earlier fix. `install.sh` and every git call blacksand-t3 makes refuse older versions. Apple's git (2.54.0, Apple Git-157) counts as 2.54.0. |
-| Node | 26.12.1 | Fixes a Brotli decoder RCE (CVE-2026-111497) and TLS hostname bypasses from the October 2026 security release. `install.sh` refuses older versions. |
+| Node | 26.12.1, on the 26 line only | Fixes a Brotli decoder RCE (CVE-2026-111497) and TLS hostname bypasses from the October 2026 security release. `install.sh` refuses older versions and any other major: every Blacksand process runs on Node 26. |
 | pnpm | exactly 12.14.0 | Pinned by digest. `install.sh` installs it. Don't install it yourself ([raising the pin](../updates/pnpm-pin.md)). |
 | Tailscale | 1.104.4 | 1.104.2 rejects the compromised eMudhra intermediate CAs (TS-2026-013). 1.104.4 fixes TS-2026-014, -016 and -017. You need it only if you use Tailscale. |
 
@@ -108,9 +108,9 @@ x64 or arm64. Linux supports no other role yet.
   packages (build tools, libsecret, pkg-config, ImageMagick, Python), and it creates
   the build account.
 - **Node.** You don't need to install it first. If no Node on your `PATH` meets the
-  floor, `install.sh` installs Node 26 from nodejs.org into
-  `~/.local/share/blacksand/t3/node`. It checks the download against the
-  `SHASUMS256.txt` that nodejs.org publishes beside it.
+  floor, `install.sh` installs Node v26.15.0 from nodejs.org into
+  `~/.local/share/blacksand/t3/node`. It checks the download against a SHA-256
+  pinned in the script, the same release and digests the CI images pin.
 - **Network time.** Turn it on so the clock is right
   ([cloning](../install/clone.md#the-clock)).
 

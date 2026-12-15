@@ -71,7 +71,7 @@ machine re-checks what CI proposes.
 | pnpm | pinned version; registry tarballs pinned by SHA-512; the binary checked by SHA-256 before every run; never Corepack or `PATH` ([pnpm pin](../updates/pnpm-pin.md)) |
 | Rust on Linux | rustup-init 1.29.2 pinned by SHA-256; toolchain 1.99.1 |
 | git | 2.55.0 or later, checked before every call; run with the machine's git configuration ignored, HTTPS only |
-| Node on Linux | the latest 24.x from nodejs.org, checked against the `SHASUMS256.txt` published beside it. That's integrity in transit, not a pinned digest or signature |
+| Node on Linux | v26.15.0 from nodejs.org, checked against a SHA-256 pinned in `install.sh` (the same release and digests as `ci/images/linux.sh`). The pin was taken from nodejs.org's `SHASUMS256.txt` after checking its signature with `gpgv`; the installer checks the digest, not the signature |
 | Homebrew packages (macOS: git, Node, Rust, the 1Password CLI) | Homebrew's own trust; not pinned or age-gated |
 | Electron and native prebuilt binaries | versions pinned by upstream's lockfile; not built here |
 | actionlint (CI) | a release download checked against a pinned SHA-256 |

@@ -304,7 +304,7 @@ test("the build account's Node must meet the security floor", () => {
   const cwd = tmp();
   const result = bash(`${BUILDER_STUBS}\nsetup_builder\necho REACHED`, { cwd, env: { HOME: cwd, FAKE_OLD_NODE: "1" } });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /isn't Node 26\+ with the Oct 2026 security fixes/);
+  assert.match(result.stderr, /isn't Node 26, 26\.12\.1 or a later 26 release \(Oct 2026 security fixes\)/);
   assert.equal(fs.existsSync(path.join(cwd, "builder", ".blacksand-builder")), false);
 });
 
@@ -538,7 +538,7 @@ test("add-agent-account.sh and add-phone-service.sh run each command as another 
 
 // ------------------------------------------------------- Node and git --
 
-test("node_ok checks the given Node against the security floor", () => {
+test("A4 node_ok accepts Node 26 at or above the security floor, and no other major", () => {
   const dir = tmp();
   const fake = (version) => {
     const file = path.join(dir, `node-${version}`);
@@ -555,7 +555,38 @@ test("node_ok checks the given Node against the security floor", () => {
   assert.equal(ok("24.22.1"), "no", "under NODE_MAJOR");
   assert.equal(ok("22.23.4"), "no", "under NODE_MAJOR");
   assert.equal(ok("26.12.1"), "yes");
+  assert.equal(ok("26.15.0"), "yes");
   assert.equal(ok("26.11.9"), "no");
+  assert.equal(ok("26.12.0"), "no");
+  assert.equal(ok("27.0.0"), "no", "a later major: Node 26 only");
+  assert.equal(ok("28.1.0"), "no", "a later major: Node 26 only");
+});
+
+// Protects (A5): the Linux fallback installs the reviewed release by its pinned digest, never "latest". Breaks if: it reads a
+// moving index or checksum list, or installs a download whose digest is not the pin.
+test("A5 install_node downloads the pinned v26.15.0 by exact URL and refuses a download whose SHA-256 isn't the pin", () => {
+  const dir = tmp();
+  const log = path.join(dir, "curl.log");
+  const run = (machine, bytes) => bash(`
+uname() { [[ "$1" == -m ]] && echo ${machine} || command uname "$@"; }
+curl() { local out; while (($#)); do [[ "$1" == -o ]] && out="$2"; [[ "$1" == http* ]] && echo "$1" >>${JSON.stringify(log)}; shift; done; printf %s ${JSON.stringify(bytes)} >"$out"; }
+sha256sum() { local want file; read -r want file; [[ "$(command shasum -a 256 "$file" | cut -d' ' -f1)" == "$want" ]]; }
+tar() { :; }
+NODE_HOME=${JSON.stringify(path.join(dir, "node"))}
+install_node && echo INSTALLED`);
+  for (const machine of ["x86_64", "aarch64"]) {
+    const refused = run(machine, "not node");
+    assert.notEqual(refused.status, 0, machine);
+    assert.match(refused.stderr, /Node download failed its checksum/, machine);
+  }
+  assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), [
+    "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.xz",
+    "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-arm64.tar.xz",
+  ], "the exact pinned release, nothing else fetched");
+  const pins = bash("declare -f install_node").stdout;
+  assert.match(pins, /8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6/);
+  assert.match(pins, /9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af/);
+  assert.doesNotMatch(pins, /latest|SHASUMS256/);
 });
 
 /** A git that reports `output` for --version (or fails), and records any other use in `ran`. */
