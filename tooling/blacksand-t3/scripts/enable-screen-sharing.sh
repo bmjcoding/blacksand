@@ -243,7 +243,7 @@ listeners_on() {
   local out status=0
   out="$(lsof +c 0 -nP -w -iTCP:"$1" -sTCP:LISTEN -F pcun 2>&1)" || status=$?
   [[ $status == 0 || ($status == 1 && -z $out) ]] || return 1
-  [[ -z $out ]] || awk -v OFS='\t' '/^p/ { pid = substr($0, 2); uid = ""; command = "" } /^c/ { command = substr($0, 2) } /^u/ { uid = substr($0, 2) } /^n/ { print pid, uid, command, substr($0, 2) }' <<<"$out" | sort -u
+  [[ -z $out ]] || awk -v OFS='\t' '/^p/ { pid = substr($0, 2); uid = ""; command = "" } /^c/ { command = substr($0, 2) } /^u/ { uid = substr($0, 2) } /^n/ { print pid, uid, command, substr($0, 2) }' <<<"$out" | LC_ALL=C sort -u
 }
 # The same as "command address" words, for --status and messages.
 listeners_text() {

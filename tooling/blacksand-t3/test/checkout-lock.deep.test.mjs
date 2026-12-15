@@ -65,7 +65,7 @@ test("while the gate's recover holds it exclusively, a run gets nothing and bin/
   }
   // bin/t3 holds it before any command runs, and stops on null.
   const source = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
-  assert.match(source, /\nif \(!IS_BUILDER && holdCheckout\(STATE\) === null\) \{\n[\s\S]*?\n {2}process\.exit\(1\);\n\}\ntry \{\n {2}await command\(values\);/);
+  assert.match(source, /\nif \(!IS_BUILDER && holdCheckout\(STATE\) === null\) \{\n[\s\S]*?\n {2}process\.exit\(1\);\n\}\ntry \{\n {2}await command\(values, positionals\.slice\(1\)\);/);
 });
 
 test("a hold the gate handed in is kept only if it's a descriptor on that same lock file", () => {

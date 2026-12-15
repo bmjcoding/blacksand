@@ -480,7 +480,13 @@ test("lib/builder.mjs starts every command as the build account in /, wherever t
     `import { builderReachable, runAsBuilder } from ${JSON.stringify(path.join(repo, "lib", "builder.mjs"))};\n` +
       "console.log(`reachable ${builderReachable()}`);\nawait runAsBuilder([\"fetch\"]);\nconsole.log(\"ran\");\n",
   );
-  const result = l.fromPrivateHome(`${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}`, { BLACKSAND_T3_GITHUB_TOKEN: "", GITHUB_TOKEN: "", GH_TOKEN: "" });
+  const result = l.fromPrivateHome(`${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}`, {
+    BLACKSAND_T3_HOME: path.join(l.dir, "t3b-home"),
+    BLACKSAND_T3_BUILDER_LOCK: path.join(l.dir, "builder.lock"),
+    BLACKSAND_T3_GITHUB_TOKEN: "",
+    GITHUB_TOKEN: "",
+    GH_TOKEN: "",
+  });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /reachable true[\s\S]*ran/);
   const starts = l.starts();
