@@ -2,8 +2,9 @@
 //
 // Deep tier: real wall time, real fsync on this machine's disk, hundreds of requests. Run it on the target disk (the Builder's)
 // to measure there; elsewhere it is development evidence only.
-// Protects: other runs complete while a killed run floods; the flood writes a bounded number of lines; the kill is durable; record
-// accepts stay within the policy's p95 target. Breaks if: refusals of a killed run each write a line, or a flood starves streams.
+// Protects: other runs complete while a killed run floods (the flood is refusing before they start and until they all end, by
+// count, never by wall time); the flood writes a bounded number of lines; the kill is durable; record accepts stay within the
+// policy's p95 target. Breaks if: refusals of a killed run each write a line, or a flood starves streams.
 
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
@@ -64,17 +65,25 @@ test("eight streams finish beside a flooding killed run, with bounded denies, a 
   assert.equal((await s.control("POST", `/control/v1/runs/${killed.runId}/kill`)).status, 200);
   const headBefore = records.head.seq;
 
+  // The flood is counted, not timed (L1, Node 26 rerun): it is already refusing before the streams start, it runs until they
+  // have all finished, and it reaches MIN_REFUSALS whatever the machine's speed.
+  const MIN_REFUSALS = 100;
   let flooding = true;
   let denied = 0;
+  let underway!: () => void;
+  const started = new Promise<void>((r) => (underway = r));
   const flood = (async () => {
     const lanes = Array.from({ length: 16 }, async () => {
-      while (flooding) {
+      while (flooding || denied < MIN_REFUSALS) {
         const r = await s.messages(killed.runKey);
         if (r.status === 403 || r.status === 0) denied++;
+        if (denied >= 16) underway();
       }
     });
     await Promise.all(lanes);
   })();
+  await started;
+  const deniedAtStart = denied;
   const firstBytes: number[] = [];
   const streams = await Promise.all(runs.map(async (run) => {
     const out = [];
@@ -85,11 +94,13 @@ test("eight streams finish beside a flooding killed run, with bounded denies, a 
     }
     return out;
   }));
+  const deniedAtEnd = denied;
   flooding = false;
   await flood;
 
   assert.ok(streams.flat().every(Boolean), "every other run's stream completes through its terminal frame");
-  assert.ok(denied > 100, `the flood ran (${denied} refusals)`);
+  assert.ok(deniedAtEnd > deniedAtStart, `the flood ran while the streams did (${deniedAtStart} → ${deniedAtEnd} refusals)`);
+  assert.ok(denied >= MIN_REFUSALS, `the flood ran (${denied} refusals)`);
   // The killed run's refusals write nothing: only the eight runs' 40 calls (accept + end + budget blocks) were added.
   const added = records.head.seq - headBefore;
   assert.ok(added <= 40 * 2 + 8 * 10, `bounded lines while flooding (${added})`);

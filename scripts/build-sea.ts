@@ -26,6 +26,8 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 
+import { bundleCli } from "./bundle.ts";
+
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DIST = path.join(ROOT, "dist");
 /** The Node every binary embeds: bumped on purpose, never whatever is installed. */
@@ -73,9 +75,7 @@ const started = performance.now();
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(DIST);
 const bundle = path.join(DIST, "blacksand.mjs");
-const { build } = await import("esbuild");
-const bundled = await build({ absWorkingDir: ROOT, entryPoints: [path.join(ROOT, "cli", "main.ts")], outfile: bundle, bundle: true, platform: "node", format: "esm", target: "node26", metafile: true, logLevel: "warning" });
-const outside = Object.keys(bundled.metafile.inputs).filter((file) => file.includes("node_modules"));
+const outside = (await bundleCli(ROOT, bundle)).filter((file) => file.includes("node_modules"));
 if (outside.length) fail(`the bundle would include code from node_modules: ${outside.join(", ")}`);
 
 const exe = path.join(DIST, "blacksand");

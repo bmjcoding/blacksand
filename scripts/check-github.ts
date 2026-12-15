@@ -15,7 +15,6 @@
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import rulesets from "../.github/rulesets.json" with { type: "json" };
@@ -152,4 +151,4 @@ export function main(argv: readonly string[]): number {
   return problems.length ? 1 : 0;
 }
 
-if (import.meta.url.startsWith("file:") && process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2));
+if (import.meta.main) process.exitCode = main(process.argv.slice(2));

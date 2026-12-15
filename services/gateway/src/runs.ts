@@ -68,6 +68,8 @@ export interface Attempt {
 }
 
 const key = (iss: string, runId: string): string => `${iss}\n${runId}`;
+/** How many distinct (iss, run, reason) control refusals of unheld runs are recorded before repeats are only counted. */
+const CONTROL_DENIALS_MAX = 10_000;
 /** A suspended issuer's refusal, the same before and after a restart (addendum §3 step 3). */
 const suspended = (): Refusal => new Refusal(403, "issuer_suspended", "The issuer is suspended.");
 /** The one answer for a run key that resolves to nothing on this path: unknown and wrong-path keys are indistinguishable. */
@@ -272,6 +274,8 @@ export class RunRegistry {
   readonly #credentialEnds = new Map<string, { use(n?: number): void; release(): void }>();
   /** Saturating counts of refusals before authentication: memory only (S §8.2). */
   readonly unauthenticated = new Map<string, number>();
+  /** First refusals of control PUTs for runs the registry does not hold, by (iss, run, reason): see `#controlDeny`. */
+  readonly #controlDenials = new Map<string, number>();
   #timers = new Map<string, NodeJS.Timeout>();
 
   constructor(options: RunsOptions) {
@@ -622,6 +626,37 @@ export class RunRegistry {
   /** PUT /control/v1/runs/:runId by an authenticated issuer. */
   async admit(iss: string, runId: string, body: unknown): Promise<{ runId: string; sessionId: string; leaseExpiresAt: string; policySha256: string; imageDigest: string }> {
     const idDeadline = this.checkId(iss, runId);
+    try {
+      return await this.#admit(iss, runId, idDeadline, body);
+    } catch (error) {
+      if (error instanceof Refusal) this.#controlDeny(iss, runId, error);
+      throw error;
+    }
+  }
+
+  /**
+   * A refused admission or renewal PUT (an ID that passed `checkId`) leaves the first refusal per (iss, run, reason) in the
+   * records, as a data-plane refusal does (S §8.2 `deny`; Linux VM Node 26 rerun: ten refused PUTs had left nothing to read).
+   * A run the registry holds coalesces through its own denials; any other through a bounded map, past which repeats are only
+   * counted. A line that cannot be written leaves the refusal as it was.
+   */
+  #controlDeny(iss: string, runId: string, refusal: Refusal): void {
+    if (refusal.status === 499) return;
+    try {
+      const run = this.#runs.get(key(iss, runId));
+      if (run) return this.deny(run, refusal.code, refusal.status, "control.put");
+      const k = `${key(iss, runId)}\n${refusal.code}`;
+      const seen = this.#controlDenials.get(k);
+      if (seen !== undefined) return void this.#controlDenials.set(k, Math.min(Number.MAX_SAFE_INTEGER, seen + 1));
+      if (this.#controlDenials.size >= CONTROL_DENIALS_MAX) return void this.unauthenticated.set(refusal.code, (this.unauthenticated.get(refusal.code) ?? 0) + 1);
+      this.#controlDenials.set(k, 1);
+      this.write({ kind: "deny", event: "deny", iss, run: runId, reason: refusal.code, status: refusal.status, operation: "control.put" });
+    } catch {
+      // Records unavailable: the caller still gets its refusal.
+    }
+  }
+
+  async #admit(iss: string, runId: string, idDeadline: number, body: unknown): Promise<{ runId: string; sessionId: string; leaseExpiresAt: string; policySha256: string; imageDigest: string }> {
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Refusal(400, "invalid_request", "The body must be an object.");
     const b = body as Record<string, unknown>;
     const keys = Object.keys(b).sort().join(",");
