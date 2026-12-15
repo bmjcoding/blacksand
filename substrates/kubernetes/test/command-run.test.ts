@@ -1,6 +1,8 @@
 // The command adapter: a fixed argv, given as data, run in the sandbox with
 // frozen input files mounted read-only and no agent or prompt; the files it
-// wrote collected outside, from the export, with their digests.
+// wrote collected outside, from the export, with their digests. Breaks if an
+// argument is ever parsed by a shell, an input becomes output, or the request
+// digest stops covering what the run does.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -11,10 +13,11 @@ import { test } from "node:test";
 
 import { AGENTS } from "../src/agents.ts";
 import { COMMAND_INPUTS, NS } from "../src/manifests.ts";
-import { parseRoute, sha256 } from "../src/policy.ts";
-import { recordProblems } from "../src/record.ts";
+import { sha256 } from "../src/policy.ts";
+import { recordProblems, type RunRecord } from "../src/record.ts";
 import { hostBundle, requestDigest, runOnce, type RunDeps, type RunSpec } from "../src/run.ts";
-import { AGENT_IMAGE, ATTEMPT, CASE, commandSpec, fakeCluster, workspaceTar, type Call } from "./fake-cluster.ts";
+import { AGENT_IMAGE, ATTEMPT, CASE, commandSpec as specFor, fakeCluster, workspaceTar, type Call } from "./fake-cluster.ts";
+import { fakeGateway } from "./fixtures/fake-gateway.ts";
 
 type Any = Record<string, any>;
 
@@ -23,11 +26,19 @@ const WORKSPACE = workspaceTar({ "out/decision.json": '{"refund":true}\n', "outb
   fs.symlinkSync("/etc/passwd", path.join(ws, "out", "link"));
 });
 
+/** One loopback gateway for the file: every run here is admitted, closed and read back through it. */
+const gateway = await fakeGateway();
+const commandSpec = (out: string, change: Partial<RunSpec> = {}) => specFor(out, gateway.settings, change);
+const run = async (spec: RunSpec, deps: RunDeps) => (await runOnce(spec, deps)) as RunRecord;
+
+/** Every run through the shared gateway gets IDs of its own: it refuses a closed run's ID. */
+let unique = 0;
+
 function setup(exportTar = WORKSPACE, overrides: Parameters<typeof fakeCluster>[2] = {}) {
   const cluster = fakeCluster("", exportTar, overrides);
   let time = Date.parse("2026-11-01T00:00:00Z");
   let hex = 0;
-  const deps: RunDeps = { kubectl: cluster.kubectl, now: () => (time += 1000), randomHex: (bytes) => (hex++ ? "f".repeat(bytes * 2) : "abcdef012345"), bundle: hostBundle, progress: () => {}, sleep: async () => {} };
+  const deps: RunDeps = { kubectl: cluster.kubectl, now: () => (time += 1000), randomHex: (bytes) => (hex++ ? String(++unique).padStart(bytes * 2, "f") : "abcdef012345"), bundle: hostBundle, progress: () => {}, sleep: async () => {} };
   return { cluster, deps };
 }
 
@@ -53,7 +64,7 @@ test("the command's argv reaches it exactly, every argument as data: no shell pa
 test("a command run: argv and input files read-only in the sandbox, no repository, prompt or agent, its files collected outside", async () => {
   const { cluster, deps } = setup();
   const spec = commandSpec(outDir());
-  const record = await runOnce(spec, deps);
+  const record = await run(spec, deps);
   assert.deepEqual(recordProblems(record), []);
   assert.equal(record.run.complete, true, record.run.error ?? "");
   // What ran: no bundle or clone, the command in /workspace, the workspace exported.
@@ -61,21 +72,21 @@ test("a command run: argv and input files read-only in the sandbox, no repositor
   assert.ok(!cluster.calls.some((c) => c.args.includes("receive") || c.args.includes("prepare")));
   const objects = created(cluster.calls);
   const map = objects.find((o) => o.kind === "ConfigMap" && o.metadata.namespace === NS.runs) as Any;
-  assert.deepEqual(Object.keys(map.data).sort(), ["agent.sh", "argc", "argv.0", "argv.1", "argv.2", "steps.sh"], "no prompt");
+  assert.deepEqual(Object.keys(map.data).sort(), ["agent.sh", "argc", "argv.0", "argv.1", "argv.2", "gateway-ca.pem", "steps.sh"], "no prompt");
   assert.deepEqual([map.data.argc, map.data["argv.0"], map.data["argv.2"]], ["3", "python3", "inputs/refunds/attempt.py"]);
   assert.deepEqual(Buffer.from(map.binaryData["file.0"], "base64"), CASE, "input bytes exactly, binary included");
   const pod = (objects.find((o) => o.kind === "Sandbox") as Any).spec.podTemplate.spec;
   assert.deepEqual(pod.containers[0].volumeMounts.find((m: Any) => m.name === "files"), { name: "files", mountPath: COMMAND_INPUTS, readOnly: true });
   assert.deepEqual(pod.volumes.find((v: Any) => v.name === "files").configMap.items, [{ key: "file.0", path: "case.bin" }, { key: "file.1", path: "refunds/attempt.py" }]);
   assert.ok(!pod.volumes.find((v: Any) => v.name === "inputs").configMap.items.some((i: Any) => i.key.startsWith("file.")), "input files appear only under the workspace");
-  // No model route: no model in its environment, no grant at its proxy.
+  // No model grant: no model in its environment, none in the token it was admitted with.
   const env = Object.fromEntries(pod.containers[0].env.map((e: Any) => [e.name, e.value]));
-  assert.equal(env.BLACKSAND_MODEL_URL, undefined);
-  const proxyMap = objects.find((o) => o.kind === "ConfigMap" && o.metadata.namespace === NS.egress) as Any;
-  assert.deepEqual(JSON.parse(proxyMap.data["config.json"]).model.routes, []);
+  assert.equal(env.BLACKSAND_MODEL, undefined);
+  assert.deepEqual(record.policy.grants.allowedModels, []);
+  assert.deepEqual(record.policy.grants.operations, []);
   // The record says what ran.
   assert.deepEqual(record.command, { argv_sha256: sha256(JSON.stringify(spec.command?.argv)), argc: 3, inputs: { "case.bin": sha256(CASE), "refunds/attempt.py": sha256(ATTEMPT) } });
-  assert.deepEqual([record.agent.name, record.agent.route, record.policy.route, record.source.kind], ["command", null, null, "none"]);
+  assert.deepEqual([record.agent.name, record.agent.provider, record.agent.model, record.source.kind], ["command", null, null, "none"]);
   assert.equal(record.run.request_sha256, requestDigest(spec));
   assert.equal(record.image.requested, AGENT_IMAGE);
   assert.ok(record.image.matches && record.sandbox.uid && record.sandbox.runtime_class);
@@ -90,16 +101,14 @@ test("a command run: argv and input files read-only in the sandbox, no repositor
   assert.ok(!fs.existsSync(path.join(spec.out, "files", "inputs")) && !fs.existsSync(path.join(spec.out, "files", "out", "link")));
 });
 
-test("a command given a route gets that route and its model, and only those", async () => {
+test("a command given a model gets that model, its operation and billing, and only those", async () => {
   const { cluster, deps } = setup();
-  const record = await runOnce(commandSpec(outDir(), { routes: [parseRoute("openai=https://model.test@model-key")], model: "gpt-6.1-sol", models: ["gpt-6.1-sol"] }), deps);
+  const record = await run(commandSpec(outDir(), { model: "gpt-6.1-sol", models: ["gpt-6.1-sol"], operations: ["responses"], billing: ["subscription:openai"] }), deps);
   assert.equal(record.run.complete, true, record.run.error ?? "");
   const objects = created(cluster.calls);
-  const proxyMap = objects.find((o) => o.kind === "ConfigMap" && o.metadata.namespace === NS.egress) as Any;
-  assert.deepEqual(JSON.parse(proxyMap.data["config.json"]).model.routes.map((r: Any) => [r.name, r.models]), [["openai", ["gpt-6.1-sol"]]]);
   const env = Object.fromEntries((objects.find((o) => o.kind === "Sandbox") as Any).spec.podTemplate.spec.containers[0].env.map((e: Any) => [e.name, e.value]));
-  assert.deepEqual([env.BLACKSAND_MODEL_URL, env.BLACKSAND_MODEL], ["http://10.247.1.9:8080/openai", "gpt-6.1-sol"]);
-  assert.equal(record.agent.route, "openai");
+  assert.deepEqual([env.BLACKSAND_GATEWAY_URL, env.BLACKSAND_MODEL], ["https://gateway.blacksand.example:8080", "gpt-6.1-sol"]);
+  assert.deepEqual([record.policy.grants.allowedModels, record.policy.grants.operations, record.policy.grants.billing], [["gpt-6.1-sol"], ["responses"], ["subscription:openai"]]);
 });
 
 /** A copy of `tar` with one entry renamed (to a name of the same length), its header checksum fixed: names this disk couldn't hold side by side. */
@@ -122,7 +131,7 @@ test("an export that didn't come from the exporter, or files that would be one f
   const folded = renamed(workspaceTar({ "d/R.txt": "1", "d/x.txt": "2" }), "./d/x.txt", "./d/r.txt");
   for (const [tar, error] of [[hardlink, /hard-link/], [folded, /case-insensitive/]] as const) {
     const { deps } = setup(tar);
-    const record = await runOnce(commandSpec(outDir()), deps);
+    const record = await run(commandSpec(outDir()), deps);
     assert.equal(record.run.status, "failed");
     assert.match(record.run.error ?? "", error);
     assert.equal(record.cleanup.status, "verified-absent");
@@ -140,9 +149,9 @@ test("command specs that can't run safely are refused before the cluster is touc
     [{ command: { argv: ["a"], inputs: { big: Buffer.alloc(800 * 1024) } } }, /over 786432 bytes/],
     [{ repo: "/repo" }, /not a repository or a prompt/],
     [{ prompt: "do it" }, /not a repository or a prompt/],
-    [{ routes: [parseRoute("openai=https://a.test@k"), parseRoute("anthropic=https://b.test@k")], model: "m", models: ["m"] }, /at most one model route/],
-    [{ model: "m", models: ["m"] }, /can't be granted models/],
-    [{ routes: [parseRoute("openai=https://a.test@k")] }, /needs a model/],
+    [{ model: "m", models: ["m"] }, /needs the gateway operations/],
+    [{ model: "m" }, /can't name one/],
+    [{ models: ["m"] }, /needs a model/],
     [{ agent: "fake", command: undefined }, /takes a repository/],
   ] as [Partial<RunSpec>, RegExp][];
   for (const [change, error] of cases) {
@@ -157,28 +166,37 @@ test("the request digest covers what the run does and nothing else", () => {
   const base = commandSpec("/a");
   const d = requestDigest(base);
   assert.equal(requestDigest({ ...base, out: "/b", key: "k" }), d, "not where it's written or under which key");
-  assert.equal(requestDigest({ ...base, maxModelRequests: 2000, slackSeconds: 300 }), d, "defaults count as given");
+  assert.equal(requestDigest({ ...base, slackSeconds: 300 }), d, "defaults count as given");
+  assert.equal(requestDigest({ ...base, replayOnly: true, enableUnqualified: true }), d, "nor execution controls");
+  assert.equal(requestDigest({ ...base, gateway: { ...base.gateway, signingKeyFile: "/elsewhere/key.pem", controlBearerFile: "/elsewhere/bearer", control: "unix:/elsewhere.sock" } }), d, "nor where the runner keeps its key and bearer, or how it reaches the gateway");
   for (const change of [
     { command: { argv: ["python3", "-I", "inputs/other.py"], inputs: base.command!.inputs } },
     { command: { argv: base.command!.argv, inputs: { ...base.command!.inputs, "case.bin": Buffer.from([0, 1, 2, 254]) } } },
     { image: AGENT_IMAGE.replace(/.$/, "0") },
     { timeoutSeconds: 61 },
     { allow: [{ host: "a.test", port: 443, private: false }] },
+    { maxModelRequests: 20 },
+    { tools: ["read_document"] },
+    { gateway: { ...base.gateway, policySha256: "9".repeat(64) } },
+    { gateway: { ...base.gateway, image: base.gateway.image.replace(/.$/, "0") } },
+    { gateway: { ...base.gateway, issuer: "other" } },
+    { tripwireImage: AGENT_IMAGE },
   ] as Partial<RunSpec>[]) {
     assert.notEqual(requestDigest({ ...base, ...change }), d, JSON.stringify(change).slice(0, 60));
   }
 });
 
-test("a run without intranet endpoints hashes without them, so a replay-only read of a receipt from a version without intranet endpoints still matches", () => {
-  // This fixture's digest under the formula with no intranet field. A change here makes every earlier keyed receipt unreadable.
-  assert.equal(requestDigest(commandSpec("/a")), "08424f6fb39d5d29e46ca5fd3eea2e1d1e928a05b8982d7fc7cf19119ae1e92b");
+test("the request digest of a fixed request is fixed, so a replay-only read of a keyed receipt still matches", () => {
+  // This fixture's digest under the current formula. A change here makes every earlier keyed receipt answer "request-changed".
+  // Last changed by the shared launch-profile template (item 33): the command adapter's profile digest is part of the request.
+  assert.equal(requestDigest(commandSpec("/a")), "82dd7a3885342531bd11e3f62a65592008f5e07303f6813e69f18863433396d6");
 });
 
 test("a command with no input files still gets inputs/ as a read-only mount, so nothing it writes is left out as input", async () => {
   // The reviewer's case: a no-input command that writes inputs/decision.json. With inputs/ always mounted read-only, it can't.
   const tar = workspaceTar({ "kept.json": "{}\n" });
   const { cluster, deps } = setup(tar);
-  const record = await runOnce(commandSpec(outDir(), { command: { argv: ["node", "-e", "/* writes inputs/decision.json */"], inputs: {} } }), deps);
+  const record = await run(commandSpec(outDir(), { command: { argv: ["node", "-e", "/* writes inputs/decision.json */"], inputs: {} } }), deps);
   assert.equal(record.run.complete, true, record.run.error ?? "");
   const pod = (created(cluster.calls).find((o) => o.kind === "Sandbox") as Any).spec.podTemplate.spec;
   assert.deepEqual(pod.containers[0].volumeMounts.find((m: Any) => m.mountPath === COMMAND_INPUTS), { name: "files", mountPath: COMMAND_INPUTS, readOnly: true });

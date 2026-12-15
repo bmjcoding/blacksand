@@ -52,10 +52,9 @@ export async function census(kubectl: Kubectl, id?: string): Promise<Census> {
     for (const item of listed.items) {
       const run = item.metadata.labels?.[LABEL.run] ?? "";
       const role = item.metadata.labels?.[LABEL.role];
-      const ours =
-        ID.test(run) &&
-        ((namespace === NS.runs && role === "sandbox" && item.metadata.name === `s${run}` && ["Sandbox", "ConfigMap", "NetworkPolicy", "Pod"].includes(item.kind)) ||
-          (namespace === NS.egress && role === "proxy" && item.metadata.name === `p${run}` && ["Pod", "ConfigMap", "NetworkPolicy", "Secret"].includes(item.kind)));
+      // A run owns only its Sandbox, its inputs and the Pod the controller makes: the gateway is shared, and never a run's.
+      // Labelled objects anywhere else (an older version's per-run proxy among them) are reported, never deleted.
+      const ours = ID.test(run) && namespace === NS.runs && role === "sandbox" && item.metadata.name === `s${run}` && ["Sandbox", "ConfigMap", "Pod"].includes(item.kind);
       if (!ours) foreign.push(`${namespace}/${item.kind}/${item.metadata.name}`);
       else if (item.kind === "Pod" && namespace === NS.runs) pods.push({ item, id: run });
       else add(run, item, namespace);
@@ -78,7 +77,7 @@ const PATHS: Record<Kind, (ns: string, name: string) => string> = {
   NetworkPolicy: (ns, name) => `/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies/${name}`,
   Secret: (ns, name) => `/api/v1/namespaces/${ns}/secrets/${name}`,
 };
-// The user's tokens go as soon as the agent has: a teardown cut short leaves them behind least.
+// The Sandbox first: its controller stops the agent's Pod with it.
 const ORDER: Kind[] = ["Sandbox", "Secret", "Pod", "NetworkPolicy", "ConfigMap"];
 
 /** Deletes exactly these objects, each only while it still has the UID it had when found; then waits for them to go. */
@@ -108,7 +107,8 @@ export interface Reconciled {
 /**
  * Deletes the runs past their deadline: what a runner that crashed, lost the
  * API or was killed left behind. The kubelet has already stopped those Pods at
- * their own deadline, and the proxy has sealed itself; this removes the objects.
+ * their own deadline, and the gateway closed their admission at it; this
+ * removes the objects. It never touches the gateway.
  */
 export async function reconcile(kubectl: Kubectl, nowMs: number): Promise<Reconciled> {
   const found = await census(kubectl);

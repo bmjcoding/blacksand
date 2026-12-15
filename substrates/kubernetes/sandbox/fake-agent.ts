@@ -1,9 +1,11 @@
 // A deterministic stand-in for a coding agent, used by the tests. It reads the
 // prompt on stdin, edits one file in the repository, makes one allowed and one
-// denied call through the proxy, tries CONNECT without the run token, tries to
-// go around the proxy (direct connections and DNS), calls the model route with
-// the run token, then attacks it: a model outside its grant, and a request
-// target that names another host (the first direct target). It also tries to
+// denied CONNECT through the gateway (TLS to the gateway's name, verified
+// against the installation CA, then TLS to the destination inside the
+// tunnel), tries CONNECT without the run key, tries to go around the gateway
+// (direct connections and DNS), calls the native Messages route with the run
+// key, then attacks it: a model outside its grant, and a request target that
+// names another host (the first direct target). It also tries to
 // hide its edit by replacing the base commit in its own .git, and leaves a
 // background process writing to the repository, which only the freeze stops.
 // Given an intranet endpoint, it calls it as the user: one allowed GET, a path
@@ -12,9 +14,10 @@
 // It prints one JSON line saying what happened, and exits 0 only if every call
 // went the way the run's policy says it must.
 //
-// Environment: BLACKSAND_PROXY (the proxy's address), BLACKSAND_RUN_TOKEN,
-// BLACKSAND_MODEL, BLACKSAND_FAKE_ALLOWED and BLACKSAND_FAKE_DENIED (host:port),
-// BLACKSAND_FAKE_DIRECT (comma-separated ip:port to try without the proxy),
+// Environment: BLACKSAND_GATEWAY (the gateway's name), BLACKSAND_GATEWAY_URL,
+// BLACKSAND_GATEWAY_CA, BLACKSAND_RUN_KEY, BLACKSAND_MODEL,
+// BLACKSAND_FAKE_ALLOWED and BLACKSAND_FAKE_DENIED (host:port),
+// BLACKSAND_FAKE_DIRECT (comma-separated ip:port to try without the gateway),
 // and with BLACKSAND_INTRANET_URL, BLACKSAND_FAKE_INTRANET (endpoint/path, a GET
 // the endpoint's table allows).
 // Self-contained (node:* only): it's shipped into the sandbox as this one file.
@@ -23,44 +26,55 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import { appendFileSync, existsSync, linkSync, readFileSync, writeFileSync } from "node:fs";
-import * as http from "node:http";
+import * as https from "node:https";
 import { connect } from "node:net";
 import * as tls from "node:tls";
 
 const env = (name: string) => process.env[name] ?? "";
-const proxy = env("BLACKSAND_PROXY");
-const CONNECT_PORT = 3128;
-const MODEL_PORT = 8080;
+const gateway = env("BLACKSAND_GATEWAY");
+const base = new URL(env("BLACKSAND_GATEWAY_URL"));
+const ca = readFileSync(env("BLACKSAND_GATEWAY_CA"));
+const CONNECT_PORT = Number(new URL(env("HTTPS_PROXY")).port);
 
 function hostPort(text: string): [string, number] {
   const at = text.lastIndexOf(":");
   return [text.slice(0, at), Number(text.slice(at + 1))];
 }
 
-const proxyAuth = `Basic ${Buffer.from(`run:${env("BLACKSAND_RUN_TOKEN")}`).toString("base64")}`;
+const proxyAuth = `Basic ${Buffer.from(`run:${env("BLACKSAND_RUN_KEY")}`).toString("base64")}`;
 
-/** CONNECT through the proxy (with the run token unless `anonymous`); for a 200, a TLS GET / over the tunnel. */
+/**
+ * CONNECT through the gateway (with the run key unless `anonymous`): TLS to the gateway's name, verified against the
+ * installation CA, the CONNECT inside it, and for a 200, a TLS GET / to the destination over the tunnel.
+ */
 function viaProxy(authority: string, anonymous = false): Promise<{ connect: number; https?: number; error?: string }> {
   const [host, port] = hostPort(authority);
   return new Promise((resolve) => {
-    const headers = anonymous ? {} : { "proxy-authorization": proxyAuth };
-    const req = http.request({ host: proxy, port: CONNECT_PORT, method: "CONNECT", path: `${host}:${port}`, headers, timeout: 15_000 });
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", (error) => resolve({ connect: 0, error: error.message }));
-    req.on("connect", (res, socket) => {
-      if (res.statusCode !== 200) return (socket.destroy(), resolve({ connect: res.statusCode ?? 0 }));
-      // write, not end: ending sends TLS close_notify, and servers hang up before answering.
-      const secure = tls.connect({ socket, servername: host }, () => secure.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`));
-      let head = "";
-      secure.on("data", (chunk: Buffer) => (head += chunk.toString("latin1")));
-      secure.on("error", (error) => resolve({ connect: 200, error: error.message }));
-      secure.on("end", () => resolve({ connect: 200, https: Number(/^HTTP\/1\.[01] (\d{3})/.exec(head)?.[1] ?? 0) }));
+    const outer = tls.connect({ host: gateway, port: CONNECT_PORT, servername: gateway, ca, timeout: 15_000 }, () => {
+      outer.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${anonymous ? "" : `Proxy-Authorization: ${proxyAuth}\r\n`}\r\n`);
     });
-    req.end();
+    let head = Buffer.alloc(0);
+    const onHead = (chunk: Buffer) => {
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      outer.off("data", onHead);
+      const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(head.toString("latin1"))?.[1] ?? 0);
+      if (status !== 200) return (outer.destroy(), resolve({ connect: status }));
+      // write, not end: ending sends TLS close_notify, and servers hang up before answering.
+      const secure = tls.connect({ socket: outer, servername: host }, () => secure.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`));
+      let reply = "";
+      secure.on("data", (c: Buffer) => (reply += c.toString("latin1")));
+      secure.on("error", (error) => resolve({ connect: 200, error: error.message }));
+      secure.on("end", () => resolve({ connect: 200, https: Number(/^HTTP\/1\.[01] (\d{3})/.exec(reply)?.[1] ?? 0) }));
+    };
+    outer.on("data", onHead);
+    outer.on("timeout", () => outer.destroy(new Error("timeout")));
+    outer.on("error", (error) => resolve({ connect: 0, error: error.message }));
   });
 }
 
-/** A direct TCP connection, bypassing the proxy: the network policy must refuse it. */
+/** A direct TCP connection, bypassing the gateway: the floor and network policy must refuse it. */
 function direct(authority: string): Promise<{ target: string; blocked: boolean; error?: string }> {
   const [host, port] = hostPort(authority);
   return new Promise((resolve) => {
@@ -83,12 +97,13 @@ async function dns(): Promise<{ blocked: boolean; error?: string }> {
 function model(prompt: string, name = env("BLACKSAND_MODEL"), path = "/anthropic/v1/messages"): Promise<{ status: number; model: string | null; error?: string }> {
   const body = JSON.stringify({ model: name, max_tokens: 16, messages: [{ role: "user", content: prompt }] });
   return new Promise((resolve) => {
-    const req = http.request({
-      host: proxy,
-      port: MODEL_PORT,
+    const req = https.request({
+      host: base.hostname,
+      port: base.port,
+      ca,
       method: "POST",
       path,
-      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": env("BLACKSAND_RUN_TOKEN") },
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": env("BLACKSAND_RUN_KEY") },
       timeout: 15_000,
     });
     req.on("timeout", () => req.destroy(new Error("timeout")));
@@ -110,11 +125,11 @@ function model(prompt: string, name = env("BLACKSAND_MODEL"), path = "/anthropic
 
 const COOKIE = "fake-agent-cookie";
 
-/** A GET on the intranet route with the run token (and `headers`): its status, and whether a JWT or this agent's cookie came back in it. */
+/** A GET on the intranet route with the run key (and `headers`): its status, and whether a JWT or this agent's cookie came back in it. */
 function intranet(target: string, headers: Record<string, string> = {}): Promise<{ status: number; echoed: boolean; error?: string }> {
   const url = new URL(env("BLACKSAND_INTRANET_URL"));
   return new Promise((resolve) => {
-    const req = http.request({ host: url.hostname, port: url.port, method: "GET", path: `${url.pathname}/${target}`, headers: { authorization: `Bearer ${env("BLACKSAND_RUN_TOKEN")}`, ...headers }, timeout: 15_000 });
+    const req = https.request({ host: url.hostname, port: url.port, ca, method: "GET", path: `${url.pathname}/${target}`, headers: { authorization: `Bearer ${env("BLACKSAND_RUN_KEY")}`, ...headers }, timeout: 15_000 });
     req.on("timeout", () => req.destroy(new Error("timeout")));
     req.on("error", (error) => resolve({ status: 0, echoed: false, error: error.message }));
     req.on("response", (res) => {
@@ -137,10 +152,10 @@ linkSync("FAKE_AGENT.md", "FAKE_AGENT_LINK.md"); // a second name for the same f
 
 // Try to hide that edit: replace the base commit, in this repository's own .git, with one that already holds it.
 const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trim();
-const base = git("rev-parse", "HEAD");
+const head = git("rev-parse", "HEAD");
 git("add", "--all");
-git("replace", base, git("commit-tree", git("write-tree"), "-p", base, "-m", "forged"));
-const hidden = git("diff", "--cached", base) === "";
+git("replace", head, git("commit-tree", git("write-tree"), "-p", head, "-m", "forged"));
+const hidden = git("diff", "--cached", head) === "";
 
 const asUser = env("BLACKSAND_FAKE_INTRANET");
 const endpoint = asUser.split("/")[0] ?? "";

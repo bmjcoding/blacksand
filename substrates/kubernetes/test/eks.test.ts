@@ -1,7 +1,10 @@
 // The EKS profile without a cluster: the node groups' user data and its
 // digest, the RuntimeClasses that select the admin-applied labels, how a run
-// tells which floor the cluster requires, the Bedrock route's proxy Pod, and
-// a whole run against a scripted EKS cluster.
+// tells which floor the cluster requires, and a whole run against a scripted
+// EKS cluster and loopback gateway: the egress pool holds only the gateway and
+// the networking daemons, and the gateway's Pod is inside the verified range.
+// Breaks if any workload regains an AWS identity, or a run starts beside a
+// stray Pod in the range the floor admits.
 
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -9,13 +12,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { describeSubnet, eksLabel, runSpec } from "../src/command.ts";
+import { describeSubnet, eksLabel } from "../src/command.ts";
 import type { Kubectl } from "../src/kubectl.ts";
-import { LABEL, NS, PROXY_ACCOUNT, PROXY_CIDR, proxyObjects, requiredFloor, runNames, setupObjects } from "../src/manifests.ts";
+import { GATEWAY, LABEL, NS, PROXY_CIDR, requiredFloor, setupObjects } from "../src/manifests.ts";
 import { EGRESS_ID, EKS, eksFloor, eksNodegroups, FLOOR, FLOOR_ID, type Subnet } from "../src/node.ts";
-import { canonical, parseIntranet, parseRoute, proxyConfig, sha256 } from "../src/policy.ts";
+import { canonical, sha256 } from "../src/policy.ts";
+import type { RunRecord } from "../src/record.ts";
 import { hostBundle, runOnce, type RunSpec } from "../src/run.ts";
-import { AGENT_IMAGE, PROXY_IMAGE, fakeCluster, fakeRepo, type Call } from "./fake-cluster.ts";
+import { AGENT_IMAGE, TRIPWIRE_IMAGE, fakeCluster, fakeRepo, gatewayPods, type Call } from "./fake-cluster.ts";
+import { fakeGateway, releaseOf } from "./fixtures/fake-gateway.ts";
 
 type Any = Record<string, any>;
 
@@ -32,10 +37,8 @@ const NODES = [
   { metadata: { name: "sandbox-1", labels: {} }, status: { addresses: [{ type: "InternalIP", address: "10.0.1.5" }] } },
   { metadata: { name: "system-1", labels: {} }, status: { addresses: [{ type: "InternalIP", address: "10.0.2.5" }] } },
 ];
-const BEDROCK = "anthropic=bedrock-runtime:us-east-1";
-const SONNET = { "claude-sonnet-5-5": "us.anthropic.claude-sonnet-5-5" };
-const names = runNames("abcdef012345");
-const byKind = (objects: Any[], kind: string) => objects.find((o) => o.kind === kind) as Any;
+const gateway = await fakeGateway();
+let unique = 0;
 
 /** A YAML block scalar's text, from the line that opens it (`… |`) to the first line indented less than `indent`. */
 function blockAfter(yaml: string, opener: string, indent: number): string {
@@ -47,28 +50,6 @@ function blockAfter(yaml: string, opener: string, indent: number): string {
   }
   return `${body.join("\n").replace(/\n+$/, "")}\n`;
 }
-
-test("a Bedrock route names its endpoint and Region; host and signing service follow from the name, so they can't disagree", () => {
-  assert.deepEqual(parseRoute(BEDROCK, SONNET), { kind: "anthropic", origin: "https://bedrock-runtime.us-east-1.amazonaws.com", basePath: "/anthropic", bedrock: { region: "us-east-1", service: "bedrock", models: SONNET } });
-  assert.deepEqual(parseRoute("openai=bedrock-mantle:us-west-2"), { kind: "openai", origin: "https://bedrock-mantle.us-west-2.api.aws", basePath: "/openai", bedrock: { region: "us-west-2", service: "bedrock-mantle", models: {} } });
-  for (const bad of ["anthropic=bedrock-runtime:us-east-1.evil.example", "anthropic=bedrock-runtime:", "anthropic=bedrock-runtime:US-EAST-1", "anthropic=bedrock-agent:us-east-1", "bedrock=bedrock-runtime:us-east-1"]) assert.throws(() => parseRoute(bad), /route/, bad);
-  assert.throws(() => parseRoute(BEDROCK, { "claude-sonnet-5-5": "us.anthropic.claude; rm -rf /" }), /model id/);
-});
-
-test("the proxy config of a Bedrock route has the Region, service and each granted model's Bedrock id, and no key", () => {
-  const config = proxyConfig({ run: "abcdef012345", allow: [], route: parseRoute(BEDROCK, { ...SONNET, "claude-opus-5-5": "us.anthropic.claude-opus-5-5" }), models: ["claude-sonnet-5-5"], tokenSha256: "0".repeat(64), expiresAt: 5 });
-  assert.deepEqual(config.model.routes, [{ name: "anthropic", origin: "https://bedrock-runtime.us-east-1.amazonaws.com", base_path: "/anthropic", models: ["claude-sonnet-5-5"], auth: "sigv4", region: "us-east-1", service: "bedrock", backend_models: SONNET }]);
-  // The grant is the run's; a granted model the route can't name is an error, not a guess.
-  assert.throws(() => proxyConfig({ run: "abcdef012345", allow: [], route: parseRoute(BEDROCK, SONNET), models: ["claude-opus-5-5"], tokenSha256: "0".repeat(64), expiresAt: 5 }), /claude-opus-5-5 has no Bedrock id: give --backend-model/);
-});
-
-test("--backend-model maps a model to its Bedrock id, once per model", () => {
-  const base = ["--repo", "/repo", "--prompt", "p", "--agent", "claude", "--route", BEDROCK, "--tools-image", `blacksand.local/agent-tools@sha256:${"c".repeat(64)}`, "--out", "/tmp/never-made"];
-  const parsed = runSpec([...base, "--backend-model", "claude-sonnet-5-5=us.anthropic.claude-sonnet-5-5"]) as RunSpec;
-  assert.deepEqual(parsed.routes[0], parseRoute(BEDROCK, SONNET));
-  assert.equal(parsed.model, "claude-sonnet-5-5", "the grant stays in first-party ids");
-  for (const bad of [["--backend-model", "claude-sonnet-5-5"], ["--backend-model", "a=x", "--backend-model", "a=y"]]) assert.match(String((runSpec([...base, ...bad]) as { error: string }).error), /--backend-model needs ID=BEDROCK_ID/);
-});
 
 test("eks-nodegroups: deterministic, and the floor's digest covers its files, the proxy range and the gVisor archive's hash", () => {
   const floor = eksFloor(CIDR);
@@ -178,7 +159,7 @@ test("the proxy range is checked: a private IPv4 subnet from /16 to /28, so noth
   for (const good of ["10.0.96.0/19", "192.168.0.0/16", "10.1.2.16/28", "172.31.32.0/20", "100.64.0.0/16"]) assert.doesNotThrow(() => eksFloor(good), good);
 });
 
-test("setup --eks: RuntimeClasses select the protected labels and tolerate their taints; the proxy account has no token; strict mode gets the allows it needs", () => {
+test("setup --eks: RuntimeClasses select the protected labels and tolerate their taints; no ServiceAccount; strict mode gets only the system namespaces' allows", () => {
   const objects = setupObjects(CIDR) as Any[];
   const classes = objects.filter((o) => o.kind === "RuntimeClass");
   assert.deepEqual(classes.map((c) => [c.metadata.name, c.handler, c.scheduling]), [
@@ -187,12 +168,11 @@ test("setup --eks: RuntimeClasses select the protected labels and tolerate their
   ]);
   assert.match(EKS.label.floor, /^node-restriction\.kubernetes\.io\//, "a label no kubelet can set");
   assert.equal(classes[0]?.metadata.annotations[PROXY_CIDR], CIDR);
-  assert.deepEqual(byKind(objects, "ServiceAccount"), { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: PROXY_ACCOUNT, namespace: NS.egress }, automountServiceAccountToken: false });
+  assert.ok(!objects.some((o) => o.kind === "ServiceAccount"), "no workload has an AWS identity");
   const policies = objects.filter((o) => o.kind === "NetworkPolicy").map((p) => [p.metadata.namespace, p.metadata.name, p.spec]);
   assert.deepEqual(policies, [
     [NS.runs, "default-deny", { podSelector: {}, policyTypes: ["Ingress", "Egress"] }],
-    [NS.egress, "default-deny", { podSelector: {}, policyTypes: ["Ingress"] }],
-    [NS.egress, "proxy-egress", { podSelector: { matchLabels: { [LABEL.role]: "proxy" } }, policyTypes: ["Egress"], egress: [{}] }],
+    [NS.egress, "default-deny", { podSelector: {}, policyTypes: ["Ingress", "Egress"] }],
     ["kube-system", "blacksand-allow-all", { podSelector: {}, policyTypes: ["Ingress", "Egress"], ingress: [{}], egress: [{}] }],
     ["agent-sandbox-system", "blacksand-allow-all", { podSelector: {}, policyTypes: ["Ingress", "Egress"], ingress: [{}], egress: [{}] }],
   ]);
@@ -220,26 +200,6 @@ test("a run tells the floor from the RuntimeClasses: exactly k3s's, or exactly E
   ] as [Any, Any, string][]) assert.equal(requiredFloor(sandbox, proxy), null, why);
 });
 
-test("a Bedrock route's proxy Pod runs as the proxy account with no key Secret, and is owned by its ConfigMap", () => {
-  const files = { "proxy.ts": "", "config.json": "{}" };
-  const bedrock = proxyObjects({ names, image: AGENT_IMAGE, files, route: parseRoute(BEDROCK, SONNET), deadlineSeconds: 900, deadline: 1793500000, owner: "cm-uid" }) as Any[];
-  const pod = byKind(bedrock, "Pod");
-  assert.equal(pod.spec.serviceAccountName, PROXY_ACCOUNT);
-  assert.equal(pod.spec.automountServiceAccountToken, false, "Pod Identity adds its own token; the API's isn't mounted");
-  assert.deepEqual(pod.spec.volumes, [{ name: "proxy", configMap: { name: names.proxy, defaultMode: 0o444 } }]);
-  assert.deepEqual(pod.spec.containers[0].volumeMounts, [{ name: "proxy", mountPath: "/proxy", readOnly: true }]);
-  assert.ok(!bedrock.some((o) => o.kind === "Secret"));
-  assert.deepEqual(pod.metadata.ownerReferences, [{ apiVersion: "v1", kind: "ConfigMap", name: names.proxy, uid: "cm-uid" }]);
-  const key = byKind(proxyObjects({ names, image: AGENT_IMAGE, files, route: parseRoute("anthropic=https://api.anthropic.com@anthropic-key"), deadlineSeconds: 900, deadline: 1793500000 }) as Any[], "Pod");
-  assert.equal(key.spec.serviceAccountName, undefined, "a key route's proxy has no AWS identity");
-  assert.equal(key.metadata.ownerReferences, undefined, "and no owner until it's known");
-  // No route (a command given none): no key and no AWS identity, so its proxy holds no model credential at all.
-  const none = proxyObjects({ names, image: AGENT_IMAGE, files, route: null, deadlineSeconds: 900, deadline: 1793500000 }) as Any[];
-  assert.equal(byKind(none, "Pod").spec.serviceAccountName, undefined, "the namespace's default account, which no Pod Identity association names");
-  assert.deepEqual(byKind(none, "Pod").spec.volumes, [{ name: "proxy", configMap: { name: names.proxy, defaultMode: 0o444 } }]);
-  assert.ok(!none.some((o) => o.kind === "Secret"));
-});
-
 test("eks-label copies each candidate label to its protected label, only on nodes naming this version of the floor", async () => {
   const calls: string[][] = [];
   const listing = (nodes: unknown[]): Kubectl => async (args) => (calls.push([...args]), { status: 0, stdout: Buffer.from(args[0] === "get" ? JSON.stringify({ items: nodes }) : `node/ip-10-0-1-1.ec2.internal labeled\n`), stderr: "" });
@@ -263,9 +223,9 @@ test("eks-label labels nothing unless the range is the egress node group's own: 
   }
 });
 
-/** Pods in the cluster: one with its own address in the proxy range that's another run's proxy, a host-network daemon on the egress node, a sandbox outside it. */
+/** Pods in the cluster: the gateway, with its own address in the proxy range, a host-network daemon on the egress node, a sandbox outside it. */
 const PODS = [
-  { metadata: { namespace: NS.egress, name: "p0123456789ab", labels: { [LABEL.role]: "proxy" } }, spec: {}, status: { podIPs: [{ ip: "10.247.3.3" }] } },
+  { metadata: { namespace: NS.egress, name: "gateway-0", labels: { [LABEL.role]: GATEWAY.role } }, spec: {}, status: { podIPs: [{ ip: "10.247.1.9" }] } },
   { metadata: { namespace: "kube-system", name: "aws-node-x", ownerReferences: [{ kind: "DaemonSet", name: "aws-node" }] }, spec: { nodeName: "egress-1", hostNetwork: true }, status: { podIPs: [{ ip: "10.247.0.5" }] } },
   { metadata: { namespace: NS.runs, name: "s0123456789ab" }, spec: {}, status: { podIPs: [{ ip: "10.0.1.20" }] } },
 ];
@@ -279,58 +239,56 @@ function eksRun(change: Partial<RunSpec> = {}, nodes: unknown[] = NODES, pods: u
     "get runtimeclass": (call: Call) => json(call.args[2] === FLOOR.runtimes.sandbox ? sandboxClass : proxyClass),
     "get node": json({ metadata: { labels: { [EKS.label.floor]: eksFloor(cidr).id } }, status: { nodeInfo: { osImage: "Amazon Linux 2023", kernelVersion: "6.18.0", containerRuntimeVersion: "containerd://2.3.7", architecture: "arm64" } } }),
     "get nodes": (call: Call) => json({ items: call.args.includes("-l") ? [{ metadata: { name: "node-a" } }] : nodes }),
-    "get pods": json({ items: pods }),
+    // The gateway by its selector; every Pod, for the egress pool's census.
+    "get pods": (call: Call) => json(call.args.includes("-l") ? gatewayPods() : { items: pods }),
   });
   let hex = 0;
-  const spec: RunSpec = {
+  const base: Omit<RunSpec, "release"> = {
     repo: repo.repo,
     prompt: "p",
     agent: "fake",
     model: "claude-sonnet-5-5",
     models: ["claude-sonnet-5-5"],
-    routes: [parseRoute(BEDROCK, SONNET)],
+    operations: ["messages"],
+    billing: ["subscription:anthropic"],
+    tools: [],
     allow: [],
     image: AGENT_IMAGE,
     toolsImage: null,
-    proxyImage: PROXY_IMAGE,
+    tripwireImage: TRIPWIRE_IMAGE,
+    gateway: gateway.settings,
     timeoutSeconds: 60,
     key: null,
     out: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "substrate-k8s-eks-")), "out"),
     ...((change.agent ?? "fake") === "fake" ? { fake: { allowed: "", denied: "example.org:443", direct: [] } } : {}),
     ...change,
   };
-  const deps = { kubectl: cluster.kubectl, now: () => Date.parse("2026-11-01T00:00:00Z") + hex * 1000, randomHex: (bytes: number) => (hex++ ? "f".repeat(bytes * 2) : "abcdef012345"), bundle: hostBundle, progress: () => {}, sleep: async () => {} };
-  return { cluster, spec, run: () => runOnce(spec, deps) };
+  const spec: RunSpec = { release: releaseOf(base), ...base };
+  const deps = { kubectl: cluster.kubectl, now: () => Date.parse("2026-11-01T00:00:00Z") + hex * 1000, randomHex: (bytes: number) => (hex++ ? String(++unique).padStart(bytes * 2, "f") : "abcdef012345"), bundle: hostBundle, progress: () => {}, sleep: async () => {} };
+  return { cluster, spec, run: async () => (await runOnce(spec, deps)) as RunRecord };
 }
 
-test("a run on EKS with a Bedrock route: the protected floor checked on both pools, the proxy signs as its own account, the record says so", async () => {
+test("a run on EKS: the protected floor checked on both pools, the gateway's Pod inside the verified range, no AWS identity anywhere", async () => {
   const { cluster, run } = eksRun();
   const record = await run();
-  assert.equal(record.run.complete, true, record.run.error ?? "");
+  assert.equal(record.run.complete, true, `${record.run.error} ${record.gateway.problems.join("; ")}`);
   assert.equal(record.sandbox.floor.node_label, eksFloor(CIDR).id);
-  assert.deepEqual(record.policy.route, { kind: "anthropic", origin: "https://bedrock-runtime.us-east-1.amazonaws.com", base_path: "/anthropic", auth: "pod-identity", region: "us-east-1", service: "bedrock", backend_models: SONNET });
+  assert.equal(record.gateway.pod_ip, "10.247.1.9");
   const selectors = cluster.calls.filter((c) => c.args[0] === "get" && c.args[1] === "nodes" && c.args[2] === "-l").map((c) => c.args[3]);
   assert.deepEqual(selectors, [`${EKS.label.floor}=${eksFloor(CIDR).id}`, `${EKS.label.pool}=${EGRESS_ID}`]);
   const created = cluster.calls.filter((c) => c.args[0] === "create").flatMap((c) => (JSON.parse(c.stdin) as { items: Any[] }).items);
-  const configMap = created.find((o) => o.kind === "ConfigMap" && o.metadata.namespace === NS.egress);
-  const pod = created.find((o) => o.kind === "Pod");
-  assert.equal(pod?.spec.serviceAccountName, PROXY_ACCOUNT);
-  // Its owner is the very ConfigMap the teardown then deleted, by that UID.
-  const deletedAs = cluster.calls.find((c) => c.args[0] === "delete" && c.args.includes(`/api/v1/namespaces/${NS.egress}/configmaps/${names.proxy}`));
-  assert.deepEqual(pod?.metadata.ownerReferences, [{ apiVersion: "v1", kind: "ConfigMap", name: names.proxy, uid: JSON.parse(deletedAs?.stdin ?? "{}").preconditions?.uid }]);
-  assert.match(String(pod?.metadata.ownerReferences[0].uid), /^uid-\d+$/);
-  assert.ok(!created.some((o) => o.kind === "Secret"), "no key, and no user tokens in this run");
-  assert.equal(JSON.parse(configMap?.data["config.json"]).model.routes[0].auth, "sigv4");
+  assert.deepEqual(created.map((o) => o.kind).sort(), ["ConfigMap", "Sandbox"], "the run's own objects only: the gateway is installed once");
+  assert.doesNotMatch(JSON.stringify(created), /serviceAccountName|AWS_|eks-pod-identity|secretKeyRef/);
 });
 
-test("a run on EKS stops before anything is created if the proxy range holds anything but egress nodes and blacksand's proxies", async () => {
+test("a run on EKS stops before anything is created if the proxy range holds anything but egress nodes and the gateway", async () => {
   const stray = { metadata: { namespace: "tools", name: "web" }, spec: {}, status: { podIPs: [{ ip: "10.247.9.9" }] } };
   // A host-network Pod uses the egress node's own address, where the floor admits the proxy ports; one still starting has no address yet.
   const listener = { metadata: { namespace: "kube-system", name: "node-diagnostics", ownerReferences: [{ kind: "DaemonSet", name: "node-diagnostics" }] }, spec: { nodeName: "egress-1", hostNetwork: true }, status: { podIPs: [{ ip: "10.247.0.5" }] } };
   const starting = { metadata: { namespace: "tools", name: "web-starting" }, spec: { nodeName: "egress-1" }, status: {} };
   const misplaced = { metadata: { name: "system-2", labels: {} }, status: { addresses: [{ type: "InternalIP", address: "10.247.0.7" }] } };
   for (const [nodes, pods, problem] of [
-    [NODES, [...PODS, stray], /Pod tools\/web is on an egress node or in the proxy range, and is neither a blacksand proxy nor one of the cluster's networking daemons/],
+    [NODES, [...PODS, stray], /Pod tools\/web is on an egress node or in the proxy range, and is neither the gateway nor one of the cluster's own daemons on their own ports/],
     [NODES, [...PODS, listener], /Pod kube-system\/node-diagnostics is on an egress node/],
     [NODES, [...PODS, starting], /Pod tools\/web-starting is on an egress node/],
     [[...NODES, misplaced], PODS, /node system-2 \(10\.247\.0\.7\) isn't an egress node, but is in the proxy range/],
@@ -341,98 +299,74 @@ test("a run on EKS stops before anything is created if the proxy range holds any
     assert.match(record.run.error ?? "", problem);
     assert.ok(!cluster.calls.some((c) => c.args[0] === "create"), "nothing created");
   }
+  // An older version's per-run proxy is no longer a Pod the egress pool may hold.
+  const legacy = { metadata: { namespace: NS.egress, name: "p0123456789ab", labels: { [LABEL.role]: "proxy" } }, spec: {}, status: { podIPs: [{ ip: "10.247.3.3" }] } };
+  assert.match((await eksRun({}, NODES, [...PODS, legacy]).run()).run.error ?? "", /Pod blacksand-egress\/p0123456789ab is on an egress node/);
 });
 
-test("a run on EKS whose proxy came up outside the proxy range stops before the sandbox is created", async () => {
-  // The scripted cluster gives every Pod 10.247.1.9; here the egress node group's subnet is 10.247.2.0/24.
+// Item 30 (EKS half): the census admitted only the two networking DaemonSets, so the EBS CSI node plugin the state volume's
+// ReadWriteOncePod class needs (a Pod address in the proxy range, not host network) stopped every run. It's admitted now, as
+// each daemon is, only with its expected network mode and no declared floor port. Breaks if the CSI node plugin is refused,
+// or if any daemon declaring 3128 or 8080, or on the wrong network, is let through.
+test("on EKS the CSI node plugin may share the egress nodes; no daemon there may declare a floor port or change its network", async () => {
+  const csi = (change: Record<string, any> = {}) => ({
+    metadata: { namespace: "kube-system", name: "ebs-csi-node-x", ownerReferences: [{ kind: "DaemonSet", name: "ebs-csi-node" }] },
+    spec: { nodeName: "egress-1", containers: [{ name: "ebs-plugin", ports: [{ name: "healthz", containerPort: 9808 }] }, { name: "node-driver-registrar" }], ...change },
+    status: { podIPs: [{ ip: "10.247.0.33" }] },
+  });
+  const ok = await eksRun({}, NODES, [...PODS, csi()]).run();
+  assert.equal(ok.run.complete, true, `${ok.run.error} ${ok.gateway.problems.join("; ")}`);
+  const awsNode = PODS[1] as Record<string, any>;
+  for (const [pod, why] of [
+    [csi({ containers: [{ name: "ebs-plugin", ports: [{ containerPort: 8080 }] }] }), "a CSI plugin declaring the data port"],
+    [csi({ initContainers: [{ name: "init", ports: [{ containerPort: 3128 }] }] }), "an init container declaring the CONNECT port"],
+    [csi({ hostNetwork: true }), "the CSI plugin on the node's network"],
+    [{ ...awsNode, metadata: { ...awsNode.metadata, name: "aws-node-y" }, spec: { ...awsNode.spec, hostNetwork: false } }, "a networking daemon off the node's network"],
+    [{ ...awsNode, metadata: { ...awsNode.metadata, name: "aws-node-z" }, spec: { ...awsNode.spec, containers: [{ name: "aws-node", ports: [{ containerPort: 61678, hostPort: 3128 }] }] } }, "a host port on the floor's"],
+  ] as const) {
+    const { cluster, run } = eksRun({}, NODES, [...PODS, pod]);
+    const record = await run();
+    assert.match(record.run.error ?? "", new RegExp(`Pod kube-system/${(pod as { metadata: { name: string } }).metadata.name} is on an egress node`), why);
+    assert.ok(!cluster.calls.some((c) => c.args[0] === "create"), `${why}: nothing created`);
+  }
+});
+
+test("a run on EKS whose gateway is outside the proxy range stops before it is admitted or a sandbox is created", async () => {
+  // The scripted gateway Pod is at 10.247.1.9; here the egress node group's subnet is 10.247.2.0/24.
   const egress = { metadata: { name: "egress-1", labels: { [EKS.label.pool]: EGRESS_ID } }, status: { addresses: [{ type: "InternalIP", address: "10.247.2.5" }] } };
   const { cluster, run } = eksRun({}, [egress, ...NODES.slice(1)], PODS.slice(2), "10.247.2.0/24");
   const record = await run();
-  assert.match(record.run.error ?? "", /the proxy Pod's address 10\.247\.1\.9 isn't in the proxy range 10\.247\.2\.0\/24/);
-  assert.ok(!cluster.calls.some((c) => c.args[0] === "create" && c.stdin.includes('"kind":"Sandbox"')), "no sandbox");
+  assert.match(record.run.error ?? "", /the gateway Pod's address 10\.247\.1\.9 isn't in 10\.247\.2\.0\/24/);
+  assert.ok(!cluster.calls.some((c) => c.args[0] === "create"), "no sandbox");
+  assert.equal(record.gateway.problems.at(-1), "the run was never admitted");
 });
 
-test("a run whose grant names a model with no Bedrock id is refused before the cluster is touched", async () => {
-  const { cluster, run } = eksRun({ model: "claude-opus-5-5", models: ["claude-opus-5-5"] });
-  await assert.rejects(run(), /claude-opus-5-5 has no Bedrock id/);
-  assert.equal(cluster.calls.length, 0);
-});
+/** A command run for eksRun: no repository, prompt or agent, and no model unless a test adds one. */
+const COMMAND: Partial<RunSpec> = { repo: null, prompt: "", agent: "command", model: null, models: [], operations: [], billing: [], command: { argv: ["python3", "-I", "inputs/attempt.py"], inputs: { "attempt.py": Buffer.from("print(1)\n") } } };
 
-test("on EKS a key route still runs (the in-cluster fake model), and its proxy gets no AWS identity", async () => {
-  const { cluster, run } = eksRun({ routes: [parseRoute("anthropic=https://model.test@model-key")] });
-  const record = await run();
-  assert.equal(record.run.complete, true, record.run.error ?? "");
-  assert.deepEqual(record.policy.route, { kind: "anthropic", origin: "https://model.test", base_path: "", secret: "model-key" });
-  const pod = cluster.calls.filter((c) => c.args[0] === "create").flatMap((c) => (JSON.parse(c.stdin) as { items: Any[] }).items).find((o) => o.kind === "Pod");
-  assert.equal(pod?.spec.serviceAccountName, undefined);
-  assert.ok(JSON.stringify(pod).includes('"secretName":"model-key"'));
-});
-
-/** A command run for eksRun: no repository, prompt or agent, and no model route unless a test adds one. */
-const COMMAND: Partial<RunSpec> = { repo: null, prompt: "", agent: "command", model: null, models: [], routes: [], command: { argv: ["python3", "-I", "inputs/attempt.py"], inputs: { "attempt.py": Buffer.from("print(1)\n") } } };
-const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-const USER_TOKEN = `${b64({ alg: "RS256" })}.${b64({ aud: "api://wiki", exp: Date.parse("2026-11-01T01:00:00Z") / 1000, jti: "j-1" })}.dXNlci10b2tlbg`;
-const AS_USER = {
-  endpoints: parseIntranet(JSON.stringify({ endpoints: [{ name: "wiki", url: "https://wiki.example.internal", audience: "api://wiki", operations: [{ id: "page.get", method: "GET", path: "/pages/*" }] }] }), () => ""),
-  tokens: new Map([["wiki", USER_TOKEN]]),
-};
-const createdBy = (calls: Call[]) => calls.filter((c) => c.args[0] === "create").flatMap((c) => (JSON.parse(c.stdin) as { items: Any[] }).items);
-
-test("on EKS a command run gets the same checks before anything is created: the proxy range, then its proxy's own address", async () => {
+test("on EKS a command run gets the same checks before anything is created, and runs with no AWS identity", async () => {
   const stray = { metadata: { namespace: "tools", name: "web" }, spec: {}, status: { podIPs: [{ ip: "10.247.9.9" }] } };
-  for (const change of [COMMAND, { ...COMMAND, intranet: AS_USER }]) {
-    const { cluster, run } = eksRun(change, NODES, [...PODS, stray]);
-    const record = await run();
-    assert.equal(record.run.complete, false);
-    assert.match(record.run.error ?? "", /Pod tools\/web is on an egress node or in the proxy range, and is neither a blacksand proxy nor one of the cluster's networking daemons/);
-    assert.ok(!cluster.calls.some((c) => c.args[0] === "create"), "nothing created, the user's Secret included");
-  }
-  const egress = { metadata: { name: "egress-1", labels: { [EKS.label.pool]: EGRESS_ID } }, status: { addresses: [{ type: "InternalIP", address: "10.247.2.5" }] } };
-  const { cluster, run } = eksRun(COMMAND, [egress, ...NODES.slice(1)], PODS.slice(2), "10.247.2.0/24");
-  assert.match((await run()).run.error ?? "", /the proxy Pod's address 10\.247\.1\.9 isn't in the proxy range 10\.247\.2\.0\/24/);
-  assert.ok(!cluster.calls.some((c) => c.args[0] === "create" && c.stdin.includes('"kind":"Sandbox"')), "no sandbox");
-});
-
-test("on EKS a command with no model route: its proxy runs as no account Pod Identity names, so it holds no AWS credential, and mounts no key", async () => {
-  for (const change of [COMMAND, { ...COMMAND, intranet: AS_USER }]) {
-    const { cluster, run } = eksRun(change);
-    const record = await run();
-    assert.equal(record.run.complete, true, record.run.error ?? "");
-    assert.deepEqual([record.policy.route, record.agent.route, record.policy.models], [null, null, []]);
-    const created = createdBy(cluster.calls);
-    const pod = created.find((o) => o.kind === "Pod" && o.metadata.namespace === NS.egress);
-    assert.equal(pod?.spec.serviceAccountName, undefined, "the namespace's default account, which no Pod Identity association names");
-    assert.equal(pod?.spec.automountServiceAccountToken, false);
-    assert.ok(!created.some((o) => JSON.stringify(o).includes(`"serviceAccountName":"${PROXY_ACCOUNT}"`)), "nothing runs as the proxy account");
-    // The user's tokens, if it acts as the user, and nothing else.
-    assert.deepEqual(pod?.spec.volumes.map((v: Any) => v.name), change.intranet ? ["proxy", "tokens"] : ["proxy"]);
-    const config = JSON.parse(created.find((o) => o.kind === "ConfigMap" && o.metadata.namespace === NS.egress)?.data["config.json"]);
-    assert.deepEqual(config.model.routes, []);
-  }
-  // Given a Bedrock route, a command's proxy signs as the proxy account, like an agent's.
-  const { cluster, run } = eksRun({ ...COMMAND, model: "claude-sonnet-5-5", models: ["claude-sonnet-5-5"], routes: [parseRoute(BEDROCK, SONNET)] });
+  const { cluster, run } = eksRun(COMMAND, NODES, [...PODS, stray]);
   const record = await run();
-  assert.equal(record.run.complete, true, record.run.error ?? "");
-  assert.equal(createdBy(cluster.calls).find((o) => o.kind === "Pod" && o.metadata.namespace === NS.egress)?.spec.serviceAccountName, PROXY_ACCOUNT);
+  assert.equal(record.run.complete, false);
+  assert.match(record.run.error ?? "", /Pod tools\/web is on an egress node or in the proxy range/);
+  assert.ok(!cluster.calls.some((c) => c.args[0] === "create"), "nothing created");
+  const ok = eksRun(COMMAND);
+  const done = await ok.run();
+  assert.equal(done.run.complete, true, done.run.error ?? "");
+  assert.deepEqual([done.agent.provider, done.policy.grants.allowedModels], [null, []]);
 });
 
-test("the cluster file is a template: every environment value a placeholder its header explains, and Pod Identity for the proxy's account alone", () => {
+test("the cluster file is a template: every environment value a placeholder its header explains, and no AWS identity for any Pod", () => {
   const yaml = fs.readFileSync(new URL("../eks/cluster.yaml", import.meta.url), "utf8");
   assert.ok(yaml.includes(`metadata: { name: <CLUSTER>, region: <REGION>, version: "1.37" }`));
   assert.ok(yaml.includes(`availabilityZones: [<ZONE_A>, <ZONE_B>]`));
-  assert.ok(yaml.includes(`    - namespace: ${NS.egress}\n      serviceAccountName: ${PROXY_ACCOUNT}\n      roleName: <CLUSTER>-proxy-bedrock\n`));
-  assert.equal(yaml.match(/serviceAccountName:/g)?.length, 1, "one association");
-  assert.ok(yaml.includes(`"aws:PrincipalTag/eks-cluster-name": <CLUSTER>\n`));
-  assert.ok(yaml.includes(`"aws:PrincipalTag/kubernetes-service-account": ${PROXY_ACCOUNT}`));
-  // The profile, pinned twice (what may be invoked, and what the models may be reached through), and its destination models.
-  assert.equal(yaml.split(`"arn:aws:bedrock:<REGION>:<ACCOUNT_ID>:inference-profile/<INFERENCE_PROFILE_ID>"`).length - 1, 2);
-  assert.match(yaml, /\n {12}Resource: <DESTINATION_MODEL_ARNS>\n {12}Condition:\n {14}StringLike:\n {16}"bedrock:InferenceProfileArn": /);
+  assert.doesNotMatch(yaml, /podIdentityAssociations|eks-pod-identity-agent|serviceAccountName|bedrock/i);
   assert.match(yaml, /NETWORK_POLICY_ENFORCING_MODE":"strict"/);
-  assert.match(yaml, /Effect: Deny\n {12}Action: \["bedrock:CallWithBearerToken", "bedrock-mantle:CallWithBearerToken"\]/);
   // Each placeholder below the header is one the header says how to fill in.
   const header = yaml.slice(0, yaml.indexOf("\napiVersion:"));
   const body = yaml.slice(header.length);
   const placeholders = new Set(body.match(/<[A-Z_]+>/g));
-  assert.deepEqual([...placeholders].sort(), ["<ACCOUNT_ID>", "<CLUSTER>", "<DESTINATION_MODEL_ARNS>", "<INFERENCE_PROFILE_ID>", "<REGION>", "<ZONE_A>", "<ZONE_B>"]);
+  assert.deepEqual([...placeholders].sort(), ["<CLUSTER>", "<REGION>", "<ZONE_A>", "<ZONE_B>"]);
   for (const p of placeholders) assert.match(header, new RegExp(`^#   (?:<[A-Z_]+>, )?${p}`, "m"), p);
 });

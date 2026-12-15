@@ -1,262 +1,372 @@
-// The Blacksand gateway: one HTTP service between agents and the tools and models they use. It holds the model provider key, so
-// no agent does. README.md beside this package is its contract.
+// The Blacksand gateway: one Node 24 process per installation with four listeners, each with its own route table (spec §1.1).
 //
-//   GET  /healthz                                 liveness and posture; no credentials
-//   POST /mcp                                     MCP 2026-07-28 proxy: run token, header-to-body validation, policy, Kill Switch
-//   POST /llm/v1/language-model                   LLM proxy: run token, model allowlist, per-run budget; holds the provider key
-//   POST /control/v1/sessions/:sessionId/kill     control plane, its own bearer token (BLACKSAND_CONTROL_TOKEN)
-//   POST /control/v1/sessions/:sessionId/restore
-//   POST /control/v1/runs/:runId/kill
-//   GET  /control/v1/sessions/:sessionId/status
-//   GET  /control/v1/sessions/:sessionId/usage
-//   GET  /control/v1/audit?sessionId=
+//   data     admitted runs: native model operations, POST /mcp, /intranet/…, and the only public route, GET /healthz
+//   connect  HTTPS proxy: CONNECT only, Proxy-Authorization Basic with the run key
+//   control  one issuer's orchestrator bearer: admit, renew, close, receipts, kills, session reads
+//   admin    the owner's bearer: catalogue, records, restore, grant custody, check now
 //
-// A run token (an Ed25519 JWT) opens the data plane and nothing else. The control token opens the control plane and is never given
-// to an agent. This module starts the service and routes a request; each concern it routes to has a module of its own:
-// run-token.ts, mcp.ts, llm.ts, policy.ts, kills.ts and control.ts, audit.ts, telemetry.ts.
+// Every listener refuses a browser Origin, coded request bodies and upgrades. Every non-loopback TCP listener is TLS. Management
+// bearers are compared as SHA-256 digests in constant time. Startup verifies the state directory, records and journal, rebuilds
+// runs from records and finishes interrupted closes before readiness; it makes no call to any vendor. Where its protection ends:
+// a compromised gateway process holds every login of the installation (§0).
+import fs from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
-import { GatewayAudit } from "./audit.ts";
-import { createControlPlane } from "./control.ts";
-import type { Ed25519Authority, JwksDocument } from "./ed25519-jwt.ts";
-import { DEFAULT_AUDIENCE } from "./ed25519-jwt.ts";
-import { Refusal, sendJson, sendRefusal } from "./http.ts";
-import { KillState } from "./kills.ts";
-import { createLlmProxy } from "./llm.ts";
-import { MCP_PROTOCOL_VERSION } from "./mcp-protocol.ts";
-import { createMcpProxy } from "./mcp.ts";
-import type { GatewayPolicy, RunBudget } from "./policy.ts";
-import { loadGatewayPolicy } from "./policy.ts";
-import { createRunTokenVerifier } from "./run-token.ts";
-import { SERVICE_NAME, otlpTracesUrl, traceIdOf } from "./telemetry.ts";
+import https from "node:https";
+import type { AddressInfo, Socket } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { handleAdmin } from "./admin.ts";
+import type { GatewayConfig } from "./config.ts";
+import type { Gateway } from "./context.ts";
+import { handleControl } from "./control.ts";
+import { attachConnect } from "./connect.ts";
+import type { RefreshTransport } from "./grants.ts";
+import { GrantStore } from "./grants.ts";
+import { Refusal, bearerDigestMatch, sendJson, sendRefusal } from "./http.ts";
+import { handleIntranet } from "./intranet.ts";
+import { handleMcp } from "./mcp.ts";
+import { NativeRelay, toRefusal } from "./native.ts";
+import type { GatewayPolicy, Listener, Route } from "./policy.ts";
+import { RunRegistry } from "./runs.ts";
+import type { Run } from "./runs.ts";
+import { openState } from "./state.ts";
+import { TokenVerifier } from "./tokens.ts";
+import type { FetchJwks } from "./tokens.ts";
+import type { AddressRules, Resolve } from "./transport.ts";
+import { resolverFor } from "./transport.ts";
+import { UpstreamFailure, exchange, readAll } from "./upstream.ts";
+import { checkRequestFraming } from "./wire.ts";
 
-export interface BlacksandGatewayOptions {
-  host?: string | undefined;
-  port?: number | undefined;
-  /** The MCP tools server this gateway fronts, without the /mcp path. */
-  upstreamMcpUrl: string;
-  /** Bearer the tools server expects from this gateway, when it expects one. */
-  upstreamMcpToken?: string | undefined;
-  /** The model provider gateway (default https://ai-gateway.vercel.sh/v4/ai). */
-  upstreamLlmBaseUrl?: string | undefined;
-  /** The provider key. It stays in this process; no response carries it. */
-  aiGatewayApiKey?: string | undefined;
-  /** The `iss` a run token must carry: the name of whoever signs them. Required unless `authority` is given. */
-  tokenIssuer?: string | undefined;
-  /** The `aud` a run token must carry (default "blacksand-mcp-gateway"). */
-  tokenAudience?: string | undefined;
-  /** Where run tokens are verified from: a JWKS URL, a fixed JWKS document, or the authority itself when it is in this process. */
-  jwksUrl?: string | undefined;
-  jwks?: JwksDocument | undefined;
-  authority?: Ed25519Authority | undefined;
-  /** Control-plane bearer. At least 16 characters, and not a value any agent holds. */
-  controlToken: string;
-  /** The tool and model policy. Without it the policy is read from the file BLACKSAND_POLICY_FILE names. */
-  policy?: GatewayPolicy | undefined;
-  /** The kill journal. Without it kills live in memory only. */
-  killStateFile?: string | undefined;
-  /** An OTLP/HTTP endpoint to export spans to. It must be an https:// URL. Without it nothing is exported. */
-  otlpEndpoint?: string | undefined;
-  region?: string | undefined;
-  /** The longest an LLM upstream may go without sending a byte before the call is ended (default 30 s). */
-  llmIdleTimeoutMs?: number | undefined;
-  /** The longest one MCP tool call may take upstream (default 8 s). */
-  mcpTimeoutMs?: number | undefined;
-  /** The least time between two JWKS fetches forced by a token with an unknown key id (default 30 s). */
-  jwksRefetchCooldownMs?: number | undefined;
+export interface StartOptions {
+  config: GatewayConfig;
+  policy: GatewayPolicy;
+  policySha256: string;
+  now?: () => number;
+  /** Tests replace the policy's resolvers with a stub that answers for loopback stand-ins. */
+  resolve?: Resolve;
+  /** Tests pass rules with `allowLoopback` so loopback stand-ins can be dialed; the service builds its rules from policy and never sets it. */
+  rules?: { public: AddressRules; internal: AddressRules };
+  /** Tests give the roots that sign their vendor stand-ins; the service uses the system roots. */
+  upstreamCa?: Buffer;
 }
 
-export interface BlacksandGatewayServer {
-  readonly port: number;
-  readonly url: string;
+export interface GatewayServer {
+  readonly ports: { data: number; connect: number; control: number | null; admin: number | null };
+  readonly gw: Gateway;
   close(): Promise<void>;
 }
 
-const MIN_PROVIDER_KEY_LENGTH = 16;
-
-/** Why an in-flight call was aborted. Any other reason is the model upstream gone silent (llm.ts). */
-const KILLED = Symbol("killed");
-const GONE = Symbol("client-gone");
-
-interface Inflight {
-  runId: string;
-  sessionId: string;
-  controller: AbortController;
+/** Numeric gid of a group name from /etc/group, or the name itself when it is numeric. */
+function groupId(group: string): number {
+  if (/^[0-9]+$/.test(group)) return Number(group);
+  for (const line of fs.readFileSync("/etc/group", "utf8").split("\n")) {
+    const [name, , gid] = line.split(":");
+    if (name === group && gid !== undefined && /^[0-9]+$/.test(gid)) return Number(gid);
+  }
+  throw new Error(`group ${group} is not known`);
 }
 
-export async function startBlacksandGateway(options: BlacksandGatewayOptions): Promise<BlacksandGatewayServer> {
-  if (options.controlToken.trim().length < 16) throw new Error("The gateway needs a control token of at least 16 characters (BLACKSAND_CONTROL_TOKEN).");
-  const policy = options.policy ?? loadGatewayPolicy();
-  const aiGatewayApiKey = (options.aiGatewayApiKey ?? "").trim();
-  // A key too short to tell from ordinary text cannot be scrubbed from responses without mangling them, so it is not accepted.
-  if (aiGatewayApiKey && aiGatewayApiKey.length < MIN_PROVIDER_KEY_LENGTH) throw new Error(`The provider key must be at least ${MIN_PROVIDER_KEY_LENGTH} characters (AI_GATEWAY_API_KEY).`);
-  // The issuer and audience a token must carry are the gateway's configuration. A policy that still names them would be ignored, and
-  // the gateway would trust an audience its operator did not choose, so it does not start.
-  if (Object.hasOwn(policy, "auth")) throw new Error(`The policy ${policy.policyId} carries an auth block. Set the token issuer and audience with BLACKSAND_TOKEN_ISSUER and BLACKSAND_TOKEN_AUDIENCE, and remove the block.`);
-  const tokenIssuer = (options.tokenIssuer ?? "").trim();
-  const tokenAudience = options.tokenAudience?.trim() || undefined;
-  if (!options.authority && !tokenIssuer) throw new Error("The gateway needs the issuer its run tokens carry (BLACKSAND_TOKEN_ISSUER).");
-  if (options.authority) {
-    // An authority in this process verifies with its own issuer and audience. One configured differently is a mistake, not a choice.
-    const { issuer, audience } = options.authority;
-    if (typeof issuer !== "string" || !issuer.trim()) throw new Error("The authority given to the gateway has no issuer.");
-    if (tokenIssuer && tokenIssuer !== issuer) throw new Error(`The authority signs as "${issuer}", but the gateway is configured for the issuer "${tokenIssuer}".`);
-    if (tokenAudience && tokenAudience !== audience) throw new Error(`The authority signs for "${audience}", but the gateway is configured for the audience "${tokenAudience}".`);
+/** Every address this host holds, as /32 or /128: never dialed (S §6.5 "own addresses"). */
+function ownCidrs(): string[] {
+  return Object.values(os.networkInterfaces()).flatMap((list) => (list ?? []).map((i) => `${i.address.replace(/%.*$/, "")}/${i.family === "IPv4" ? 32 : 128}`));
+}
+
+/** The common guards of every listener: Origin, then the wire framing (coded bodies, transfer codings, repeated types). */
+function commonChecks(request: http.IncomingMessage): void {
+  if (request.headers.origin !== undefined) throw new Refusal(403, "origin_forbidden", "Browser origins may not call the gateway.");
+  checkRequestFraming(request.headers, request.rawHeaders);
+}
+
+export async function startGateway(o: StartOptions): Promise<GatewayServer> {
+  const { config, policy, policySha256 } = o;
+  const now = o.now ?? Date.now;
+  const state = openState(config.stateDir, { ...policy.records, now });
+  const { records, journal } = state;
+  // Refuse a clock behind the last record before writing anything dated by it (S §2.2).
+  if (now() < records.lastTime) {
+    records.close();
+    throw new Error(`the clock (${new Date(now()).toISOString()}) is behind the last record (${new Date(records.lastTime).toISOString()}): refusing to start`);
   }
-
-  const tracesUrl = otlpTracesUrl(options.otlpEndpoint);
-
-  const kills = new KillState(options.killStateFile);
-  const audit = new GatewayAudit({ policyId: policy.policyId, region: options.region ?? "us-east-2", tracesUrl });
-  const inflight = new Set<Inflight>();
-  /** Per-run budgets, dropped once the run's token has expired. */
-  const runBudgets = new Map<string, RunBudget>();
-  /** Which session a run belongs to, learned from its token. */
-  const runSessions = new Map<string, string>();
-
-  const sweep = setInterval(() => {
-    const now = Date.now() / 1000;
-    for (const [runId, budget] of runBudgets) {
-      if (budget.expiresAt + 600 < now) {
-        runBudgets.delete(runId);
-        runSessions.delete(runId);
-      }
-    }
-  }, 60_000);
-  sweep.unref();
-
-  const verifyRunToken = createRunTokenVerifier(
-    options.authority
-      ? { authority: options.authority }
-      : { issuer: tokenIssuer, audience: tokenAudience ?? DEFAULT_AUDIENCE, jwksUrl: options.jwksUrl, jwks: options.jwks, refetchCooldownMs: options.jwksRefetchCooldownMs ?? 30_000 },
-  );
-  const mcp = createMcpProxy({
-    policy,
-    upstreamUrl: options.upstreamMcpUrl.replace(/\/$/, ""),
-    upstreamToken: options.upstreamMcpToken,
-    timeoutMs: options.mcpTimeoutMs ?? 8_000,
-    providerKey: aiGatewayApiKey,
-    budgets: runBudgets,
-    audit,
-  });
-  const llm = createLlmProxy({
-    policy,
-    upstreamBaseUrl: (options.upstreamLlmBaseUrl ?? "https://ai-gateway.vercel.sh/v4/ai").replace(/\/$/, ""),
-    providerKey: aiGatewayApiKey,
-    idleTimeoutMs: options.llmIdleTimeoutMs ?? 30_000,
-    budgets: runBudgets,
-    audit,
-  });
-  const control = createControlPlane({
-    controlToken: options.controlToken,
-    kills,
-    audit,
-    runSessions,
-    cut(match) {
-      for (const call of inflight) if (match(call)) call.controller.abort(KILLED);
-    },
-  });
-
-  const handle = async (request: http.IncomingMessage, response: http.ServerResponse): Promise<void> => {
-    const started = performance.now();
-    const url = new URL(request.url ?? "/", "http://blacksand-gateway.internal");
-
-    // Every caller is a service. A request that carries an Origin came from a browser page, which has no business here.
-    if (request.headers.origin !== undefined) throw new Refusal(403, "origin_forbidden", "Browser origins may not call the gateway.");
-
-    if (url.pathname === "/healthz") {
-      if (request.method !== "GET" && request.method !== "HEAD") throw new Refusal(405, "method_not_allowed", "Use GET.");
-      return sendJson(response, 200, { status: "ok", service: SERVICE_NAME, protocol: MCP_PROTOCOL_VERSION, authScheme: "ed25519-jwks", policyId: policy.policyId, zeroKeyAgent: true });
-    }
-    if (url.pathname.startsWith("/control/v1/")) return control(request, response, url, started);
-
-    const route = url.pathname === "/mcp" ? "mcp" : url.pathname === "/llm/v1/language-model" ? "llm" : null;
-    if (!route) throw new Refusal(404, "not_found", "Route not found.");
-    if (request.method !== "POST") {
-      response.setHeader("allow", "POST");
-      throw new Refusal(405, "method_not_allowed", "Use POST.");
-    }
-
-    const claims = await verifyRunToken(request.headers.authorization);
-    const known = runBudgets.get(claims.runId);
-    if (known) known.expiresAt = Math.max(known.expiresAt, claims.exp);
-    else runBudgets.set(claims.runId, { tools: 0, llm: 0, expiresAt: claims.exp });
-    runSessions.set(claims.runId, claims.sessionId);
-
-    const killedRecord = (reason: string): void => {
-      audit.record({
-        runId: claims.runId,
-        sessionId: claims.sessionId,
-        traceId: traceIdOf(request),
-        mcpMethod: route === "mcp" ? "tools/call" : "llm/invoke",
-        mcpName: route === "mcp" ? (typeof request.headers["mcp-name"] === "string" ? request.headers["mcp-name"].slice(0, 120) : "unknown") : "language-model",
-        decision: "killed",
-        reason,
-        durationMs: Math.max(1, Math.round(performance.now() - started)),
-      });
-    };
-    const killedRefusal = new Refusal(403, "run_killed", route === "mcp" ? "Tool execution severed by Blacksand Kill Switch." : "LLM access severed by Blacksand Kill Switch.");
-
-    if (kills.isKilled(claims.runId, claims.sessionId)) {
-      killedRecord("run_killed: Blacksand Kill Switch active");
-      throw killedRefusal;
-    }
-
-    // From here the call is in flight. A kill or a silent upstream ends it at once, whatever the handler is waiting on: with a
-    // refusal while the status line is unsent, and by breaking the connection after it, so the caller sees a failed stream and
-    // not one that never ends.
-    const call: Inflight = { runId: claims.runId, sessionId: claims.sessionId, controller: new AbortController() };
-    inflight.add(call);
-    const { signal } = call.controller;
-    signal.addEventListener(
-      "abort",
-      () => {
-        if (signal.reason === KILLED) killedRecord("run_killed: in-flight call aborted by Blacksand Kill Switch");
-        if (signal.reason === GONE) return;
-        if (response.headersSent) response.destroy();
-        else sendRefusal(response, signal.reason === KILLED ? killedRefusal : new Refusal(504, "upstream_timeout", "The model provider stopped sending."));
-      },
-      { once: true },
-    );
-    const gone = (): void => {
-      if (!response.writableFinished) call.controller.abort(GONE);
-    };
-    response.on("close", gone);
+  // The journal's next atomic replacement needs a copy beside it: that space is held back from every record claim.
+  const journalFile = path.join(config.stateDir, "journal.jsonl");
+  records.holdBack(() => {
     try {
-      if (route === "mcp") await mcp(request, response, claims, signal, started);
-      else await llm(request, response, claims, call.controller, started);
+      return 2 * fs.statSync(journalFile).size + 65_536;
+    } catch {
+      return 65_536;
+    }
+  });
+  records.append({ kind: "start", event: "start", volume: state.volumeId, image: config.imageDigest, policy: policySha256, torn: records.torn ?? null });
+
+  const protectedCidrs = ownCidrs();
+  const rules = o.rules ?? {
+    public: { private: false, internalCidrs: policy.network.internalCidrs, protectedCidrs },
+    internal: { private: true, internalCidrs: policy.network.internalCidrs, protectedCidrs },
+  };
+  const resolve = o.resolve ?? resolverFor(policy.network.resolver);
+
+  const fetchJwks: FetchJwks = async (url, maxBytes, timeoutMs) => {
+    const { response } = await exchange(new URL(url), { method: "GET", headers: { host: new URL(url).host, accept: "application/json", "accept-encoding": "identity" }, body: null, rules: rules.public, resolve, signal: AbortSignal.timeout(timeoutMs), connectMs: timeoutMs, totalMs: timeoutMs, ca: o.upstreamCa });
+    if (response.statusCode !== 200 || (response.headers["content-encoding"] ?? "identity") !== "identity") {
+      response.destroy();
+      throw new Error("jwks_fetch_failed");
+    }
+    const body = await readAll(response, maxBytes, timeoutMs);
+    if (!body) throw new Error("jwks_too_large");
+    return body;
+  };
+  const refresh: RefreshTransport = async (url, r) => {
+    try {
+      const { response } = await exchange(url, { method: "POST", headers: r.headers, body: r.body, rules: rules.public, resolve, signal: AbortSignal.timeout(r.timeoutMs), connectMs: Math.min(r.timeoutMs, policy.capacity.connectMs), totalMs: r.timeoutMs, ca: o.upstreamCa });
+      const body = await readAll(response, r.responseBytes, r.timeoutMs).catch(() => undefined);
+      if (body === undefined) return { sent: true, status: response.statusCode ?? null, headers: response.headers, body: null, error: "reset" };
+      if (body === null) return { sent: true, status: response.statusCode ?? null, headers: response.headers, body: null, error: "too-large" };
+      return { sent: true, status: response.statusCode ?? null, headers: response.headers, body, error: null };
     } catch (error) {
-      if (!signal.aborted) throw error;
-    } finally {
-      response.off("close", gone);
-      inflight.delete(call);
+      if (error instanceof UpstreamFailure) return { sent: error.stage === "sent", status: null, headers: {}, body: null, error: error.stage === "unsent" ? "unsent" : error.timeout ? "timeout" : "reset" };
+      return { sent: true, status: null, headers: {}, body: null, error: "reset" };
     }
   };
 
-  const server = http.createServer((request, response) => {
-    handle(request, response).catch((error: unknown) => {
-      // Once the status line has gone out the only honest signal left is to break the connection.
-      if (response.headersSent) return void response.destroy();
-      if (error instanceof Refusal) return sendRefusal(response, error);
-      sendRefusal(response, new Refusal(500, "internal_error", "The gateway failed to handle the request."));
+  const verifier = new TokenVerifier(policy.principals, { now, fetch: fetchJwks });
+  const usableOperation = (iss: string, op: string): boolean => {
+    const route = policy.routes.get(op);
+    return route !== undefined && (route.route === "on" || (route.route === "qualify" && policy.qualifyIssuer === iss));
+  };
+  // The grant store writes through the same ordered record writer as everything else; it is set once runs exists.
+  let runs: RunRegistry;
+  const grants = GrantStore.open(config.stateDir, policy, { now, write: (r, ordinary) => runs.write(r, ordinary), refresh });
+  runs = new RunRegistry({ policy, policySha256, imageDigest: config.imageDigest, records, journal, verifier, now, usableOperation, grantsBlocked: () => grants.blocked });
+  grants.assertNoUnfinishedLoosening(records.replay());
+  runs.rebuild();
+  await runs.finishInterrupted();
+
+  const hookTokens = new Map<string, string>();
+  for (const hook of policy.hooks.values()) hookTokens.set(hook.id, config.hookTokens.get(hook.tokenEnv)!);
+  const gw: Gateway = {
+    policy, policySha256, imageDigest: config.imageDigest, runs, journal, records, grants, now, resolve, rules,
+    secrets: { mcpToken: config.mcpToken, hookTokens }, upstreamCa: o.upstreamCa ?? null, readCa: (file) => fs.readFileSync(file),
+  };
+  const native = new NativeRelay(gw);
+  const refusals = new Map<string, number>();
+  let ready = true;
+  const healthy = (): boolean => ready && records.healthy && !runs.stateBlocked();
+  // A local low-space warning (no outbound call): health reports degraded and one line records the crossing.
+  let lowSpace = false;
+  const degraded = (): boolean => {
+    const available = records.available();
+    const low = Number.isFinite(available) && available < 2 * records.reserveBytes;
+    if (low && !lowSpace) {
+      try {
+        runs.write({ kind: "control", event: "low-space", available, reserve: records.reserveBytes }, false);
+      } catch {
+        // Health still says degraded.
+      }
+    }
+    lowSpace = low;
+    return low;
+  };
+
+  /** Count every refusal the gateway writes itself, by code, for the catalogue. */
+  const counted = (response: http.ServerResponse): void => {
+    response.once("finish", () => {
+      const code = response.getHeader("x-blacksand-refusal");
+      if (typeof code === "string") refusals.set(code, Math.min(Number.MAX_SAFE_INTEGER, (refusals.get(code) ?? 0) + 1));
     });
-  });
+  };
+  const fail = (response: http.ServerResponse, error: unknown): void => {
+    if (response.headersSent) return void response.destroy();
+    sendRefusal(response, error instanceof Refusal ? error : toRefusal(error));
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(options.port ?? 0, options.host ?? "127.0.0.1", () => resolve());
-  });
-  const port = (server.address() as AddressInfo).port;
-  const host = options.host ?? "127.0.0.1";
+  // Routes by exact method and request target (path and query): no route ever matches two operations.
+  const nativeRoutes = new Map<string, Route>();
+  for (const route of policy.routes.values()) if (route.path !== null) nativeRoutes.set(`${route.method} ${route.path}`, route);
+  const nativePaths = new Set([...nativeRoutes.values()].map((r) => r.path));
 
+  const data = async (request: http.IncomingMessage, response: http.ServerResponse): Promise<void> => {
+    commonChecks(request);
+    const target = request.url ?? "/";
+    if (target === "/healthz") {
+      if (request.method !== "GET") throw new Refusal(405, "method_not_allowed", "Use GET.");
+      const ok = healthy();
+      return sendJson(response, ok ? 200 : 503, { status: ok ? (degraded() ? "degraded" : "ok") : "unavailable", records: records.healthy ? "ok" : "failed", guards: 1 });
+    }
+    if (!healthy()) throw new Refusal(503, records.healthy ? "state_unavailable" : "records_unavailable", "The gateway is not serving.");
+    const isMcp = target === "/mcp";
+    const isIntranet = target.startsWith("/intranet/");
+    const route = nativeRoutes.get(`${request.method} ${target}`);
+    if (!isMcp && !isIntranet && !route) {
+      if (nativePaths.has(target)) throw new Refusal(405, "method_not_allowed", "Not a method this route takes.");
+      throw new Refusal(404, "not_found", "Route not found.");
+    }
+    if (isMcp && request.method !== "POST") throw new Refusal(405, "method_not_allowed", "Use POST.");
+    const run = await runs.authenticate({ authorization: request.headersDistinct.authorization, "x-api-key": request.headersDistinct["x-api-key"] }, route?.provider === "anthropic");
+    // In-flight requests, and requests plus open tunnels across both carriers, are bounded per run (S §6.1 step 1).
+    const limits = run.effective!.limits;
+    // A connection counts for the run from its first request until it closes, keep-alive idle time included.
+    const socket = request.socket;
+    const fresh = !run.sockets.has(socket);
+    if (run.openRequests >= limits.inflight || (fresh && run.sockets.size + run.openTunnels >= limits.connections)) {
+      runs.deny(run, "capacity_exceeded", 429, route?.id ?? null);
+      throw new Refusal(429, "capacity_exceeded", "The run has too much work open.");
+    }
+    if (fresh) {
+      run.sockets.add(socket);
+      socket.once("close", () => run.sockets.delete(socket));
+    }
+    run.openRequests++;
+    try {
+      // An operation the run is not granted (an `off` route included) is charged and refused inside the handler (S §6.1 step 3).
+      if (route) return await native.handle(run, route, request, response);
+      if (isMcp) return await handleMcp(gw, run, request, response);
+      return await handleIntranet(gw, run, request, response);
+    } finally {
+      run.openRequests = Math.max(0, run.openRequests - 1);
+    }
+  };
+
+  const issuers = [...policy.principals.values()];
+  const control = async (request: http.IncomingMessage, response: http.ServerResponse): Promise<void> => {
+    commonChecks(request);
+    const which = bearerDigestMatch(request, issuers.map((p) => p.controlSha256));
+    if (which === null) throw new Refusal(401, "unauthorized", "The control bearer is missing or wrong.");
+    // No blanket health gate: a kill must work while the record sink is failing (S §8.1). Admissions check health themselves.
+    const url = new URL(request.url ?? "/", "https://control.invalid");
+    if (!url.pathname.startsWith("/control/v1/")) throw new Refusal(404, "not_found", "Unknown control route.");
+    return handleControl({ runs, journal, records, limits: () => native.limits() }, issuers[which]!.iss, request, response, url);
+  };
+
+  const admin = async (request: http.IncomingMessage, response: http.ServerResponse): Promise<void> => {
+    commonChecks(request);
+    const listener = policy.listeners.admin;
+    // A Serve socket: its dedicated peer, the configured login and the bearer. Login headers are never trusted elsewhere.
+    if ("socket" in listener && listener.allowedAdminLogin !== undefined) {
+      const login = request.headersDistinct["tailscale-user-login"];
+      if (!login || login.length !== 1 || login[0] !== listener.allowedAdminLogin) throw new Refusal(401, "unauthorized", "The admin login is not allowed.");
+    }
+    if (bearerDigestMatch(request, [policy.adminSha256]) === null) throw new Refusal(401, "unauthorized", "The admin bearer is missing or wrong.");
+    // Kills and reads stay open; anything that loosens or changes custody waits for the owner's recovery of blocked state.
+    const loosening = request.method !== "GET" && !/\/kill$/.test(request.url ?? "");
+    if (loosening && runs.stateBlocked()) throw new Refusal(503, "state_unavailable", "Unfinished loosening or a rolled-back clock: recover the state before changing it.");
+    const url = new URL(request.url ?? "/", "https://admin.invalid");
+    if (!url.pathname.startsWith("/admin/v1/")) throw new Refusal(404, "not_found", "Unknown admin route.");
+    return handleAdmin({ gw, native, refusals }, request, response, url);
+  };
+
+  const tls = config.tls ? { cert: config.tls.cert, key: config.tls.key, minVersion: "TLSv1.2" as const } : null;
+  const servers: http.Server[] = [];
+  const sockets = new Set<Socket>();
+  const make = (l: Listener, handler: (q: http.IncomingMessage, s: http.ServerResponse) => Promise<void>, limits: { connections: number; perSource: number | null }): http.Server => {
+    const options: http.ServerOptions = { requireHostHeader: false, headersTimeout: policy.capacity.headersMs, requestTimeout: policy.capacity.totalMs, keepAliveTimeout: policy.capacity.idleMs, maxHeaderSize: 16_384 };
+    const listener = (request: http.IncomingMessage, response: http.ServerResponse): void => {
+      counted(response);
+      handler(request, response).catch((error: unknown) => fail(response, error));
+    };
+    const server = "port" in l && l.tls ? https.createServer({ ...options, ...tls!, handshakeTimeout: policy.capacity.headersMs }, listener) : http.createServer(options, listener);
+    server.maxConnections = limits.connections;
+    const bySource = new Map<string, number>();
+    server.on("connection", (socket: Socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      if (limits.perSource === null) return;
+      // Bound connections by source before authentication; refused connections are closed.
+      const source = socket.remoteAddress ?? "";
+      const n = (bySource.get(source) ?? 0) + 1;
+      if (n > limits.perSource) return void socket.destroy();
+      bySource.set(source, n);
+      socket.once("close", () => {
+        const left = (bySource.get(source) ?? 1) - 1;
+        if (left <= 0) bySource.delete(source);
+        else bySource.set(source, left);
+      });
+    });
+    // No upgrades, and CONNECT only on the CONNECT listener (attachConnect replaces this there).
+    server.on("upgrade", (_request: http.IncomingMessage, socket: Socket) => socket.destroy());
+    server.on("clientError", (_error: Error, socket: Socket) => {
+      if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      else socket.destroy();
+    });
+    servers.push(server);
+    return server;
+  };
+
+  const listen = async (server: http.Server, l: Listener): Promise<number | null> => {
+    if ("socket" in l) {
+      try {
+        if (fs.lstatSync(l.socket).isSocket()) fs.unlinkSync(l.socket);
+      } catch {
+        // Absent: nothing to remove.
+      }
+      const gid = groupId(l.group);
+      // The socket is created owner/group-only: no window in which it is wider than 0660.
+      const umask = process.umask(0o117);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(l.socket, () => resolve());
+        });
+      } finally {
+        process.umask(umask);
+      }
+      fs.chmodSync(l.socket, 0o660);
+      fs.chownSync(l.socket, -1, gid);
+      return null;
+    }
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(l.port, l.host, () => resolve());
+    });
+    return (server.address() as AddressInfo).port;
+  };
+
+  // Control and admin have their own small connection reserves, apart from data.
+  const management = { connections: 32, perSource: null };
+  const dataServer = make(policy.listeners.data, data, { connections: policy.capacity.connections, perSource: policy.capacity.perSource });
+  dataServer.on("connect", (_request: http.IncomingMessage, socket: Socket) => socket.destroy());
+  const connectServer = make(policy.listeners.connect, async () => {
+    throw new Refusal(405, "method_not_allowed", "This listener takes CONNECT only.");
+  }, { connections: policy.capacity.connections, perSource: policy.capacity.perSource });
+  attachConnect(gw, connectServer);
+  const controlServer = make(policy.listeners.control, control, management);
+  const adminServer = make(policy.listeners.admin, admin, management);
+  for (const server of [controlServer, adminServer]) server.on("connect", (_request: http.IncomingMessage, socket: Socket) => socket.destroy());
+
+  let ports: GatewayServer["ports"];
+  try {
+    ports = {
+      data: (await listen(dataServer, policy.listeners.data))!,
+      connect: (await listen(connectServer, policy.listeners.connect))!,
+      control: await listen(controlServer, policy.listeners.control),
+      admin: await listen(adminServer, policy.listeners.admin),
+    };
+  } catch (error) {
+    for (const server of servers) server.close();
+    runs.stop();
+    records.close();
+    throw error;
+  }
+
+  let closing: Promise<void> | null = null;
   return {
-    port,
-    url: `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`,
-    async close() {
-      clearInterval(sweep);
-      for (const call of inflight) call.controller.abort(GONE);
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+    ports,
+    gw,
+    close() {
+      closing ??= (async () => {
+        ready = false;
+        runs.stop();
+        for (const run of runs.runs()) run.cut(new Refusal(503, "state_unavailable", "The gateway is stopping."));
+        for (const socket of sockets) socket.destroy();
+        await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+        try {
+          // Best effort, and never dated before the last line: a rolled-back clock writes no stop.
+          if (!runs.clockBehind()) records.append({ kind: "stop", event: "stop", volume: state.volumeId, image: config.imageDigest, policy: policySha256 });
+        } catch {
+          // A stop line that cannot be written leaves the records as they were; the next start verifies them.
+        }
+        records.close();
+      })();
+      return closing;
     },
   };
 }

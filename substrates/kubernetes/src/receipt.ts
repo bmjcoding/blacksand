@@ -4,8 +4,9 @@
 //   <receipts>/<sha256(K)>/   made with one mkdir: the claim. Of any number of
 //                             runner processes, exactly one makes it.
 //     claim.json              written and synced before the run touches the
-//                             cluster: the key, the request's digest, the run's
-//                             id and deadline
+//                             cluster or the gateway: the key, the request's
+//                             digest, the run's local id and deadline, and the
+//                             full issuer, run and session IDs it is bound to
 //     record.json             the run's record, renamed into place last, before
 //                             the run reports anything
 //
@@ -31,7 +32,7 @@ import * as path from "node:path";
 import { census } from "./lifecycle.ts";
 import type { Kubectl } from "./kubectl.ts";
 import { sha256 } from "./policy.ts";
-import { recordProblems, type RunRecord } from "./record.ts";
+import { recordProblems, type StoredRecord } from "./record.ts";
 
 export const CLAIM_SCHEMA = "blacksand.claim/1";
 /** In the receipts root, published last by provisionReceipts: every directory above it is on disk. */
@@ -43,10 +44,13 @@ export interface Claim {
   key: string;
   /** The digest of the whole request (requestDigest): the same key with another request is refused. */
   request_sha256: string;
+  /** The runner's local 12-hex ID: its objects' names and labels. */
   run_id: string;
   claimed_at: string;
-  /** When everything of the run expires: the proxy (its only way out) stops, and the Sandbox is deleted by its controller. */
+  /** When everything of the run expires: the gateway closes its admission, and the Sandbox is deleted by its controller. */
   deadline: string;
+  /** The IDs the gateway knows the run by. Absent in claims written before the gateway. */
+  gateway?: { issuer: string; run: string; session: string };
 }
 
 export type ReceiptState = "completed" | "claimed" | "unclaimed";
@@ -147,7 +151,7 @@ export interface Receipt {
   state: ReceiptState;
   /** Null when unclaimed, or claimed by a runner that stopped before writing it. */
   claim: Claim | null;
-  record: RunRecord | null;
+  record: StoredRecord | null;
 }
 
 const readJson = <T>(file: string): T | null => {
@@ -162,7 +166,7 @@ const readJson = <T>(file: string): T | null => {
 export function readReceipt(dir: string): Receipt {
   if (!fs.existsSync(dir)) return { state: "unclaimed", claim: null, record: null };
   const claim = readJson<Claim>(path.join(dir, "claim.json"));
-  const record = readJson<RunRecord>(path.join(dir, "record.json"));
+  const record = readJson<StoredRecord>(path.join(dir, "record.json"));
   return { state: record ? "completed" : "claimed", claim, record };
 }
 
@@ -170,7 +174,7 @@ export function readReceipt(dir: string): Receipt {
  * What an existing claim means for a new run of `request`: its record, if it
  * completed with the same request; otherwise a refusal saying why.
  */
-export function answerFromReceipt(dir: string, key: string, request: string): RunRecord {
+export function answerFromReceipt(dir: string, key: string, request: string): StoredRecord {
   const { claim, record } = readReceipt(dir);
   if (claim && claim.request_sha256 !== request) throw new ReceiptError("request-changed", `key ${JSON.stringify(key)} was claimed for a different request (${claim.request_sha256.slice(0, 12)}…): a changed request needs a new key`);
   if (!record) throw new ReceiptError("claimed", `key ${JSON.stringify(key)} is claimed with no record (${dir}): its outcome is unknown, so it won't be launched again`);
@@ -179,7 +183,7 @@ export function answerFromReceipt(dir: string, key: string, request: string): Ru
 }
 
 /** A recovery read never provisions, claims, generates a run or contacts the cluster. */
-export function replayReceipt(dir: string, key: string, request: string): RunRecord {
+export function replayReceipt(dir: string, key: string, request: string): StoredRecord {
   try {
     if (!fs.existsSync(path.join(path.dirname(dir), READY))) throw new Error("unprovisioned receipts root");
     const record = answerFromReceipt(dir, key, request);

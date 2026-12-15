@@ -5,7 +5,7 @@
 //    this repository's code goes in: a bundle that would include anything from
 //    node_modules is refused, so the build-only bundler adds no runtime code.
 // 2. `node --build-sea` copies the Node it runs as and embeds the bundle, with
-//    the three files sandboxFile reads from substrates/kubernetes/sandbox/ as
+//    the two files sandboxFile reads from substrates/kubernetes/sandbox/ as
 //    assets (`sandbox/NAME`), by name: nothing else in that folder goes in.
 //    No snapshot or code cache; execArgvExtension "none", so NODE_OPTIONS
 //    can't load code into it.
@@ -48,7 +48,7 @@ const NODE_SHA256: Readonly<Record<string, string>> = {
   "darwin-arm64": "533bd644c5ae0e0ea3a80e433aad16b817447ccba1e1eea701875eac80cb75d4",
 };
 /** What goes in from substrates/kubernetes/sandbox/: the files sandboxFile reads, and nothing else. */
-const ASSETS = ["fake-agent.ts", "proxy.ts", "steps.sh"];
+const ASSETS = ["fake-agent.ts", "steps.sh"];
 
 function fail(text: string): never {
   console.error(`build-sea: ${text}`);

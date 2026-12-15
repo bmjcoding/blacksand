@@ -1,7 +1,9 @@
 // Durable run receipts: under a caller's key the output directory is the
 // claim, the record is the receipt, and a key never launches twice: racing
 // runner processes, a crash between the claim and the record, a changed
-// request, and cleanup that must never touch a receipt.
+// request, and cleanup that must never touch a receipt. Each run goes through
+// a loopback gateway, which refuses a closed run's ID, so a key that launched
+// twice would show.
 
 import assert from "node:assert/strict";
 import { fork, spawn } from "node:child_process";
@@ -14,11 +16,24 @@ import { test } from "node:test";
 
 import { EXIT } from "../../../src/core/envelope.ts";
 import { k8s, runSpec } from "../src/command.ts";
-import { proxyObjects, runNames, sandboxObjects } from "../src/manifests.ts";
-import { parseRoute, sha256 } from "../src/policy.ts";
+import { runNames, sandboxObjects } from "../src/manifests.ts";
+import { sha256 } from "../src/policy.ts";
+import type { RunRecord } from "../src/record.ts";
 import { provisionReceipts, readReceipt, receiptDir, receiptStatus, ReceiptError, takeClaim, type Claim } from "../src/receipt.ts";
 import { hostBundle, reconcile, requestDigest, runOnce, type RunDeps, type RunSpec } from "../src/run.ts";
-import { AGENT_IMAGE, PROXY_IMAGE, commandSpec, fakeCluster, workspaceTar } from "./fake-cluster.ts";
+import { AGENT_IMAGE, GATEWAY_IP, TRIPWIRE_IMAGE, commandSpec as specFor, fakeCluster, workspaceTar } from "./fake-cluster.ts";
+import { fakeGateway } from "./fixtures/fake-gateway.ts";
+import { signedRepo } from "./fixtures/signed-repo.ts";
+
+const gateway = await fakeGateway();
+const commandSpec = (out: string, change: Partial<RunSpec> = {}) => specFor(out, gateway.settings, change);
+const run = async (spec: RunSpec, d: RunDeps) => (await runOnce(spec, d)) as RunRecord;
+const GATEWAY = { name: "gateway.blacksand.example", ip: GATEWAY_IP };
+let unique = 0;
+/** The fake gateway's settings as `bs k8s run` flags, its pins in a release manifest committed to a signed clone (the CLI verifies it). */
+const s = gateway.settings;
+const RELEASE_FILE = path.join(signedRepo({ "release.json": JSON.stringify({ schema: "blacksand.gateway-release/1", gatewayImage: s.image, policySha256: s.policySha256, caSha256: sha256(fs.readFileSync(s.trustedRootsFile)), clients: {}, operations: {} }) }), "release.json");
+const SETTINGS = ["--issuer", s.issuer, "--issuer-prefix", s.prefix, "--audience", s.audience, "--signing-key-file", s.signingKeyFile, "--control-bearer-file", s.controlBearerFile, "--control", s.control, "--trusted-roots", s.trustedRootsFile, "--gateway-name", s.name, "--data-port", String(s.ports.data), "--connect-port", String(s.ports.connect), "--control-port", String(s.ports.control), "--release", RELEASE_FILE];
 
 const WORKSPACE = workspaceTar({ "out/decision.json": "{}\n" });
 const RUNNER = fileURLToPath(new URL("./fixtures/receipt-runner.ts", import.meta.url));
@@ -31,7 +46,7 @@ function receipt(key = "attempt/case-7/repeat-2", change: Partial<RunSpec> = {})
 function deps(cluster = fakeCluster("", WORKSPACE), start = Date.parse("2026-11-01T00:00:00Z")): RunDeps & { cluster: typeof cluster } {
   let time = start;
   let hex = 0;
-  return { cluster, kubectl: cluster.kubectl, now: () => (time += 1000), randomHex: (bytes) => (hex++ % 2 ? "f".repeat(bytes * 2) : `abcdef0${String(hex).padStart(5, "0")}`), bundle: hostBundle, progress: () => {}, sleep: async () => {} };
+  return { cluster, kubectl: cluster.kubectl, now: () => (time += 1000), randomHex: (bytes) => (bytes === 6 ? `abcdef0${String(++hex).padStart(5, "0")}` : String(++unique).padStart(bytes * 2, "f")), bundle: hostBundle, progress: () => {}, sleep: async () => {} };
 }
 
 /** Runs the receipt runner as its own process; resolves with what it printed and how it ended. */
@@ -60,10 +75,10 @@ test("replay-only reads successful and failed receipts without any dispatch depe
   for (const failed of [false, true]) {
     const { root, spec } = receipt(`replay/${failed}`);
     const cluster = failed ? fakeCluster("", WORKSPACE, { "exec observe": { status: 1, stderr: "no" } }) : fakeCluster("", WORKSPACE);
-    const record = await runOnce(spec, deps(cluster));
+    const record = await run(spec, deps(cluster));
     const snapshot = () => files(root).map((file) => [file, sha256(fs.readFileSync(path.join(root, file)))]);
     const before = snapshot();
-    assert.deepEqual(await runOnce({ ...spec, replayOnly: true }, noDispatch()), record);
+    assert.deepEqual(await run({ ...spec, replayOnly: true }, noDispatch()), record);
     await assert.rejects(runOnce({ ...spec, replayOnly: true, timeoutSeconds: 61 }, noDispatch()),
       (error: unknown) => error instanceof ReceiptError && error.code === "request-changed");
     assert.deepEqual(snapshot(), before);
@@ -79,7 +94,7 @@ test("replay-only never creates a missing root or key, including a receipt remov
   provisionReceipts(missing);
   await assert.rejects(runOnce(spec, noDispatch()), ReceiptError);
   assert.deepEqual(fs.readdirSync(missing), ["READY"]);
-  const completed = await runOnce({ ...spec, replayOnly: false }, deps());
+  const completed = await run({ ...spec, replayOnly: false }, deps());
   assert.equal((await receiptStatus(missing, "missing", noDispatch().kubectl, Date.now())).record?.run.id, completed.run.id);
   fs.rmSync(spec.out, { recursive: true }); // remove this isolated fixture between status and recovery
   await assert.rejects(runOnce(spec, noDispatch()), ReceiptError);
@@ -105,7 +120,7 @@ test("replay-only refuses incomplete, malformed and misbound receipts without ch
   ];
   for (const [name, damage] of corruptions) {
     const { root, spec } = receipt(`replay-corrupt/${name}`);
-    await runOnce(spec, deps());
+    await run(spec, deps());
     damage(spec.out);
     const before = files(root).map((file) => [file, sha256(fs.readFileSync(path.join(root, file)))]);
     await assert.rejects(runOnce({ ...spec, replayOnly: true }, noDispatch()),
@@ -116,9 +131,9 @@ test("replay-only refuses incomplete, malformed and misbound receipts without ch
 
 test("the CLI's replay-only path reads without a working kubectl and refuses a vanished receipt", async () => {
   const root = provisionReceipts(fs.mkdtempSync(path.join(os.tmpdir(), "substrate-k8s-cli-replay-")));
-  const args = ["--agent", "command", "--argv", '["true"]', "--key", "cli-replay", "--receipts", root];
+  const args = ["--agent", "command", "--argv", '["true"]', "--key", "cli-replay", "--receipts", root, ...SETTINGS];
   const spec = runSpec(args) as RunSpec;
-  const record = await runOnce(spec, deps());
+  const record = await run(spec, deps());
   const output: string[] = [];
   const ctx = { json: true, io: { out: (text: string) => output.push(text), err: () => {} } } as unknown as Parameters<typeof k8s.run>[1];
   const previousKubectl = process.env.BLACKSAND_KUBECTL;
@@ -175,14 +190,14 @@ test("a runner that dies between its claim and its record leaves the key claimed
 test("the same key and request returns the completed record without launching; a changed request is refused", async () => {
   const { spec } = receipt();
   const first = deps();
-  const record = await runOnce(spec, first);
+  const record = await run(spec, first);
   assert.equal(record.run.complete, true, record.run.error ?? "");
   const claim = JSON.parse(fs.readFileSync(path.join(spec.out, "claim.json"), "utf8")) as Claim;
   assert.deepEqual([claim.request_sha256, claim.run_id, claim.deadline, claim.key], [record.run.request_sha256, record.run.id, record.times.deadline, spec.key]);
   const second = deps();
-  assert.deepEqual(await runOnce(spec, second), record);
+  assert.deepEqual(await run(spec, second), record);
   assert.equal(second.cluster.calls.length, 0, "not launched");
-  for (const change of [{ command: { argv: ["python3", "other.py"], inputs: {} } }, { image: AGENT_IMAGE.replace(/.$/, "0") }, { routes: [parseRoute("openai=https://m.test@k")], model: "m", models: ["m"] }] as Partial<RunSpec>[]) {
+  for (const change of [{ command: { argv: ["python3", "other.py"], inputs: {} } }, { image: AGENT_IMAGE.replace(/.$/, "0") }, { timeoutSeconds: spec.timeoutSeconds + 1 }] as Partial<RunSpec>[]) {
     const third = deps();
     await assert.rejects(runOnce({ ...spec, ...change }, third), (e: unknown) => e instanceof ReceiptError && e.code === "request-changed");
     assert.equal(third.cluster.calls.length, 0);
@@ -193,7 +208,7 @@ test("the claim is on disk before the cluster is touched, and the record is the 
   const { spec } = receipt();
   const d = deps();
   let claimFirst: boolean | null = null;
-  const record = await runOnce(spec, {
+  const record = await run(spec, {
     ...d,
     kubectl: (args, options) => {
       claimFirst ??= fs.existsSync(path.join(spec.out, "claim.json")) && !fs.existsSync(path.join(spec.out, "record.json"));
@@ -207,11 +222,11 @@ test("the claim is on disk before the cluster is touched, and the record is the 
 
 test("a failed run's record is its receipt too: completed, returned again, never rerun", async () => {
   const { root, spec } = receipt();
-  const record = await runOnce(spec, deps(fakeCluster("", WORKSPACE, { "exec observe": { status: 1, stderr: "no" } })));
+  const record = await run(spec, deps(fakeCluster("", WORKSPACE, { "exec observe": { status: 1, stderr: "no" } })));
   assert.equal(record.run.status, "failed");
   assert.equal(readReceipt(receiptDir(root, spec.key as string)).state, "completed");
   const again = deps();
-  assert.deepEqual(await runOnce(spec, again), record);
+  assert.deepEqual(await run(spec, again), record);
   assert.equal(again.cluster.calls.length, 0);
 });
 
@@ -234,15 +249,12 @@ test("status reports a claimed run's deadline and its objects left, and never cl
   assert.equal(takeClaim(dir, claim), true);
   assert.equal(takeClaim(dir, claim), false, "a second claim of the same key loses");
   const names = runNames("aaaaaaaaaaaa");
-  const live = [
-    ...proxyObjects({ names, image: PROXY_IMAGE, files: { "proxy.ts": "", "config.json": "{}" }, route: null, deadlineSeconds: 600, deadline: deadline / 1000 }),
-    ...sandboxObjects({ names, image: AGENT_IMAGE, toolsImage: null, tripwire: { image: PROXY_IMAGE, canary: { host: "10.43.0.10", port: 53 } }, inputs: {}, env: {}, deadlineSeconds: 600, shutdownTime: claim.deadline, deadline: deadline / 1000 }),
-  ] as Record<string, any>[];
+  const live = sandboxObjects({ names, image: AGENT_IMAGE, toolsImage: null, tripwire: { image: TRIPWIRE_IMAGE, canary: { host: "10.43.0.10", port: 53 } }, gateway: GATEWAY, inputs: {}, env: {}, deadlineSeconds: 600, shutdownTime: claim.deadline, deadline: deadline / 1000 }) as Record<string, any>[];
   const withObjects = fakeCluster("", WORKSPACE, {}, live);
   const before = await receiptStatus(root, spec.key as string, withObjects.kubectl, deadline + 1000);
   assert.equal(before.state, "claimed");
   assert.equal(before.authority?.past_deadline, true);
-  assert.equal(before.authority?.objects?.length, 7, "past its deadline, but its objects are still there");
+  assert.equal(before.authority?.objects?.length, 3, "past its deadline, but its objects are still there");
   assert.equal("ended" in (before.authority ?? {}), false, "status never asserts the run can no longer act");
   const empty = fakeCluster("", WORKSPACE);
   assert.equal((await receiptStatus(root, spec.key as string, empty.kubectl, deadline - 1000)).authority?.past_deadline, false, "gone, but its deadline hasn't passed");
@@ -256,14 +268,14 @@ test("status reports a claimed run's deadline and its objects left, and never cl
 test("run teardown and reconcile never delete a receipt", async () => {
   const { root, spec } = receipt();
   const d = deps();
-  const record = await runOnce(spec, d);
+  const record = await run(spec, d);
   const dir = receiptDir(root, spec.key as string);
   const snapshot = () => files(dir).map((f) => [f, sha256(fs.readFileSync(path.join(dir, f)))]);
   const kept = snapshot();
   assert.ok(kept.some(([f]) => f === "record.json") && kept.some(([f]) => f === "files/out/decision.json"));
   // The same run's objects left behind and expired: reconcile deletes them, and nothing on disk.
   const names = runNames(record.run.id);
-  const leftover = sandboxObjects({ names, image: AGENT_IMAGE, toolsImage: null, tripwire: { image: PROXY_IMAGE, canary: { host: "10.43.0.10", port: 53 } }, inputs: {}, env: {}, deadlineSeconds: 600, shutdownTime: record.times.deadline, deadline: 1 }) as Record<string, any>[];
+  const leftover = sandboxObjects({ names, image: AGENT_IMAGE, toolsImage: null, tripwire: { image: TRIPWIRE_IMAGE, canary: { host: "10.43.0.10", port: 53 } }, gateway: GATEWAY, inputs: {}, env: {}, deadlineSeconds: 600, shutdownTime: record.times.deadline, deadline: 1 }) as Record<string, any>[];
   const cluster = fakeCluster("", WORKSPACE, {}, leftover);
   assert.deepEqual((await reconcile(cluster.kubectl, Date.now())).deleted, [record.run.id]);
   assert.deepEqual(snapshot(), kept);
@@ -276,7 +288,7 @@ test("the CLI: --key makes the output directory the key's receipt; status answer
   const ctx = { json: true, io: { out: (t: string) => out.push(t), err: () => {} }, clock: { now: () => new Date() }, run: () => ({ status: 0, signal: null }) } as unknown as Parameters<typeof k8s.run>[1];
   assert.equal(await k8s.run(["status", "--key", "cli-key", "--receipts", root], ctx), 0);
   assert.equal(JSON.parse(out.pop() ?? "").state, "unclaimed");
-  const record = await runOnce(spec, deps());
+  const record = await run(spec, deps());
   assert.equal(await k8s.run(["status", "--key", "cli-key", "--receipts", root], ctx), 0);
   const answer = JSON.parse(out.pop() ?? "");
   assert.deepEqual([answer.schema, answer.state, answer.record.run.id, answer.receipt, answer.authority], ["blacksand.receipt/1", "completed", record.run.id, path.join(root, sha256("cli-key")), null]);
@@ -348,7 +360,7 @@ test("short writes can't truncate a command's output or the record: every byte w
     const trace = faults((file) => file.endsWith(target));
     let record;
     try {
-      record = await runOnce(spec, deps(fakeCluster("", workspaceTar({ "out/decision.json": '{"performed":true}\n' }))));
+      record = await run(spec, deps(fakeCluster("", workspaceTar({ "out/decision.json": '{"performed":true}\n' }))));
     } finally {
       trace.restore();
     }
@@ -366,14 +378,14 @@ test("an input named __proto__ is an input like any other: mounted, hashed, a du
   const [a, b] = [path.join(dir, "a"), path.join(dir, "b")];
   fs.writeFileSync(a, "first input");
   fs.writeFileSync(b, "changed input");
-  const parse = (...inputs: string[]) => runSpec(["--agent", "command", "--argv", '["true"]', ...inputs.flatMap((i) => ["--input", i]), "--key", "known-key", "--receipts", dir]);
+  const parse = (...inputs: string[]) => runSpec(["--agent", "command", "--argv", '["true"]', ...inputs.flatMap((i) => ["--input", i]), "--key", "known-key", "--receipts", dir, ...SETTINGS]);
   const one = parse(`__proto__=${a}`) as RunSpec;
   const two = parse(`__proto__=${b}`) as RunSpec;
   assert.deepEqual(Object.keys(one.command?.inputs ?? {}), ["__proto__"]);
   assert.notEqual(requestDigest(one), requestDigest(two));
   assert.match((parse(`__proto__=${a}`, `__proto__=${b}`) as { error: string }).error, /given twice/);
   const first = deps();
-  const record = await runOnce(one, first);
+  const record = await run(one, first);
   assert.deepEqual(record.command?.inputs, { ["__proto__"]: sha256("first input") });
   const sandbox = first.cluster.calls.filter((c) => c.args[0] === "create").flatMap((c) => (JSON.parse(c.stdin) as { items: Record<string, any>[] }).items).find((o) => o.kind === "Sandbox");
   assert.deepEqual(sandbox?.spec.podTemplate.spec.volumes.find((v: Record<string, any>) => v.name === "files").configMap.items, [{ key: "file.0", path: "__proto__" }]);
@@ -401,7 +413,7 @@ test("a receipts root a setup is still making (or died making) is refused until 
   // The setup died there: running it again completes the root, and the same run is accepted.
   provisionReceipts(root);
   const later = deps();
-  const record = await runOnce(commandSpec(receiptDir(root, "race"), { key: "race" }), later);
+  const record = await run(commandSpec(receiptDir(root, "race"), { key: "race" }), later);
   assert.equal(record.run.complete, true, record.run.error ?? "");
   assert.equal(readReceipt(receiptDir(root, "race")).state, "completed");
 });

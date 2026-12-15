@@ -3,11 +3,14 @@
 A service principal is separate from an agent run. The operator owns a stable
 Kubernetes Service, TLS identity, upstream credentials and audit volume. Clients
 hold only a rotating capability to that proxy. There is no Kubernetes API or
-credential-management endpoint on its listener. Run cleanup, RunSpec, request
-digests, receipts, sandbox networking and agent defaults are unchanged.
+credential-management endpoint on its listener. Agent runs don't use it: they go
+through the installation's gateway (`services/gateway`, see the README), which
+replaced the per-run proxy. This proxy stays, unchanged in behaviour, until its own
+replacement is specified (spec §11, "defer service deletion").
 
-`src/service.ts` supervises the **same** `sandbox/proxy.ts` used by runs. It serves
-finite epochs over HTTPS. CONNECT is closed in service mode. Models use the existing
+`src/service.ts` supervises `sandbox/proxy.ts`, which now holds service mode only
+(the per-run CONNECT listener, delegated endpoints, SigV4 and the stdout audit are
+gone). It serves finite epochs over HTTPS. It has no CONNECT listener. Models use the existing
 `/openai/v1/responses` or `/anthropic/v1/messages` operation/body/model grants.
 Intranet routes terminate and re-originate HTTPS: a CONNECT tunnel cannot inject
 credentials inside TLS.
@@ -50,7 +53,7 @@ image supplies this utility; a custom pinned image must supply the same interfac
 A Kubernetes Deployment restarts it.
 A still-valid capability may resume after restart; it never gets an extended
 expiry. `requests_total` counts model and intranet calls together;
-`intranet_requests_total` is a run's budget and doesn't apply here. Budgets are per proxy instance/segment, with a finite segment count and
+`intranet_requests_total` and the `tunnel*` limits are the old per-run proxy's and don't apply here. Budgets are per proxy instance/segment, with a finite segment count and
 capability lifetime bounding restart totals. Revocation reaches the server after
 its control volume is updated; projected-volume propagation is additional to the
 250 ms process bound. The operator must deliver control updates within its own
@@ -236,7 +239,6 @@ lockdown gate are separate from the reusable proxy boundary.
 
 Client-auth encoding follows [RFC 6749 §2.3.1](https://www.rfc-editor.org/rfc/rfc6749#section-2.3.1)
 and PKCE input bounds follow [RFC 7636 §4.1](https://www.rfc-editor.org/rfc/rfc7636#section-4.1).
-Service endpoints are served by the run proxy's own intranet route: one target and
-operation matcher, backend-URL builder, response guard and audit. A service proxy
-refuses to start with a run's kind of endpoint (a user's token) or a Bedrock route,
-and a run's proxy refuses a service endpoint.
+Service endpoints are served by the proxy's intranet route: one target and operation
+matcher, backend-URL builder, response guard and audit. Its types admit only service
+endpoints and key routes: a user's token or a Bedrock route has no representation.

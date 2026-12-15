@@ -1,34 +1,51 @@
 {
-  "version": "0.1",
-  "policyId": "example-readonly",
-  "maxCallsPerRun": 24,
-  "maxLlmCallsPerRun": 12,
-  "maxOutputTokensPerCall": 16384,
-  "allowedModels": ["anthropic/claude-sonnet-5.5", "openai/gpt-6.2-sol"],
-  "tools": {
-    "search_documents": {
-      "effect": "allow",
-      "risk": "low",
-      "displayName": "Search documents",
-      "description": "Read-only search over the document store."
-    },
-    "read_document": {
-      "effect": "allow",
-      "risk": "low",
-      "displayName": "Read document",
-      "description": "Read one document by its id."
-    },
-    "plan_change": {
-      "effect": "allow",
-      "risk": "medium",
-      "displayName": "Plan a change",
-      "description": "Work out what a change would do, without making it."
-    },
-    "delete_document": {
-      "effect": "deny",
-      "risk": "critical",
-      "displayName": "Delete document",
-      "description": "Denied by name, so a run cannot be talked into destroying data."
-    }
-  }
+  "version": 2, "policyId": "lab-claude", "qualifyIssuer": "lab",
+  "listeners": {
+    "data": {"host":"0.0.0.0","port":8080,"tls":true},
+    "connect": {"host":"0.0.0.0","port":3128,"tls":true},
+    "control": {"host":"0.0.0.0","port":9443,"tls":true},
+    "admin": {"host":"127.0.0.1","port":9001,"tls":false}
+  },
+  "adminSha256":"18c8c3c5dbd8d7042d38a021e72ec02a57b61ec2a5a08bf1e221a935bf44a547",
+  "capacity":{"runs":16,"connections":128,"perSource":24,"headersMs":3000,"uploadMs":5000,
+    "idleMs":30000,"totalMs":180000,"connectMs":5000,"errorBytes":65536},
+  "records":{"segmentBytes":67108864,"reserveBytes":33554432,"lineBytes":16384,"acceptP95Ms":50},
+  "principals":{"lab":{
+    "audience":"lab.gateway","prefix":"lab-","jwksUrl":"https://issuer.example/keys",
+    "controlSha256":"613ea843a33ce69261139f4f1f2d355164863029bda1756a995fb07d83c269ca",
+    "grants":{"allowedTools":["read_document"],"allowedModels":["demo-model"],
+      "billing":["subscription:anthropic"],"operations":["messages"],"egress":[],"intranet":[],
+      "creditFallback":false},
+    "limits":{"runSeconds":3600,"connections":12,"inflight":8,"calls":100,"modelCalls":60,
+      "usageCalls":3,"intranetCalls":8,"inputBytes":8388608,"outputTokens":150000,
+      "maxOutputTokensPerCall":128000,"tunnels":2,"tunnelBytes":1048576,"tunnelSeconds":120}
+  }},
+  "providers":{"anthropic":{
+    "acknowledgement":{"mode":"setup-token-substitution","record":"owner-prior"},
+    "credentials":[{"label":"ultra-a","kind":"setup"},{"label":"ultra-b","kind":"setup"}],
+    "models":["demo-model"],"refresh":null,"quotaCheck":{"enabled":false},
+    "creditFallback":{"enabled":false},
+    "routes":{"messages":{
+      "route":"qualify","class":"subscription","client":"claude","method":"POST",
+      "path":"/anthropic/v1/messages?beta=true","url":"https://api.anthropic.com/v1/messages?beta=true",
+      "requestBytes":1048576,"responseBytes":8388608,
+      "pass":["content-type","accept","anthropic-version","anthropic-beta","user-agent","x-app"],
+      "betas":["claude-code-20250219","oauth-2025-04-20","interleaved-thinking-2025-05-14","effort-2025-11-24"],"return":["content-type","request-id","anthropic-ratelimit-unified-5h-status","anthropic-ratelimit-unified-5h-reset","anthropic-ratelimit-unified-5h-utilization","anthropic-ratelimit-unified-representative-claim"],
+      "planWindowClaims":[{"claim":"five_hour","models":["demo-model"]},{"claim":"seven_day","models":["demo-model"]}],
+      "add":{"authorization":{"source":"grantBearer","reason":"subscription authentication"},
+        "host":{"source":"authority","reason":"pinned destination"},
+        "content-length":{"source":"bodyBytes","reason":"checked serialization"},
+        "accept-encoding":{"source":"identity","reason":"scannable reply"}},
+      "qualified":null,
+      "fixtures":{"qualificationUserAgent":"claude-cli/2.1.346 (external, sdk-cli)"}
+    }}
+  }},
+  "mcp":{"url":"https://tools.example/mcp","internal":false,"bearer":true,"timeoutMs":8000},
+  "tools":{"read_document":{"effect":"allow","risk":"low","outputTrust":"untrusted","postHooks":["content_scan"]}},
+  "hooks":{"content_scan":{"url":"http://scanner.lab.svc:8080/v1/hook","internal":true,
+    "timeoutMs":3000,"mode":"audit","failMode":"taint","detectors":[]}},
+  "intranet":{},
+  "network":{"resolver":["10.96.0.10"],"internalCidrs":["10.96.0.0/16"],"destinations":[
+    {"host":"issuer.example","port":443},{"host":"api.anthropic.com","port":443},
+    {"host":"tools.example","port":443},{"host":"scanner.lab.svc","port":8080}]}
 }

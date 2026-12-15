@@ -94,7 +94,7 @@ export function parseServiceConfig(value: unknown): ServiceConfig {
   // A finite whole-call bound, bounded memory, disk and admission in every epoch.
   const limits = Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([k, d]) => [k, integer(rawLimits[k] ?? (k === "request_seconds" ? 120 : d), 1, k === "request_seconds" ? 120 : k === "audit_bytes" ? 4 * 1024 * 1024 : d)])) as unknown as Limits;
   // Below the proxy's reserve, an opening line and one admission, the first request would find the audit full.
-  const floor = auditFloor(limits, true);
+  const floor = auditFloor(limits);
   if (limits.audit_bytes < floor) throw new PolicyError(`invalid service proxy configuration: limits.audit_bytes must be at least ${floor} with requests_inflight ${limits.requests_inflight}`);
   if (!Array.isArray(c.models) || c.models.length > 2) return fail();
   const models: Route[] = c.models.map((v) => {

@@ -1,72 +1,49 @@
-// One run's egress proxy, running in its own Pod beside the run's Sandbox; or,
-// in service mode (src/service.ts), a service principal's finite TLS proxy.
-//   node proxy.ts CONFIG.json
+// The finite service proxy (src/service.ts): one service principal's TLS
+// proxy for its operator's model routes and service endpoints. Run egress is
+// the installation gateway's (services/gateway); this file keeps only the
+// service mode until that has its own replacement.
 //
-// - CONNECT listener: the run token (Proxy-Authorization), then the run's
-//   allowlist (exact host and port). It resolves names itself (the sandbox has
-//   no DNS) and refuses non-public addresses unless the entry says that host is
-//   private. No TLS interception: it sees host, port and bytes.
-// - Model listener: a fixed table of provider operations. The request target
+// - HTTPS on one listener, for one Host authority. No CONNECT, no plaintext.
+// - Model routes: a fixed table of provider operations. The request target
 //   must be exactly /<route><operation path>[allowed query]; the backend URL is
 //   the route's configured origin and base path plus that operation's path,
-//   never anything taken from the request. The body must name a granted model.
-//   Only then is the backend credential added: a key from this Pod's Secret,
-//   or, on an Amazon Bedrock route, a SigV4 signature made with this Pod's
-//   own short-lived role credentials (EKS Pod Identity), so no key exists.
-//   The answer goes back only through the response guard below: one that
-//   would hand the client that credential is cut.
-// - Intranet routes, on the model listener under /intranet/: calls to the
-//   endpoints the configuration names. The target must be
+//   never anything taken from the request. The body must name a granted model
+//   and is checked and rebuilt before it goes. Only then is the backend key
+//   added, from the operator's file; one in another provider's format is never
+//   sent. The answer goes back only through the response guard below: one
+//   that would hand the client that credential is cut.
+// - Service endpoints, under /intranet/: the target must be
 //   /intranet/<endpoint><path>[?query] with plain path segments only (no dot
 //   segment, no ";", no percent-escape), and match the endpoint's operation
-//   table: method, path template, and whether a query passes. The backend URL
-//   is the endpoint's configured origin and base path plus that checked path.
-//   Only then is the endpoint's credential read (each time, so a rotated one
-//   is used), checked and added. A run's endpoints are called as the user:
-//   the user's token for that endpoint, a JWT for its audience that isn't
-//   about to expire. A service's endpoints are called with credentials its
-//   operator holds: a bearer JWT for a configured issuer, subject, audience
-//   and scopes, or OIDC client credentials for one code exchange. Only listed
-//   headers pass either way, so no cookie or forwarding header goes out and no
-//   cookie or redirect comes back, and a response that would hand the client
-//   a credential (as written, percent-encoded, base64, or behind JSON escapes)
-//   is cut.
-// - Service mode: HTTPS on the model listener only, for one Host authority;
-//   CONNECT is closed. A service endpoint's or route's private addresses are
-//   refused unless its entry allows them, and each answer is checked before
-//   any of it leaves (intranet bodies are buffered, model streams guarded as
-//   in a run, UTF-8 only and never a redirect).
-//   A run's kind of endpoint or route is never served in service mode, and
-//   the reverse.
-// - Limits: concurrent tunnels and requests, request budgets, absolute
-//   lifetimes, and request, response, tunnel and audit byte caps. Past its
-//   expiry, or on SIGTERM, it seals: refuses new work, ends what's open,
-//   writes the closing marker and exits.
-// - Audit: one JSON line per event, numbered from 1: on stdout in a run, and
-//   to a synchronous durable sink in service mode, where a failed write
-//   closes admission before anything is forwarded. Each accepted tunnel or
-//   request has an `accept` and exactly one `end` (ok, error, timeout, cancel
-//   or limit); a refusal is one `deny`. Only fixed operation names, validated
-//   hosts, granted model ids and validated token claims (audience, subject,
-//   id, expiry) are logged, never payloads, paths, queries, tokens or
-//   credentials.
+//   table: method, path template, whether a query passes, and a closed JSON
+//   body grant. The credential (public, a bearer JWT for a configured issuer,
+//   subject, audience and scopes, or OIDC client credentials for one code
+//   exchange) is read each time, checked and added. Only listed headers pass
+//   either way, and each answer is checked whole, as UTF-8 JSON, before any of
+//   it leaves: never a redirect, a cookie, or a credential it was given (as
+//   written, percent-encoded, base64, or behind JSON escapes).
+// - Private addresses are refused unless the route's or endpoint's entry
+//   allows them; every answer of one lookup is checked and the checked
+//   address dialled.
+// - Limits: concurrent requests, one request budget, absolute lifetimes, and
+//   request, response and audit byte caps. Past its expiry, or when sealed, it
+//   refuses new work, ends what's open, writes the closing marker and closes.
+// - Audit: one JSON line per event, numbered from 1, to a synchronous durable
+//   sink, where a failed write closes admission before anything is forwarded.
+//   Each accepted request has an `accept` and exactly one `end`; a refusal is
+//   one `deny`. Only fixed operation names, validated hosts, granted model ids
+//   and validated token claims are logged, never payloads, paths, queries,
+//   tokens or credentials.
 //
-// Self-contained (node:* only): it's shipped into the cluster as this one file.
+// Self-contained (node:* only).
 
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
-import { BlockList, connect, isIP, type AddressInfo, type Socket } from "node:net";
-import { Transform, type Duplex, type Writable } from "node:stream";
-
-export interface Allow {
-  host: string;
-  port: number;
-  /** The host is meant to be on a private network (it's refused otherwise). */
-  private: boolean;
-}
+import { BlockList, isIP, type AddressInfo, type Socket } from "node:net";
+import { Transform, type Duplex } from "node:stream";
 
 export type RouteName = "anthropic" | "openai";
 
@@ -88,33 +65,16 @@ interface RouteBase {
 }
 
 /** A backend that takes a key. */
-export interface KeyRoute extends RouteBase {
+export interface Route extends RouteBase {
   auth?: "key";
   /** How the backend takes its credential: `x-api-key: K` or `authorization: Bearer K`. */
   header: "x-api-key" | "authorization";
-  /** File holding the backend credential, mounted into this Pod only. */
+  /** File holding the backend credential, the operator's. */
   secret_file: string;
-  /** Service mode only: the host may be on a private network (refused otherwise), and PEM roots replace the default ones. A run's routes keep the defaults. */
+  /** The host may be on a private network (refused otherwise), and PEM roots replace the default ones. */
   private?: boolean;
   ca_file?: string | null;
 }
-
-/**
- * Amazon Bedrock: every request signed (SigV4) with this Pod's own role
- * credentials. The grant stays in the agent's first-party model ids;
- * `backend_models` names what each granted one is called on Bedrock (an
- * inference profile), and the body sent carries that name. A run's proxy
- * only: a service proxy has no Pod Identity, and refuses to start with one.
- */
-export interface SigV4Route extends RouteBase {
-  auth: "sigv4";
-  region: string;
-  /** The SigV4 service name, which follows from the host: bedrock-runtime's is "bedrock". */
-  service: "bedrock" | "bedrock-mantle";
-  backend_models: Record<string, string>;
-}
-
-export type Route = KeyRoute | SigV4Route;
 
 /** One call an intranet endpoint allows: a method, a path template (`*` one segment, a last `**` the rest), and whether a query string passes. */
 export interface IntranetOperation {
@@ -128,20 +88,12 @@ export interface IntranetOperation {
 
 interface EndpointBase {
   name: string;
-  /** scheme://host[:port], as for a route: https (a run's tests use http on loopback; service mode refuses anything else). */
+  /** scheme://host[:port], as for a route: https only. */
   origin: string;
   base_path: string;
   /** PEM roots that replace the default ones for this endpoint (its internal CA); null for the defaults. */
   ca_file: string | null;
   operations: IntranetOperation[];
-}
-
-/** A run's endpoint, called as the user. */
-export interface DelegatedEndpoint extends EndpointBase {
-  /** The `aud` the user's token must carry: a token for another service is never sent here. */
-  audience: string;
-  /** The user's token for this endpoint, mounted into this Pod only; read per request, so a rotated one is used. */
-  token_file: string;
 }
 
 /** A service's endpoint, called with a credential its operator holds, read per request. */
@@ -152,7 +104,7 @@ export interface ServiceEndpoint extends EndpointBase {
     | { kind: "oidc"; client_id: string; client_secret_file: string; redirect_uri: string };
 }
 
-export type IntranetEndpoint = DelegatedEndpoint | ServiceEndpoint;
+export type IntranetEndpoint = ServiceEndpoint;
 
 /** A deliberately small JSON boundary; the receiver still authorizes every operation. */
 export interface JsonGrant {
@@ -180,24 +132,25 @@ export interface Limits {
 export const ENTRY_MAX = 4096;
 /**
  * The audit room kept back so all work in flight still records its accept and end, and the closing marker fits: at most
- * tunnels + 2 × requests_inflight units are open at once in a run, and requests_inflight in service mode, which has no tunnels
- * and counts both kinds of request together.
+ * requests_inflight requests are open at once, model and endpoint calls counted together. (`tunnels`, `tunnel_*` and
+ * `intranet_requests_total` are unused here: they were the per-run proxy's.)
  */
-export const auditReserve = (limits: Limits, service: boolean): number => (service ? limits.requests_inflight : limits.tunnels + 2 * limits.requests_inflight) * 2 * ENTRY_MAX + 2 * ENTRY_MAX;
+export const auditReserve = (limits: Limits): number => limits.requests_inflight * 2 * ENTRY_MAX + 2 * ENTRY_MAX;
 /** The smallest audit budget that admits any work: the opening line and one accept (an entry each, at most) above the reserve. */
-export const auditFloor = (limits: Limits, service: boolean): number => auditReserve(limits, service) + 2 * ENTRY_MAX;
+export const auditFloor = (limits: Limits): number => auditReserve(limits) + 2 * ENTRY_MAX;
 /** The largest token or bearer file the proxy reads. */
 export const TOKEN_BYTES = 16384;
 
 export interface ProxyConfig {
+  /** The service's name in every audit line. */
   run: string;
-  /** Milliseconds since the epoch: from then the token is refused and the proxy seals. */
+  /** Milliseconds since the epoch: from then the capability is refused and the proxy seals. */
   expires_at: number;
+  /** SHA-256 of the epoch's capability, the one bearer the listener accepts. */
   token_sha256: string;
   limits: Limits;
-  connect: { port: number; allow: Allow[] };
   model: { port: number; routes: Route[] };
-  /** Endpoints on the model listener: a run's, called as the user, or a service's (service mode only); absent when there are none. */
+  /** Service endpoints on the listener; absent when there are none. */
   intranet?: { endpoints: IntranetEndpoint[] };
 }
 
@@ -215,18 +168,11 @@ const BASE_PATH = /^(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9._~-]+)*$/;
 /** Request headers passed to the backend; every other one, credentials and provider org/project selectors included, is dropped. */
 const FORWARDED = ["content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta"];
 /**
- * The headers an intranet call passes each way; every other one stays at the proxy. Never the client's Authorization, Cookie,
- * Proxy-* or X-Forwarded-* out, never Set-Cookie (a session as the user) or Location (somewhere else to go) back. A run's endpoints
- * get content negotiation, conditional requests and MCP's session; a service's JSON operations need conditional writes only, and
+ * The headers a service endpoint call passes each way; every other one stays at the proxy. Never the client's Authorization,
+ * Cookie, Proxy-* or X-Forwarded-* out, never Set-Cookie or Location back. Its JSON operations need conditional writes only, and
  * their answers always go back as uncached JSON.
  */
-const INTRANET_HEADERS: Record<"delegated" | "service", { forwarded: readonly string[]; returned: readonly string[] }> = {
-  delegated: {
-    forwarded: ["content-type", "accept", "accept-language", "user-agent", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since", "mcp-session-id", "mcp-protocol-version", "last-event-id"],
-    returned: ["content-type", "content-encoding", "content-language", "etag", "last-modified", "cache-control", "retry-after", "www-authenticate", "mcp-session-id", "request-id", "x-request-id"],
-  },
-  service: { forwarded: ["content-type", "if-match", "if-none-match"], returned: ["etag", "request-id", "x-request-id"] },
-};
+const INTRANET_HEADERS: { forwarded: readonly string[]; returned: readonly string[] } = { forwarded: ["content-type", "if-match", "if-none-match"], returned: ["etag", "request-id", "x-request-id"] };
 /**
  * The Anthropic beta features a request may turn on: the ones Claude Code
  * 2.1.309 sends, none of which runs anything on the provider's side. Any other
@@ -442,84 +388,6 @@ function joinUrl(origin: string, basePath: string, path: string, search: string)
 /** The backend URL for an operation, from the configured origin and paths only. Throws rather than leave that origin. */
 export const backendUrl = (route: Route, query: string): URL => joinUrl(route.origin, route.base_path, OPERATIONS[route.name].path, query);
 
-// ---- Amazon Bedrock: SigV4 with this Pod's own credentials from EKS Pod Identity ----
-//
-// A signature binds the method, path, signed headers and body hash to a
-// moment, so nothing that crosses the wire can be replayed for another
-// request; the credentials behind it last hours and are rotated by EKS. No
-// AWS SDK: the proxy stays one file of node:* code.
-
-export interface AwsCredentials {
-  AccessKeyId: string;
-  SecretAccessKey: string;
-  Token: string;
-  Expiration: string;
-}
-
-const hmac = (key: string | Buffer, data: string) => createHmac("sha256", key).update(data).digest();
-const hexHash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
-
-/**
- * The Authorization header for one request (AWS Signature Version 4). Every
- * header given is signed (lowercase names); the query is empty, and the path
- * is plain segments (BASE_PATH and the operation table allow nothing else),
- * so it needs no encoding.
- */
-export function sigv4(r: { method: string; path: string; headers: Record<string, string>; body: Buffer | string; region: string; service: string; amzDate: string; credentials: Pick<AwsCredentials, "AccessKeyId" | "SecretAccessKey"> }): string {
-  const names = Object.keys(r.headers).sort();
-  const canonical = [r.method, r.path, "", ...names.map((n) => `${n}:${String(r.headers[n]).trim()}`), "", names.join(";"), hexHash(r.body)].join("\n");
-  const scope = `${r.amzDate.slice(0, 8)}/${r.region}/${r.service}/aws4_request`;
-  let key = hmac(`AWS4${r.credentials.SecretAccessKey}`, r.amzDate.slice(0, 8));
-  for (const part of [r.region, r.service, "aws4_request"]) key = hmac(key, part);
-  const signature = createHmac("sha256", key).update(["AWS4-HMAC-SHA256", r.amzDate, scope, hexHash(canonical)].join("\n")).digest("hex");
-  return `AWS4-HMAC-SHA256 Credential=${r.credentials.AccessKeyId}/${scope}, SignedHeaders=${names.join(";")}, Signature=${signature}`;
-}
-
-/** Where EKS Pod Identity serves credentials: the node's agent, by IPv4 or IPv6. The Pod's token goes nowhere else. */
-export const POD_IDENTITY_URIS: readonly string[] = ["http://169.254.170.23/v1/credentials", "http://[fd00:ec2::23]/v1/credentials"];
-
-/** A GET's body if it answers 200 within 5 s; else an error. */
-const fetchText = (uri: string, authorization: string) =>
-  new Promise<string>((resolve, reject) => {
-    const req = http.get(uri, { headers: { authorization }, timeout: 5000 }, (res) => {
-      let text = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk: string) => (text += chunk));
-      res.on("end", () => (res.statusCode === 200 ? resolve(text) : reject(new Error("refused"))));
-      res.on("error", reject);
-    });
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", reject);
-  });
-
-/**
- * This Pod's AWS credentials from EKS Pod Identity, fetched the way AWS's own
- * SDKs do it: GET the URI its webhook set, if it's exactly the agent's, with
- * the token file's contents (read every time: the kubelet rotates it) as
- * Authorization. Kept until 5 minutes before they expire, with one fetch at
- * a time however many requests are waiting. Anything unexpected rejects, and
- * the request that needed them is refused; nothing here is logged.
- */
-export function podIdentity(env: NodeJS.ProcessEnv, now: () => number, uris: readonly string[] = POD_IDENTITY_URIS): () => Promise<AwsCredentials> {
-  let cached: { credentials: AwsCredentials; until: number } | null = null;
-  let pending: Promise<AwsCredentials> | null = null;
-  const fetch = async (): Promise<AwsCredentials> => {
-    const uri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI ?? "";
-    if (!uris.includes(uri)) throw new Error("not Pod Identity's URI");
-    const token = readFileSync(env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE ?? "", "utf8");
-    if (!token || /[\r\n]/.test(token)) throw new Error("unusable token file"); // a header split in two
-    const c: unknown = JSON.parse(await fetchText(uri, token));
-    // Printable, so each goes into a header or an HMAC as itself; Node would throw on a control character mid-request.
-    if (!isObject(c) || !["AccessKeyId", "SecretAccessKey", "Token", "Expiration"].every((f) => typeof c[f] === "string" && /^[\x21-\x7e]{1,8192}$/.test(String(c[f])))) throw new Error("malformed credentials");
-    const credentials: AwsCredentials = { AccessKeyId: String(c.AccessKeyId), SecretAccessKey: String(c.SecretAccessKey), Token: String(c.Token), Expiration: String(c.Expiration) };
-    const expires = Date.parse(credentials.Expiration);
-    if (!(expires > now())) throw new Error("expired credentials");
-    cached = { credentials, until: expires - 300_000 };
-    return credentials;
-  };
-  return () => (cached && now() < cached.until ? Promise.resolve(cached.credentials) : (pending ??= fetch().finally(() => (pending = null))));
-}
-
 // ---- Intranet targets: an endpoint, a path of plain segments, a query ----
 //
 // A segment is plain RFC 3986 pchar characters: no "." or ".." segment, no
@@ -550,9 +418,9 @@ export function matchTemplate(template: string, path: string): boolean {
 }
 
 /** The backend URL for an intranet call: the endpoint's configured origin and base path, then the checked path and query. */
-export const intranetUrl = (endpoint: IntranetEndpoint, path: string, query: string | null): URL => joinUrl(endpoint.origin, endpoint.base_path, path, query === null ? "" : `?${query}`);
+export const intranetUrl = (endpoint: Pick<IntranetEndpoint, "origin" | "base_path">, path: string, query: string | null): URL => joinUrl(endpoint.origin, endpoint.base_path, path, query === null ? "" : `?${query}`);
 
-// ---- The user's token: never verified here (the endpoint does that), only checked to be worth sending ----
+// ---- A bearer token: never verified here (the endpoint does that), only checked to be worth sending ----
 
 /** A JWT's claims: three base64url parts, the middle one a JSON object. Null for anything else. */
 export function jwtClaims(token: string): Json | null {
@@ -566,8 +434,6 @@ export function jwtClaims(token: string): Json | null {
 }
 /** `exp` in milliseconds, when it's a number of seconds a Date can hold; else null. */
 export const expiresMs = (claims: Json): number | null => (typeof claims.exp === "number" && claims.exp > 0 && claims.exp < 253_402_300_800 ? claims.exp * 1000 : null);
-/** Whether `aud`, a string or a list, names exactly this audience. */
-export const forAudience = (claims: Json, audience: string): boolean => (Array.isArray(claims.aud) ? claims.aud : [claims.aud]).includes(audience);
 /** A claim fit to log or record: printable ASCII, 1 to 256 characters; else null. */
 export const claimText = (value: unknown): string | null => (typeof value === "string" && /^[\x20-\x7e]{1,256}$/.test(value) ? value : null);
 
@@ -585,11 +451,11 @@ function readBoundedSecret(file: string, max: number): string {
 }
 
 /**
- * The JWT in `file` as it is now, if it's worth sending: for this audience, and not expiring within 5 s. A service's token must
- * also be for exactly that one audience, from the configured issuer and subject, carry every configured scope, be valid already,
- * and live at most an hour. Nothing is verified (the endpoint does that): these are routing guards, not authentication.
+ * The JWT in `file` as it is now, if it's worth sending: for exactly this one audience, from the configured issuer and subject,
+ * carrying every configured scope, valid already, not expiring within 5 s, and living at most an hour. Nothing is verified (the
+ * endpoint does that): these are routing guards, not authentication.
  */
-function readToken(file: string, at: number, audience: string, service?: { issuer: string; subject: string; scopes: string[] }): { token: string; claims: Json; exp: number } | { status: number; reason: string } {
+function readToken(file: string, at: number, audience: string, service: { issuer: string; subject: string; scopes: string[] }): { token: string; claims: Json; exp: number } | { status: number; reason: string } {
   let token = "";
   try {
     token = readBoundedSecret(file, TOKEN_BYTES);
@@ -598,11 +464,9 @@ function readToken(file: string, at: number, audience: string, service?: { issue
   const exp = claims && expiresMs(claims);
   if (!claims || !exp) return { status: 502, reason: "token-unusable" };
   if (exp <= at + 5000) return { status: 401, reason: "token-expired" };
-  if (!(service ? exactAudience(claims, audience) : forAudience(claims, audience))) return { status: 502, reason: "token-audience" };
-  if (service) {
-    const scopes = typeof claims.scope === "string" ? claims.scope.split(" ") : [];
-    if (exp > at + 3600_000 || claims.iss !== service.issuer || claims.sub !== service.subject || (claims.nbf !== undefined && (typeof claims.nbf !== "number" || claims.nbf * 1000 > at)) || typeof claims.scope !== "string" || !service.scopes.every((s) => scopes.includes(s))) return { status: 502, reason: "token-unusable" };
-  }
+  if (!exactAudience(claims, audience)) return { status: 502, reason: "token-audience" };
+  const scopes = typeof claims.scope === "string" ? claims.scope.split(" ") : [];
+  if (exp > at + 3600_000 || claims.iss !== service.issuer || claims.sub !== service.subject || (claims.nbf !== undefined && (typeof claims.nbf !== "number" || claims.nbf * 1000 > at)) || typeof claims.scope !== "string" || !service.scopes.every((s) => scopes.includes(s))) return { status: 502, reason: "token-unusable" };
   return { token, claims, exp };
 }
 
@@ -646,8 +510,6 @@ function checkedLookup(privateAllowed: boolean): NonNullable<https.RequestOption
 // negotiate, not an upstream disguising a credential on purpose: it already
 // holds the credential.
 
-/** Charsets that write ASCII as itself. Service mode takes UTF-8 alone. */
-const ASCII_CHARSETS = ["utf-8", "us-ascii", "iso-8859-1"] as const;
 
 /** Whether a response's body can be matched as it arrives: no content coding, plain chunking at most, and at most one charset, one of `charsets`. */
 function scannable(headers: http.IncomingHttpHeaders, charsets: readonly string[]): boolean {
@@ -844,98 +706,66 @@ export function guarded(secrets: readonly string[]): Transform {
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest();
 
-/** The run token: x-api-key or Authorization: Bearer on the model listener, Proxy-Authorization: Basic (any user) on CONNECT. */
-function presentedToken(req: http.IncomingMessage, listener: "model" | "connect"): string | null {
-  if (listener === "connect") {
-    const basic = /^Basic ([A-Za-z0-9+/=]{1,700})$/.exec(req.headers["proxy-authorization"] ?? "")?.[1];
-    if (!basic) return null;
-    const decoded = Buffer.from(basic, "base64").toString("utf8");
-    return decoded.includes(":") ? decoded.slice(decoded.indexOf(":") + 1) : null;
-  }
+/** The epoch's capability: x-api-key or Authorization: Bearer. */
+function presentedToken(req: http.IncomingMessage): string | null {
   const key = req.headers["x-api-key"];
   if (typeof key === "string") return key;
   return /^Bearer (\S{1,512})$/.exec(req.headers.authorization ?? "")?.[1] ?? null;
 }
 
-
 export interface ProxyOptions {
   host?: string;
-  /** Where audit lines go (stdout in the cluster). */
-  out?: Writable;
   now?: () => number;
   /** Called once the closing marker is written. */
   onSealed?: () => void;
-  /** Where a Bedrock route's credentials come from (EKS Pod Identity, from this process's environment, by default). */
-  awsCredentials?: () => Promise<AwsCredentials>;
-  /** Service mode uses this synchronous durable sink, never stdout. A throw closes admission. */
-  record?: (line: string) => void;
-  /** Service mode: the one Host authority served, the listener's TLS identity, and what the opening line records. */
-  service?: { authority: string; tls: { key: Buffer; cert: Buffer }; context: Record<string, unknown> };
+  /** The synchronous durable sink every audit line goes to. A throw closes admission. */
+  record: (line: string) => void;
+  /** The one Host authority served, the listener's TLS identity, and what the opening line records. */
+  service: { authority: string; tls: { key: Buffer; cert: Buffer }; context: Record<string, unknown> };
 }
 
-export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}) {
+export async function startProxy(config: ProxyConfig, options: ProxyOptions) {
   const host = options.host ?? "::";
-  const out = options.out ?? process.stdout;
   const now = options.now ?? Date.now;
-  const service = options.service !== undefined;
-  // A run's proxy holds the user's tokens and its own Pod's credentials; a service proxy holds its operator's. Neither serves the other's.
-  if ((config.intranet?.endpoints ?? []).some((e) => ("auth" in e) !== service) || (service && config.model.routes.some((r) => r.auth === "sigv4"))) throw new Error("an intranet endpoint or model route of the other mode");
-  const awsCredentials = options.awsCredentials ?? podIdentity(process.env, now);
   const limits = config.limits;
   const expected = Buffer.from(config.token_sha256, "hex");
   const tokenOk = (token: string | null) => token !== null && timingSafeEqual(sha256(token), expected);
 
-  // The audit: numbered lines, a byte budget, and no new work while the output
-  // can't keep up. Work already admitted always records its accept and its end,
-  // and the closing marker always fits: room for that is kept back
-  // (auditReserve). Past the rest the audit is full: one marker says so, new
-  // work is refused, and later refusals are only counted (in the closing
-  // marker); in service mode it also seals. A durable sink that fails closes
-  // admission at once, and anything accepted but not yet forwarded ends
-  // unforwarded.
-  const KEPT_BACK = auditReserve(limits, service);
+  // The audit: numbered lines and a byte budget. Work already admitted always records its accept and its end, and the closing
+  // marker always fits: room for that is kept back (auditReserve). Past the rest the audit is full: one marker says so and the
+  // proxy seals. A durable sink that fails closes admission at once, and anything accepted but not yet forwarded ends unforwarded.
+  const KEPT_BACK = auditReserve(limits);
   let auditFailed = false;
   let seq = 0;
   let auditBytes = 0;
   let auditFull = false;
   let unlogged = 0;
-  let waiting = false;
   const write = (entry: Record<string, unknown>) => {
     const line = `${JSON.stringify({ seq: ++seq, t: new Date(now()).toISOString(), run: config.run, ...entry })}\n`;
     auditBytes += Buffer.byteLength(line);
-    if (options.record) {
-      try { options.record(line); } catch { auditFailed = true; queueMicrotask(() => void seal("audit-failed")); }
-      return;
-    }
-    if (!out.write(line) && !waiting) {
-      waiting = true;
-      out.once("drain", () => (waiting = false));
-    }
+    try { options.record(line); } catch { auditFailed = true; queueMicrotask(() => void seal("audit-failed")); }
   };
   const log = (entry: Record<string, unknown>) => {
     if (auditFailed) return;
     if (!auditFull && auditBytes + ENTRY_MAX > limits.audit_bytes - KEPT_BACK) {
       auditFull = true;
       write({ event: "audit-full" });
-      if (service) queueMicrotask(() => void seal("audit-full"));
+      queueMicrotask(() => void seal("audit-full"));
     }
     if (auditFull && entry.event !== "accept" && entry.event !== "end") return void unlogged++;
     write(entry);
   };
-  /** Whether accepted work must end before it's forwarded: the durable sink failed, or (in service mode) the audit is full. */
-  const halted = () => auditFailed || (service && auditFull);
+  /** Whether accepted work must end before it's forwarded: the durable sink failed, or the audit is full. */
+  const halted = () => auditFailed || auditFull;
 
   let ids = 0;
   let requestsTotal = 0;
-  let intranetTotal = 0;
   let sealing: Promise<void> | null = null;
-  const inUse = { connect: 0, model: 0, intranet: 0 };
-  const busy = () => inUse.connect + inUse.model + inUse.intranet;
-  /** Requests in flight against `requests_inflight`: in a run, model and intranet apart; in service mode, together. */
-  const inFlight = (kind: "model" | "intranet") => (service ? inUse.model + inUse.intranet : inUse[kind]);
+  const inUse = { model: 0, intranet: 0 };
+  const busy = () => inUse.model + inUse.intranet;
   const active = new Map<number, () => void>();
   /** Why new work is refused right now, or null. */
-  const closedReason = () => (sealing ? "sealed" : now() >= config.expires_at ? "expired" : auditFailed ? "audit-failed" : auditFull ? "audit-full" : waiting ? "audit-backpressure" : null);
+  const closedReason = () => (sealing ? "sealed" : now() >= config.expires_at ? "expired" : auditFailed ? "audit-failed" : auditFull ? "audit-full" : null);
 
   /** One admitted unit of work. `end` logs its one terminal result and frees its slot, however it finishes; `drop` frees a slot never used. */
   function admit(kind: keyof typeof inUse, id: number) {
@@ -965,68 +795,6 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
     };
   }
 
-  // Neither listener reads Host (CONNECT names its target; the others are fixed tables), and a request without one
-  // must still reach a handler and the audit rather than be answered by Node unrecorded. Service mode checks it itself.
-  const tunnel = http.createServer({ requireHostHeader: false }, (_req, res) => res.writeHead(405, { allow: "CONNECT" }).end());
-  tunnel.maxConnections = limits.tunnels * 2;
-  tunnel.on("drop", () => log({ kind: "connect", op: "connect", id: ++ids, event: "deny", reason: "too-many-connections", status: 0 }));
-  tunnel.on("connect", async (req: http.IncomingMessage, client: Duplex, head: Buffer) => {
-    const id = ++ids;
-    const target = parseAuthority(req.url ?? "");
-    const base: Record<string, unknown> = { kind: "connect", op: "connect", ...(target ? { authority: `${target.host}:${target.port}` } : {}) };
-    client.on("error", () => client.destroy());
-    const deny = (reason: string, status: number) => {
-      log({ ...base, id, event: "deny", reason, status });
-      const challenge = status === 407 ? 'Proxy-Authenticate: Basic realm="blacksand"\r\n' : "";
-      client.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\n${challenge}Content-Length: 0\r\n\r\n`, () => client.destroy());
-    };
-    const closed = closedReason();
-    if (closed) return deny(closed, 503);
-    if (!target) return deny("malformed", 400);
-    if (!tokenOk(presentedToken(req, "connect"))) return deny("bad-run-token", 407);
-    const allow = config.connect.allow.find((a) => a.host === target.host && a.port === target.port);
-    if (!allow) return deny("not-allowlisted", 403);
-    if (inUse.connect >= limits.tunnels) return deny("too-many-tunnels", 503);
-    const slot = admit("connect", id);
-    const refuse = (reason: string, status: number) => (slot.drop(), deny(reason, status));
-    let addresses: string[];
-    try {
-      addresses = isIP(target.host) ? [target.host] : (await lookup(target.host, { all: true, verbatim: true })).map((a) => a.address);
-    } catch {
-      return refuse("no-address", 502);
-    }
-    if (!allow.private && !addresses.every(isPublic)) return refuse("non-public-address", 403);
-    // Connect only to addresses that were checked, never a second lookup's answer; IPv4 first, then the rest in turn.
-    let upstream: Socket | null = null;
-    for (const address of [...addresses.filter((a) => isIP(a) === 4), ...addresses.filter((a) => isIP(a) === 6)]) {
-      upstream = await open(address, target.port).catch(() => null);
-      if (upstream) {
-        base.address = address;
-        break;
-      }
-    }
-    if (!upstream) return refuse("upstream-unreachable", 502);
-    const socket = upstream;
-    if (client.destroyed || sealing) return void (socket.destroy(), slot.drop()); // the client gave up, or the proxy sealed, while this connected
-    const started = now();
-    const end = slot.accept(base, () => (socket.destroy(), client.destroy()));
-    const finish = (result: Result) => () => {
-      clearTimeout(lifetime);
-      end(result, { bytes_up: socket.bytesWritten, bytes_down: socket.bytesRead, ms: now() - started });
-    };
-    const lifetime = setTimeout(finish("timeout"), limits.tunnel_seconds * 1000);
-    socket.setTimeout(300_000, finish("timeout"));
-    const capped = () => socket.bytesRead + socket.bytesWritten > limits.tunnel_bytes && finish("limit")();
-    socket.on("data", capped);
-    client.on("data", capped);
-    client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-    if (head.length) socket.write(head);
-    client.pipe(socket).pipe(client);
-    socket.on("error", finish("error"));
-    socket.once("close", finish("ok"));
-    client.once("close", () => (socket.destroy(), finish("ok")()));
-  });
-
   /** Reads a request body up to the cap (413 past it), then hands it on; a client that leaves mid-body frees its slot. */
   function readBody(req: http.IncomingMessage, slot: { drop(): boolean }, refuse: (status: number, reason: string) => void, then: (body: Buffer) => void) {
     const chunks: Buffer[] = [];
@@ -1047,9 +815,8 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
     });
   }
 
-
   const handle: http.RequestListener = (req, res) => {
-    if (options.service && (req.headers.host !== options.service.authority || req.headersDistinct.host?.length !== 1)) {
+    if (req.headers.host !== options.service.authority || req.headersDistinct.host?.length !== 1) {
       log({ kind: "intranet", op: "unknown", id: ++ids, event: "deny", reason: "bad-host", status: 400 });
       return void res.writeHead(400, { connection: "close" }).end();
     }
@@ -1068,8 +835,8 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
     if (!(req.url ?? "").startsWith("/")) return deny(400, "bad-target");
     if (!matched || !op) return deny(404, "unknown-operation");
     if (req.method !== op.method) return deny(405, "method-not-allowed");
-    if (!tokenOk(presentedToken(req, "model"))) return deny(401, "bad-run-token");
-    if (inFlight("model") >= limits.requests_inflight) return deny(503, "too-many-requests");
+    if (!tokenOk(presentedToken(req))) return deny(401, "bad-run-token");
+    if (busy() >= limits.requests_inflight) return deny(503, "too-many-requests");
     if (requestsTotal >= limits.requests_total) return deny(429, "request-budget-spent");
     if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) return deny(415, "not-json");
     requestsTotal++;
@@ -1090,125 +857,86 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
       if (!checked.ok) return refuse(checked.status, checked.reason);
       const route = matched.route;
       // What goes on is the checked object, serialised again: never the client's bytes, so no duplicate key or odd encoding reads differently upstream.
-      // On Bedrock it names the model by its Bedrock name, and asks for no service tier: a faster one costs several times as much, and
-      // which tier to pay for is the account's choice, not the agent's.
-      let sent = checked.body;
-      if (route.auth === "sigv4") {
-        const backend = Object.hasOwn(route.backend_models, requested) ? route.backend_models[requested] : undefined;
-        if (!backend) return refuse(502, "no-backend");
-        const { service_tier: _tier, ...rest } = sent;
-        sent = { ...rest, model: backend };
-      }
-      const body = Buffer.from(JSON.stringify(sent));
+      const body = Buffer.from(JSON.stringify(checked.body));
       let target: URL;
       try {
-        target = backendUrl(route, route.auth === "sigv4" ? "" : matched.query); // Bedrock's path takes no query: ?beta=true is first-party only
+        target = backendUrl(route, matched.query);
       } catch {
         return refuse(502, "no-backend");
       }
       const headers: http.OutgoingHttpHeaders = { host: target.host, "content-length": body.length, "accept-encoding": "identity" };
       for (const name of FORWARDED) if (typeof req.headers[name] === "string") headers[name] = req.headers[name];
-      /** Sends the request with its credential. The answer must be scannable and never spell `secrets`; in service mode it's UTF-8 and no redirect. */
-      const send = (credentialHeaders: Record<string, string>, secrets: string[], transport: https.RequestOptions = {}) => {
-        const started = now();
-        let bytesDown = 0;
-        let returned: string | null = null;
-        let sniffed = "";
-        const upstream = (target.protocol === "https:" ? https : http).request(target, { method: op.method, headers: { ...headers, ...credentialHeaders }, ...transport, agent: false });
-        const end = slot.accept({ ...base, model: requested, destination: target.origin }, () => (upstream.destroy(), res.destroy()));
-        const finish = (result: Result, status: number | null = null) => {
-          clearTimeout(lifetime);
-          end(result, { status, returned_model: returned, bytes_up: body.length, bytes_down: bytesDown, ms: now() - started });
-        };
-        const lifetime = setTimeout(() => finish("timeout"), limits.request_seconds * 1000);
-        upstream.on("response", (answer) => {
-          const status = answer.statusCode ?? 502;
-          const back: http.OutgoingHttpHeaders = {};
-          for (const name of ["content-type", "request-id", "x-request-id"]) if (answer.headers[name] !== undefined) back[name] = answer.headers[name];
-          if (!scannable(answer.headers, service ? ["utf-8"] : ASCII_CHARSETS) || (service && status >= 300 && status < 400) || headersReflect(back, secrets)) return finish("error", status);
-          res.writeHead(status, back);
-          answer.on("data", (chunk: Buffer) => {
-            bytesDown += chunk.length;
-            if (bytesDown > limits.response_bytes) return finish("limit", status);
-          });
-          // The returned model is sampled only from bytes that are passed on.
-          const sample = (chunk: Buffer) => {
-            if (sniffed.length < 65_536) {
-              sniffed += chunk.subarray(0, 65_536 - sniffed.length).toString("latin1");
-              const named = /"model"\s*:\s*"([^"\\]{1,128})"/.exec(sniffed)?.[1];
-              if (named && MODEL_ID.test(named)) returned = named;
-            }
-          };
-          const scan = guarded(secrets);
-          scan.on("data", sample);
-          scan.on("error", () => finish("error", status));
-          scan.on("end", () => finish("ok", status));
-          answer.pipe(scan).pipe(res);
-          answer.on("error", () => finish("error", status));
-        });
-        upstream.on("error", () => {
-          if (!res.headersSent) res.writeHead(502, { "content-type": "application/json", connection: "close" }).end('{"error":{"type":"blacksand_proxy","message":"upstream"}}');
-          finish("error");
-        });
-        res.once("close", () => finish("cancel")); // after a finished response the end is already logged, so this does nothing
-        if (halted()) return void upstream.destroy();
-        upstream.end(body);
-      };
-      if (route.auth === "sigv4") {
-        if (route.name === "anthropic") headers["anthropic-version"] = "2023-06-01"; // the version Bedrock's Messages path takes; newer SDKs send later ones
-        // The body is the proxy's own JSON, so its type is too: nothing the client chose is signed (SigV4 canonicalises header
-        // whitespace its own way, and a value the signer read differently from AWS would fail every request).
-        headers["content-type"] = "application/json";
-        // If SigV4 is refused on a path (Bedrock documents only API keys on /anthropic), the fallback is a short-term Bedrock API key
-        // minted here from these same credentials (a presigned CallWithBearerToken URL, base64) and sent as that route's header.
-        return void awsCredentials().then(
-          (credentials) => {
-            if (sealing) return refuse(503, "sealed");
-            if (res.destroyed) return void slot.drop(); // the client went away while they were fetched
-            const amzDate = new Date(now()).toISOString().replace(/[-:]|\.\d{3}/g, "");
-            const signed = { "content-type": String(headers["content-type"]), host: target.host, "x-amz-date": amzDate, "x-amz-security-token": credentials.Token };
-            const authorization = sigv4({ method: op.method, path: target.pathname, headers: signed, body, region: route.region, service: route.service, amzDate, credentials });
-            // What goes to Bedrock, and so must never come back: the session token and the signed Authorization.
-            send({ ...signed, authorization }, [credentials.Token, authorization]);
-          },
-          () => refuse(502, "no-backend-credentials"),
-        );
-      }
-      let transport: https.RequestOptions = {};
-      if (service) {
-        if (isIP(tlsHost(target)) && !route.private && !isPublic(tlsHost(target))) return refuse(403, "non-public-address");
-        try {
-          transport = { lookup: checkedLookup(route.private === true), ...(route.ca_file ? { ca: readFileSync(route.ca_file) } : {}) };
-        } catch {
-          return refuse(502, "no-backend");
-        }
-      }
+      if (isIP(tlsHost(target)) && !route.private && !isPublic(tlsHost(target))) return refuse(403, "non-public-address");
+      let transport: https.RequestOptions;
       let credential: string;
       try {
-        credential = service ? readBoundedSecret(route.secret_file, 4096) : readFileSync(route.secret_file, "utf8").trim();
+        transport = { lookup: checkedLookup(route.private === true), ...(route.ca_file ? { ca: readFileSync(route.ca_file) } : {}) };
+        credential = readBoundedSecret(route.secret_file, 4096);
       } catch {
         return refuse(502, "no-backend");
       }
-      // A key in another provider's format was put in the wrong Secret: sending it would hand it to the wrong company.
+      // A key in another provider's format was put in the wrong file: sending it would hand it to the wrong company.
       if (FOREIGN_KEY_PREFIXES[route.name].some((prefix) => credential.startsWith(prefix))) return refuse(502, "key-for-another-provider");
-      send({ [route.header]: route.header === "authorization" ? `Bearer ${credential}` : credential }, [credential], transport);
+      const secrets = [credential];
+      const started = now();
+      let bytesDown = 0;
+      let returned: string | null = null;
+      let sniffed = "";
+      const credentialHeaders = { [route.header]: route.header === "authorization" ? `Bearer ${credential}` : credential };
+      const upstream = (target.protocol === "https:" ? https : http).request(target, { method: op.method, headers: { ...headers, ...credentialHeaders }, ...transport, agent: false });
+      const end = slot.accept({ ...base, model: requested, destination: target.origin }, () => (upstream.destroy(), res.destroy()));
+      const finish = (result: Result, status: number | null = null) => {
+        clearTimeout(lifetime);
+        end(result, { status, returned_model: returned, bytes_up: body.length, bytes_down: bytesDown, ms: now() - started });
+      };
+      const lifetime = setTimeout(() => finish("timeout"), limits.request_seconds * 1000);
+      upstream.on("response", (answer) => {
+        const status = answer.statusCode ?? 502;
+        const back: http.OutgoingHttpHeaders = {};
+        for (const name of ["content-type", "request-id", "x-request-id"]) if (answer.headers[name] !== undefined) back[name] = answer.headers[name];
+        if (!scannable(answer.headers, ["utf-8"]) || (status >= 300 && status < 400) || headersReflect(back, secrets)) return finish("error", status);
+        res.writeHead(status, back);
+        answer.on("data", (chunk: Buffer) => {
+          bytesDown += chunk.length;
+          if (bytesDown > limits.response_bytes) return finish("limit", status);
+        });
+        // The returned model is sampled only from bytes that are passed on.
+        const sample = (chunk: Buffer) => {
+          if (sniffed.length < 65_536) {
+            sniffed += chunk.subarray(0, 65_536 - sniffed.length).toString("latin1");
+            const named = /"model"\s*:\s*"([^"\\]{1,128})"/.exec(sniffed)?.[1];
+            if (named && MODEL_ID.test(named)) returned = named;
+          }
+        };
+        const scan = guarded(secrets);
+        scan.on("data", sample);
+        scan.on("error", () => finish("error", status));
+        scan.on("end", () => finish("ok", status));
+        answer.pipe(scan).pipe(res);
+        answer.on("error", () => finish("error", status));
+      });
+      upstream.on("error", () => {
+        if (!res.headersSent) res.writeHead(502, { "content-type": "application/json", connection: "close" }).end('{"error":{"type":"blacksand_proxy","message":"upstream"}}');
+        finish("error");
+      });
+      res.once("close", () => finish("cancel")); // after a finished response the end is already logged, so this does nothing
+      if (halted()) return void upstream.destroy();
+      upstream.end(body);
     });
   };
 
   /**
-   * An intranet endpoint's credential as it is now, checked to be worth sending: the headers it adds, the values a response must
+   * A service endpoint's credential as it is now, checked to be worth sending: the headers it adds, the values a response must
    * never spell, what the audit records of it, and (for a code exchange) the body that goes instead. Or why it isn't sent.
    */
   function credentialFor(endpoint: IntranetEndpoint, body: Buffer): { headers: Record<string, string>; secrets: string[]; audit: Record<string, unknown>; body: Buffer } | { status: number; reason: string } {
-    const bearer = (file: string, audience: string, rules?: { issuer: string; subject: string; scopes: string[] }) => {
-      const t = readToken(file, now(), audience, rules);
-      if (!("token" in t)) return t;
-      return { headers: { authorization: `Bearer ${t.token}` }, secrets: [t.token], audit: { audience, sub: claimText(t.claims.sub), jti: claimText(t.claims.jti), exp: new Date(t.exp).toISOString() }, body };
-    };
-    if (!("auth" in endpoint)) return bearer(endpoint.token_file, endpoint.audience);
     const auth = endpoint.auth;
     if (auth.kind === "public") return { headers: {}, secrets: [], audit: {}, body };
-    if (auth.kind === "bearer") return bearer(auth.token_file, auth.audience, auth);
+    if (auth.kind === "bearer") {
+      const t = readToken(auth.token_file, now(), auth.audience, auth);
+      if (!("token" in t)) return t;
+      return { headers: { authorization: `Bearer ${t.token}` }, secrets: [t.token], audit: { audience: auth.audience, sub: claimText(t.claims.sub), jti: claimText(t.claims.jti), exp: new Date(t.exp).toISOString() }, body };
+    }
     // The code exchange: client_secret_basic, and every form field but the code and its verifier from configuration.
     let secret: string;
     try {
@@ -1222,8 +950,8 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
     return { headers: { authorization: `Basic ${basic}`, "content-type": "application/x-www-form-urlencoded" }, secrets: [secret, basic], audit: {}, body: Buffer.from(form.toString()) };
   }
 
-  // A call to an intranet endpoint: checked against the endpoint's table before any credential is even read. A run's endpoint
-  // streams its answer back, guarded; a service endpoint's answer is checked whole, as JSON, before any of it leaves.
+  // A call to a service endpoint: checked against the endpoint's table before any credential is even read, and its answer
+  // checked whole, as JSON, before any of it leaves.
   function intranet(req: http.IncomingMessage, res: http.ServerResponse) {
     const id = ++ids;
     const target = intranetTarget(req.url ?? "");
@@ -1244,19 +972,18 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
     if (!endpoint) return deny(404, "unknown-endpoint");
     if (!tokenOk(/^Bearer (\S{1,512})$/.exec(req.headers.authorization ?? "")?.[1] ?? null) || req.headersDistinct.authorization?.length !== 1) return deny(401, "bad-run-token");
     if (!operation) return deny(403, "operation-not-allowed");
-    if (inFlight("intranet") >= limits.requests_inflight) return deny(503, "too-many-requests");
-    // A run's intranet calls have their own budget; a service's count against its one request budget, as its model calls do.
-    if (service ? requestsTotal >= limits.requests_total : intranetTotal >= limits.intranet_requests_total) return deny(429, "request-budget-spent");
-    if (service) requestsTotal++;
-    else intranetTotal++;
+    if (busy() >= limits.requests_inflight) return deny(503, "too-many-requests");
+    // Endpoint calls count against the one request budget, as model calls do.
+    if (requestsTotal >= limits.requests_total) return deny(429, "request-budget-spent");
+    requestsTotal++;
     const slot = admit("intranet", id);
     const refuse = (status: number, reason: string) => (slot.drop(), deny(status, reason));
     readBody(req, slot, refuse, (received) => {
       let body = received;
       if (["GET", "HEAD"].includes(operation.method)) {
         if (body.length) return refuse(400, "body-not-allowed");
-      } else if ("auth" in endpoint) {
-        // A service endpoint takes a JSON object only: the code exchange's fixed shape, or what the operation's grant allows, rebuilt.
+      } else {
+        // A JSON object only: the code exchange's fixed shape, or what the operation's grant allows, rebuilt.
         if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) return refuse(415, "not-json");
         let parsed: unknown;
         try {
@@ -1274,27 +1001,25 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
       let ca: Buffer | undefined;
       try {
         url = intranetUrl(endpoint, target.path, target.query);
-        if (service && url.protocol !== "https:") throw new Error("a service endpoint is https");
+        if (url.protocol !== "https:") throw new Error("a service endpoint is https");
         ca = endpoint.ca_file === null ? undefined : readFileSync(endpoint.ca_file);
       } catch {
         return refuse(502, "no-backend");
       }
-      if ("auth" in endpoint && isIP(tlsHost(url)) && !endpoint.private && !isPublic(tlsHost(url))) return refuse(403, "non-public-address");
+      if (isIP(tlsHost(url)) && !endpoint.private && !isPublic(tlsHost(url))) return refuse(403, "non-public-address");
       // The credential as it is now (it may have been rotated). Unusable, about to expire, or for another audience, it isn't sent at all.
       const credential = credentialFor(endpoint, body);
-      if (!("headers" in credential)) return refuse(service ? 502 : credential.status, credential.reason);
+      if (!("headers" in credential)) return refuse(502, credential.reason);
       body = credential.body;
-      const passed = INTRANET_HEADERS["auth" in endpoint ? "service" : "delegated"];
       const headers: http.OutgoingHttpHeaders = { "accept-encoding": "identity" };
-      if (!("auth" in endpoint && endpoint.auth.kind === "oidc")) for (const name of passed.forwarded) if (typeof req.headers[name] === "string") headers[name] = req.headers[name];
-      if ("auth" in endpoint) headers.accept = "application/json";
+      if (endpoint.auth.kind !== "oidc") for (const name of INTRANET_HEADERS.forwarded) if (typeof req.headers[name] === "string") headers[name] = req.headers[name];
+      headers.accept = "application/json";
       Object.assign(headers, credential.headers, { host: url.host, "content-length": body.length });
       const started = now();
       let status: number | null = null;
       let challenge: string | null = null;
       let bytesDown = 0;
-      const transport: https.RequestOptions = "auth" in endpoint ? { lookup: checkedLookup(endpoint.private) } : {};
-      const upstream = (url.protocol === "https:" ? https : http).request(url, { method: operation.method, headers, agent: false, ...transport, ...(ca === undefined ? {} : { ca }) });
+      const upstream = https.request(url, { method: operation.method, headers, agent: false, lookup: checkedLookup(endpoint.private), ...(ca === undefined ? {} : { ca }) });
       // A complete refusal already sent stays whole: the connection closes after it.
       const end = slot.accept({ ...base, ...credential.audit }, () => (upstream.destroy(), res.writableEnded || res.destroy()));
       const finish = (result: Result, extra: Record<string, unknown> = {}) => {
@@ -1312,22 +1037,15 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
         status = answer.statusCode ?? 502;
         // A step-up or scope challenge belongs in the audit; only its error code is kept, and only if it's a plain one.
         if (status === 401 || status === 403) challenge = /(?:^|[\s,])error="([a-z_]{1,64})"/.exec(String(answer.headers["www-authenticate"] ?? ""))?.[1] ?? null;
-        const back: http.OutgoingHttpHeaders = "auth" in endpoint ? { "content-type": "application/json", "cache-control": "no-store" } : {};
-        for (const name of passed.returned) if (answer.headers[name] !== undefined) back[name] = answer.headers[name];
+        const back: http.OutgoingHttpHeaders = { "content-type": "application/json", "cache-control": "no-store" };
+        for (const name of INTRANET_HEADERS.returned) if (answer.headers[name] !== undefined) back[name] = answer.headers[name];
         const json = /^application\/json(?:\s*;\s*charset="?utf-8"?)?$/i.test(String(answer.headers["content-type"] ?? ""));
         if (headersReflect(back, credential.secrets)) return refused(answer, "token-echoed");
-        if (!scannable(answer.headers, service ? ["utf-8"] : ASCII_CHARSETS) || ("auth" in endpoint && operation.method !== "HEAD" && !json)) return refused(answer, "encoded-response");
-        if ("auth" in endpoint && status >= 300 && status < 400) return refused(answer, "upstream-redirect");
+        if (!scannable(answer.headers, ["utf-8"]) || (operation.method !== "HEAD" && !json)) return refused(answer, "encoded-response");
+        if (status >= 300 && status < 400) return refused(answer, "upstream-redirect");
         const scan = guarded(credential.secrets);
-        answer.on("data", (chunk: Buffer) => void ((bytesDown += chunk.length) > limits.response_bytes && ("auth" in endpoint ? refused(answer, "response-too-large", "limit") : finish("limit"))));
+        answer.on("data", (chunk: Buffer) => void ((bytesDown += chunk.length) > limits.response_bytes && refused(answer, "response-too-large", "limit")));
         answer.on("error", () => finish("error"));
-        if (!("auth" in endpoint)) {
-          res.writeHead(status, back);
-          scan.on("error", () => finish("error", { reason: "token-echoed" }));
-          scan.on("end", () => finish("ok"));
-          answer.pipe(scan).pipe(res);
-          return;
-        }
         const received: Buffer[] = [];
         scan.on("data", (chunk: Buffer) => received.push(chunk));
         scan.on("error", () => refused(answer, "token-echoed"));
@@ -1360,76 +1078,47 @@ export async function startProxy(config: ProxyConfig, options: ProxyOptions = {}
     });
   }
 
-  const model = options.service
-    ? https.createServer({ ...options.service.tls, minVersion: "TLSv1.2", handshakeTimeout: 5000, requireHostHeader: false }, handle)
-    : http.createServer({ requireHostHeader: false }, handle);
+  const model = https.createServer({ ...options.service.tls, minVersion: "TLSv1.2", handshakeTimeout: 5000, requireHostHeader: false }, handle);
   model.maxConnections = limits.requests_inflight * 4;
   // Past that, a connection is closed as it arrives; it's still one refusal in the audit.
   model.on("drop", () => log({ kind: "model", op: "unknown", id: ++ids, event: "deny", reason: "too-many-connections", status: 0 }));
-  for (const [server, kind] of [[tunnel, "connect"], [model, "model"]] as const) {
-    // A request Node can't parse never reaches a handler: answer it, and audit it as a refusal (a reset idle socket isn't a request).
-    server.on("clientError", (error: NodeJS.ErrnoException, socket: Duplex) => {
-      if (error.code !== "ECONNRESET") log({ kind, op: kind === "connect" ? "connect" : "unknown", id: ++ids, event: "deny", reason: "bad-request", status: 400 });
-      if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-      else socket.destroy();
-    });
-  }
-  model.requestTimeout = options.service ? limits.request_seconds * 1000 : 120_000;
-  if (options.service) {
-    model.headersTimeout = Math.min(5000, limits.request_seconds * 1000);
-    model.on("connection", (socket) => { const timer = setTimeout(() => socket.destroy(), limits.request_seconds * 1000); socket.once("close", () => clearTimeout(timer)); });
-    model.on("connect", (_req, socket) => socket.destroy());
-  }
+  // A request Node can't parse never reaches a handler: answer it, and audit it as a refusal (a reset idle socket isn't a request).
+  model.on("clientError", (error: NodeJS.ErrnoException, socket: Duplex) => {
+    if (error.code !== "ECONNRESET") log({ kind: "model", op: "unknown", id: ++ids, event: "deny", reason: "bad-request", status: 400 });
+    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    else socket.destroy();
+  });
+  model.requestTimeout = limits.request_seconds * 1000;
+  model.headersTimeout = Math.min(5000, limits.request_seconds * 1000);
+  model.on("connection", (socket) => { const timer = setTimeout(() => socket.destroy(), limits.request_seconds * 1000); socket.once("close", () => clearTimeout(timer)); });
+  // No CONNECT: a tunnel request's socket is closed.
+  model.on("connect", (_req, socket) => socket.destroy());
 
   /** Refuses new work, ends what's open (each logs its end), then writes the closing marker. */
   function seal(reason: string): Promise<void> {
     sealing ??= (async () => {
       for (const cancel of [...active.values()]) cancel();
       for (let i = 0; busy() && i < 100; i++) await new Promise((r) => setTimeout(r, 20));
-      write({ event: "sealed", reason, entries: seq + 1, audit_full: auditFull, unlogged, ...(options.record ? { audit_failed: auditFailed } : {}), unfinished: busy() });
-      for (const socket of sockets) socket.destroy(); // CONNECT sockets included, which closeAllConnections doesn't reach
-      await Promise.all([tunnel, model].map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+      write({ event: "sealed", reason, entries: seq + 1, audit_full: auditFull, unlogged, audit_failed: auditFailed, unfinished: busy() });
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => model.close(() => resolve()));
       clearTimeout(expiry);
       options.onSealed?.();
     })();
     return sealing;
   }
 
-  // Every socket either listener holds, so sealing can close them all.
+  // Every socket the listener holds, so sealing can close them all.
   const sockets = new Set<Socket>();
-  for (const server of [tunnel, model]) server.on("connection", (socket: Socket) => (sockets.add(socket), socket.once("close", () => sockets.delete(socket))));
+  model.on("connection", (socket: Socket) => (sockets.add(socket), socket.once("close", () => sockets.delete(socket))));
 
-  const listen = (server: http.Server, port: number) =>
-    new Promise<number>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(port, host, () => resolve((server.address() as AddressInfo).port));
-    });
-  // Service mode has no CONNECT listener.
-  const ports = { connect: options.service ? 0 : await listen(tunnel, config.connect.port), model: 0 };
-  try { ports.model = await listen(model, config.model.port); } catch (error) { tunnel.close(); throw error; }
+  const ports = {
+    model: await new Promise<number>((resolve, reject) => {
+      model.once("error", reject);
+      model.listen(config.model.port, host, () => resolve((model.address() as AddressInfo).port));
+    }),
+  };
   const expiry = setTimeout(() => void seal("expired"), Math.min(2 ** 31 - 1, Math.max(0, config.expires_at - now())));
-  write({ event: "start", ...(options.service?.context ?? {}), ports, expires_at: new Date(config.expires_at).toISOString(), limits });
+  write({ event: "start", ...options.service.context, ports, expires_at: new Date(config.expires_at).toISOString(), limits });
   return { ports, seal };
-}
-
-
-function open(host: string, port: number): Promise<Socket> {
-  return new Promise((resolve, reject) => {
-    const socket = connect({ host, port, timeout: 10_000 });
-    socket.once("connect", () => {
-      socket.setTimeout(0);
-      socket.removeAllListeners("error");
-      socket.removeAllListeners("timeout");
-      resolve(socket);
-    });
-    socket.once("timeout", () => socket.destroy(new Error("connect timeout")));
-    socket.once("error", reject);
-  });
-}
-
-// A ConfigMap mount is a symlink, and Node runs the file it points to.
-if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) {
-  const config = JSON.parse(readFileSync(process.argv[2] ?? "", "utf8")) as ProxyConfig;
-  const proxy = await startProxy(config, { onSealed: () => process.stdout.write("", () => process.exit(0)) });
-  process.once("SIGTERM", () => void proxy.seal("stopped"));
 }
