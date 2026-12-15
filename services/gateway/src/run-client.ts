@@ -1,5 +1,5 @@
-// The client side of a run's control plane (addendum v2 §5; S §2.2), shared by the Kubernetes runner (K/run.ts) and the local
-// signer (signer.ts): sign the run's Ed25519 JWT, admit it with a full PUT, renew it, reattach it, and close it.
+// The client side of a run's control plane (addendum v2 §5; S §2.2), used by the local signer (signer.ts): sign the run's
+// Ed25519 JWT, admit it with a full PUT, renew it, reattach it, and close it.
 //
 //   PUT    /control/v1/runs/:runId   {token,runKeySha256,deadline,delegations} → {runId,sessionId,leaseExpiresAt,policySha256,imageDigest}
 //   DELETE /control/v1/runs/:runId   → {receipt}; a repeat returns the same
@@ -16,12 +16,11 @@
 //   bounded number of times, never past a refusal or the caller's cancellation. The caller closes the run if it still throws.
 // - `renewLoop` is one timer per run every 240 s, answering `401 run_unknown` (a gateway that restarted) with a full PUT at once.
 //
-// The transport: TLS on a Unix socket or TCP, verified against a CA file for a fixed server name, bearer in `Authorization`.
-// Plain HTTP exists only for the Kubernetes runner's Unix-socket test shape (K/gateway.ts `unix:`); the signer never uses it.
+// The transport: TLS on the gateway's control Unix socket, verified against a CA file for a fixed server name, bearer in
+// `Authorization`.
 //
 // Where protection ends: this trusts the gateway's answers once its certificate verifies. The signing key is the caller's to
 // keep (runner-only file, signer-only file); whoever holds it can sign within the issuer's ceiling until it is rotated out.
-import * as http from "node:http";
 import * as https from "node:https";
 import { checkServerIdentity } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
@@ -66,13 +65,10 @@ export interface ControlAnswer {
 export type ControlClient = (method: "PUT" | "DELETE" | "GET", target: string, body?: unknown, signal?: AbortSignal) => Promise<ControlAnswer>;
 
 export interface ControlEndpoint {
-  /** A Unix socket path; or null to dial `host()` on `port` over TCP. */
-  socketPath: string | null;
-  /** The TCP host for each call (read every call, so a moved gateway is followed); null when there is none to dial. */
-  host?: () => string | null;
-  port?: number;
-  /** TLS verified for `serverName` against `ca`. null is plain HTTP: the Kubernetes runner's Unix-socket test shape only. */
-  tls: { ca: Buffer | string; serverName: string } | null;
+  /** The gateway's control Unix socket. */
+  socketPath: string;
+  /** TLS verified for `serverName` against `ca`. */
+  tls: { ca: Buffer | string; serverName: string };
   /** The issuer's control bearer. */
   bearer: string;
   /** Per call (default 30 s). */
@@ -83,7 +79,7 @@ export interface ControlEndpoint {
 
 const BEARER = /^[\x21-\x7e]{32,512}$/;
 
-/** A control client over TLS (or, for the runner's test shape, plain HTTP) to `endpoint`. Nothing is sent until it is called. */
+/** A control client over TLS to `endpoint`. Nothing is sent until it is called. */
 export function controlClient(endpoint: ControlEndpoint): ControlClient {
   if (!BEARER.test(endpoint.bearer)) throw new Error("the control bearer isn't one bearer (32-512 printable characters)");
   const timeoutMs = endpoint.timeoutMs ?? 30_000;
@@ -91,16 +87,11 @@ export function controlClient(endpoint: ControlEndpoint): ControlClient {
   const { tls } = endpoint;
   return (method, target, body, signal) =>
     new Promise((resolve, reject) => {
-      const host = endpoint.socketPath === null ? (endpoint.host?.() ?? null) : null;
-      if (endpoint.socketPath === null && !host) return reject(new Unanswered("no checked gateway Pod address to reach control at"));
       const data = body === undefined ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
       const headers: Record<string, string> = { authorization: `Bearer ${endpoint.bearer}`, accept: "application/json", ...(data ? { "content-type": "application/json", "content-length": String(data.length) } : {}) };
-      const where = endpoint.socketPath === null ? { host: host!, port: endpoint.port } : { socketPath: endpoint.socketPath };
-      const options = { method, path: target, headers, timeout: timeoutMs, agent: false as const, ...where, ...(signal ? { signal } : {}) };
-      // The certificate must be the gateway's for its fixed name, whatever address or socket was dialed.
-      const req = tls
-        ? https.request({ ...options, ca: tls.ca, servername: tls.serverName, checkServerIdentity: (_host, cert) => checkServerIdentity(tls.serverName, cert) })
-        : http.request(options);
+      const options = { method, path: target, headers, timeout: timeoutMs, agent: false as const, socketPath: endpoint.socketPath, ...(signal ? { signal } : {}) };
+      // The certificate must be the gateway's for its fixed name, whatever socket was dialed.
+      const req = https.request({ ...options, ca: tls.ca, servername: tls.serverName, checkServerIdentity: (_host, cert) => checkServerIdentity(tls.serverName, cert) });
       let answered = false;
       // No verified answer in time, before or after the head: unanswered (round 3 A3-2, N3-2).
       req.on("timeout", () => req.destroy(new Unanswered("the gateway's control endpoint didn't answer in time")));

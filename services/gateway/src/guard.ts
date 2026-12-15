@@ -1,5 +1,5 @@
 // The response guard (S §6.3), carried verbatim from
-// substrates/kubernetes/sandbox/proxy.ts at 6092e20: formComponent, the
+// the retired sandbox proxy (substrates/kubernetes/sandbox/proxy.ts at 6092e20): formComponent, the
 // guard's refusal type, scannable, the spelling and credential matchers,
 // reflects, headersReflect and guarded. The block between the two COPIED
 // markers is that code unchanged: do not "improve" the matcher. What is added

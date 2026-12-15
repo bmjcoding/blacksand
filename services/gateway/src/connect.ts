@@ -14,7 +14,7 @@
 // close, expiry or narrowing past the grant cuts the tunnel. `end` records byte counts and milliseconds only. This file stays the
 // per-run adapter (admission, charging, grants, records); standing egress (egress.ts) shares only names.ts, transport.ts and tunnel.ts.
 // Where its protection ends: the tunnel is opaque. No TLS interception, so the guard never sees its bytes; the grant names the
-// destination and NetworkPolicy enforces ports and peers. The resolved-address check is by address, any port, at connect time:
+// destination; what else the agent's host can reach is its VM's network to decide. The resolved-address check is by address, any port, at connect time:
 // a public grant is not compared (public rules already refuse every internal address, and vendor CDN addresses are shared), and
 // a name that changes its answers between this check and a destination's own later resolution is not caught.
 import type http from "node:http";

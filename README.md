@@ -56,20 +56,9 @@ cd blacksand
 fingerprints so you can compare them with the verification page. Blacksand doesn't apply
 configuration yet, so `verify` ends with `not verified` (exit 4).
 
-## Quick start
+## Running agents
 
-Blacksand supports pluggable sandbox environments. The first is Kubernetes on a single k3s
-node. Prepare the node with the [setup guide](substrates/kubernetes/README.md#setup), then run:
-
-```sh
-./blacksand k8s setup
-./blacksand k8s run --repo ~/code/project --prompt-file task.md \
-  --agent claude \
-  --route anthropic=https://api.anthropic.com@anthropic-key \
-  --tools-image blacksand.local/agent-tools@sha256:… \
-  --out runs/first-task
-```
-
-When the run ends, you get a patch with the agent's changes and the run record.
+Agents run in VMs on the Builder and reach the gateway through the local signer and `blacksand-run`: see
+[services/gateway/README.md](services/gateway/README.md#launching-a-run-blacksand-run).
 
 <sub>MIT licensed. To report a vulnerability, see [SECURITY.md](SECURITY.md).</sub>

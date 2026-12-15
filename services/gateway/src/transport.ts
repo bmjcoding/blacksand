@@ -18,7 +18,7 @@
 //   connections every poll so an interface change cuts both ends. Dial the checked number, keep the original name for TLS (SNI and
 //   certificate check) and Host. No agent pool, no proxy environment, no second lookup, no redirects (Node's client follows none).
 //
-// Where it stops: names and paths are checked here; ports, peers and which resolvers a Pod can reach are enforced by NetworkPolicy.
+// Where it stops: names and paths are checked here; ports, peers and which resolvers an agent's VM can reach are its network's.
 // A resolver that lies can still pick among public addresses. The poll interval bounds how long an address that became on-link
 // stays connected.
 import { Resolver } from "node:dns/promises";

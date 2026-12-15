@@ -5,10 +5,8 @@
 //    this repository's code goes in: a bundle that would include anything from
 //    node_modules is refused, so the build-only bundler adds no runtime code.
 // 2. `node --build-sea` copies the Node it runs as and embeds the bundle, with
-//    the two files sandboxFile reads from substrates/kubernetes/sandbox/ as
-//    assets (`sandbox/NAME`), by name: nothing else in that folder goes in.
-//    No snapshot or code cache; execArgvExtension "none", so NODE_OPTIONS
-//    can't load code into it.
+//    no assets, no snapshot and no code cache; execArgvExtension "none", so
+//    NODE_OPTIONS can't load code into it.
 // 3. On macOS, signs it ad hoc (codesign --sign -), which an arm64 Mac needs
 //    before it runs anything; a release signs with its own identity instead.
 // 4. Runs it from outside the repository: help answers, and verify refuses
@@ -30,7 +28,6 @@ import { parseArgs } from "node:util";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DIST = path.join(ROOT, "dist");
-const SANDBOX = path.join(ROOT, "substrates", "kubernetes", "sandbox");
 /** The Node every binary embeds: bumped on purpose, never whatever is installed. */
 const NODE_VERSION = "v26.13.0";
 /**
@@ -47,8 +44,6 @@ const NODE_VERSION = "v26.13.0";
 const NODE_SHA256: Readonly<Record<string, string>> = {
   "darwin-arm64": "533bd644c5ae0e0ea3a80e433aad16b817447ccba1e1eea701875eac80cb75d4",
 };
-/** What goes in from substrates/kubernetes/sandbox/: the files sandboxFile reads, and nothing else. */
-const ASSETS = ["fake-agent.ts", "steps.sh"];
 
 function fail(text: string): never {
   console.error(`build-sea: ${text}`);
@@ -74,16 +69,6 @@ if (digest !== pinned) fail(`${node} isn't the official Node ${NODE_VERSION} for
 const version = run(node, ["--version"]).trim();
 if (version !== NODE_VERSION) fail(`${node} is Node ${version}, not ${NODE_VERSION}`);
 
-// Paths relative to ROOT (where --build-sea runs): the blob records them as given, so absolute ones
-// would put this checkout's path in every binary, and make two checkouts' builds differ.
-const assets = Object.fromEntries(
-  ASSETS.map((name) => {
-    const file = path.join(SANDBOX, name);
-    if (!fs.lstatSync(file).isFile()) fail(`${file} isn't a regular file (a link, say): only the file itself goes in`);
-    return [`sandbox/${name}`, path.relative(ROOT, file)];
-  }),
-);
-
 const started = performance.now();
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(DIST);
@@ -94,7 +79,7 @@ const outside = Object.keys(bundled.metafile.inputs).filter((file) => file.inclu
 if (outside.length) fail(`the bundle would include code from node_modules: ${outside.join(", ")}`);
 
 const exe = path.join(DIST, "blacksand");
-const config = { main: path.relative(ROOT, bundle), mainFormat: "module", output: path.relative(ROOT, exe), disableExperimentalSEAWarning: true, useSnapshot: false, useCodeCache: false, execArgvExtension: "none", assets };
+const config = { main: path.relative(ROOT, bundle), mainFormat: "module", output: path.relative(ROOT, exe), disableExperimentalSEAWarning: true, useSnapshot: false, useCodeCache: false, execArgvExtension: "none" };
 fs.writeFileSync(path.join(DIST, "sea.json"), `${JSON.stringify(config, null, 2)}\n`);
 const sea = spawnSync(node, ["--build-sea", path.join(DIST, "sea.json")], { cwd: ROOT, encoding: "utf8" });
 if (sea.status !== 0) fail(`${node} can't build a single executable${/disabled/.test(sea.stderr) ? " (it was built without support: use the official build from nodejs.org)" : ""}:\n${sea.stderr}`);

@@ -1,7 +1,7 @@
 // Runs a test tier: node scripts/test.ts fast|deep|all [node --test options]
 //
 // Test files are *.test.ts beside the code (src/, cli/, scripts/, ci/) and *.test.mjs or
-// *.test.ts in a component's test/ folder (tooling/*/test/, substrates/*/test/, services/*/test/). A file named *.deep.test.* is deep;
+// *.test.ts in a component's test/ folder (tooling/*/test/, services/*/test/). A file named *.deep.test.* is deep;
 // every other one is fast.
 // - fast (npm test, the pre-push hook): under 10 s on a recent Mac. Nothing
 //   waits on wall time (inject a Clock from src/core/clock.ts, or use
@@ -36,7 +36,7 @@ function walk(dir: string): string[] {
 }
 
 /** The folders that hold components, each with its tests in test/. */
-const COMPONENT_AREAS = ["tooling", "substrates", "services"];
+const COMPONENT_AREAS = ["tooling", "services"];
 
 /**
  * A component's test/ folder, not its subfolders. tooling/blacksand-t3/test/stripped/
@@ -58,7 +58,7 @@ export function testFiles(tier: Tier): string[] {
   return all.filter((file) => tier === "all" || isDeep(file) === (tier === "deep")).sort();
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const [tier, ...options] = process.argv.slice(2);
   if (!TIERS.includes(tier as Tier)) {
     console.error(`usage: node scripts/test.ts ${TIERS.join("|")} [node --test options]`);

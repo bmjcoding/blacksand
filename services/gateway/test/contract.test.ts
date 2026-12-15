@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { ELSEWHERE, FIXTURE } from "./contract.ts";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-const TEST_DIRS = ["services/gateway/test", "substrates/kubernetes/test"];
+const TEST_DIRS = ["services/gateway/test"];
 
 test("every v6 contract case is claimed by exactly the tests that name it, or proved elsewhere", () => {
   const claimed = new Set<string>();

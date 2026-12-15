@@ -371,8 +371,8 @@ export function checkEvidence(route: Route, refresh: Refresh | null, qualified: 
 }
 
 /**
- * Every placeholder a launch profile may use. The substrate's adapters render their sandbox launch from the profile with these,
- * and the capture harness renders the same profile with its loopback values, so what is qualified is what is launched.
+ * Every placeholder a launch profile may use (profiles.ts). A launch renders the profile with these, and the capture harness
+ * renders the same profile with its loopback values, so what is qualified is what is launched.
  */
 export const PROFILE_VARS = [
   "BLACKSAND_RUN_KEY", // the run key
@@ -417,7 +417,7 @@ export function renderProfile(profile: LaunchProfile, vars: Readonly<Partial<Rec
 }
 
 /**
- * A canonical hash of a client launch profile: the env and files a substrate adapter renders, with secrets as `${NAME}`
+ * A canonical hash of a client launch profile: the env and files a launch renders, with secrets as `${NAME}`
  * placeholders. Throws if any of `secrets` appears in it, so a rendered secret is never hashed into a signed record.
  */
 export function profileSha256(profile: unknown, secrets: readonly string[] = []): string {
