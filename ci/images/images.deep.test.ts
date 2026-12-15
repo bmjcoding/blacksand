@@ -62,3 +62,39 @@ test("each image refuses a git under the jobs' floor, exactly where the jobs' ow
     }
   }
 });
+
+test("each image pins the same Node 26 release with SHA-256 digests and verifies ci-job's node", () => {
+  const upstreams = JSON.parse(fs.readFileSync(path.join(HERE, "..", "upstreams.json"), "utf8")) as {
+    upstreams: { name: string; pin?: { file?: string; regex?: string } }[];
+  };
+  const entry = upstreams.upstreams.find((u) => u.name === "node-ci-images");
+  assert.ok(entry?.pin?.regex, "node-ci-images entry in ci/upstreams.json");
+  const upstreamRe = new RegExp(entry.pin.regex, "m");
+  const linuxUpstream = upstreamRe.exec(fs.readFileSync(path.join(HERE, "linux.sh"), "utf8"))?.[1];
+  const macosUpstream = upstreamRe.exec(fs.readFileSync(path.join(HERE, "macos.sh"), "utf8"))?.[1];
+  assert.ok(linuxUpstream, "linux.sh matches ci/upstreams.json node-ci-images regex");
+  assert.equal(macosUpstream, linuxUpstream, "macos.sh matches ci/upstreams.json node-ci-images regex");
+
+  const linuxRoot = print("linux.sh");
+  const macosRoot = print("macos.sh");
+  const linuxNode = /^NODE=(v26\.\d+\.\d+)$/m.exec(linuxRoot)?.[1];
+  const macosNode = /^NODE=(v26\.\d+\.\d+)$/m.exec(macosRoot)?.[1];
+  assert.ok(linuxNode, "linux.sh prints NODE=v26.x.y");
+  assert.equal(macosNode, linuxNode, "macos.sh prints the same NODE=v26.x.y as linux.sh");
+  assert.equal(linuxNode, linuxUpstream, "printed NODE matches ci/upstreams.json node-ci-images regex");
+
+  assert.match(linuxRoot, /^NODE_SHA256_X64=[0-9a-f]{64}$/m, "linux.sh pins 64-hex NODE_SHA256_X64");
+  assert.match(linuxRoot, /^NODE_SHA256_ARM64=[0-9a-f]{64}$/m, "linux.sh pins 64-hex NODE_SHA256_ARM64");
+  assert.match(macosRoot, /^NODE_SHA256_ARM64=[0-9a-f]{64}$/m, "macos.sh pins 64-hex NODE_SHA256_ARM64");
+
+  assert.match(
+    linuxRoot,
+    /^\[ "\$\(runuser -u ci-job -- env -i PATH=\/usr\/local\/bin:\/usr\/bin:\/bin node --version\)" = "\$NODE" \] \|\| \{ echo "ci-job's node isn't \$NODE" >&2; exit 1; \}$/m,
+    "linux.sh verifies ci-job's node --version equals $NODE",
+  );
+  assert.match(
+    macosRoot,
+    /^\[ "\$\(sudo -u ci-job env -i PATH=\/usr\/local\/bin:\/usr\/bin:\/bin node --version\)" = "\$NODE" \] \|\| \{ echo "ci-job's node isn't \$NODE" >&2; exit 1; \}$/m,
+    "macos.sh verifies ci-job's node --version equals $NODE",
+  );
+});

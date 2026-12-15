@@ -22,9 +22,9 @@
 # Node, git and the AWS CLI are pinned below by SHA-256: Ubuntu's git (2.43) is under the jobs' floor.
 set -euo pipefail
 
-NODE=v24.22.2   # nodejs.org's SHASUMS256.txt for v24.22.2, read 2026-11-10
-NODE_SHA256_X64=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
-NODE_SHA256_ARM64=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
+NODE=v26.15.0   # nodejs.org's SHASUMS256.txt for v26.15.0 (2026-12-09), gpgv-verified 2026-12-14
+NODE_SHA256_X64=8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
+NODE_SHA256_ARM64=9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af
 AWSCLI=2.39.7   # awscli.amazonaws.com's versioned installers, hashed 2026-11-10
 AWSCLI_SHA256_X64=707a900fde102f486d92e79f979493c747f475b9e2b94f2a42687d5d95129fb7
 AWSCLI_SHA256_ARM64=d64bf764ce41165ba16fa48372d46ecef50583a4621226e89e6269af8031e1c0
@@ -88,6 +88,7 @@ git_floor() {
   [ "$have" -ge $((2 * 1000000 + 55 * 1000)) ] || { echo "${BASH_REMATCH[0]} is under the jobs' floor, 2.55.0" >&2; return 1; }
 }
 git_floor "$(runuser -u ci-job -- env -i PATH=/usr/local/bin:/usr/bin:/bin git --version)"
+[ "$(runuser -u ci-job -- env -i PATH=/usr/local/bin:/usr/bin:/bin node --version)" = "$NODE" ] || { echo "ci-job's node isn't $NODE" >&2; exit 1; }
 install -d -m 755 /usr/local/libexec/blacksand-ci
 install -m 755 /tmp/ci/guest/start.sh /tmp/ci/cloud/boot.sh /usr/local/libexec/blacksand-ci/
 cat > /etc/systemd/system/blacksand-ci.service <<'UNIT'

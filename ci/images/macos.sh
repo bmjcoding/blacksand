@@ -15,8 +15,8 @@
 # Node and git are pinned below by SHA-256: Apple's git (2.54) is under the jobs' floor.
 set -euo pipefail
 
-NODE=v24.22.2   # nodejs.org's SHASUMS256.txt for v24.22.2, read 2026-11-10
-NODE_SHA256_ARM64=1f5ac075be50bed4780ea3be19a007fda95ea4d527d28d76d0b91de47d915115
+NODE=v26.15.0   # nodejs.org's SHASUMS256.txt for v26.15.0 (2026-12-09), gpgv-verified 2026-12-14
+NODE_SHA256_ARM64=301ba5407ac685098145d542eebcba79937595064d4b65a57a94321821c2cf1f
 GIT=2.56.0      # kernel.org's sha256sums.asc, released 2026-09-28; the jobs need 2.55.0 or later
 GIT_SHA256=26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3
 MIN_AGE=86400
@@ -64,6 +64,7 @@ git_floor() {
   [ "$have" -ge $((2 * 1000000 + 55 * 1000)) ] || { echo "${BASH_REMATCH[0]} is under the jobs' floor, 2.55.0" >&2; return 1; }
 }
 git_floor "$(sudo -u ci-job env -i PATH=/usr/local/bin:/usr/bin:/bin git --version)"
+[ "$(sudo -u ci-job env -i PATH=/usr/local/bin:/usr/bin:/bin node --version)" = "$NODE" ] || { echo "ci-job's node isn't $NODE" >&2; exit 1; }
 install -d -m 755 /usr/local/libexec/blacksand-ci
 install -m 755 /tmp/ci/start.sh /tmp/ci/boot.sh /usr/local/libexec/blacksand-ci/
 cat > /Library/LaunchDaemons/dev.blacksand.ci.plist <<'PLIST'
