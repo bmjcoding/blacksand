@@ -12,7 +12,7 @@ import type { Principal } from "../src/policy.ts";
 import { TokenVerifier } from "../src/tokens.ts";
 
 const NOW = 1_800_000_000;
-const grants: RunGrants = { allowedTools: [], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false };
+const grants: RunGrants = { allowedTools: [], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false, repos: {} };
 const authority = createEd25519Authority({ issuer: "lab", audience: "lab.gateway" });
 const keys = parseJwks(authority.jwks());
 const opts = { issuer: "lab", audience: "lab.gateway", prefix: "lab-", nowSeconds: NOW };
@@ -72,6 +72,16 @@ test("unknown claims, crit, future nbf and bad grants are refused", () => {
   assert.throws(() => verifyRunJwt(forge({ alg: "EdDSA", kid: "k1" }, { ...base, grants: { ...grants, allowedModels: [1] } }, pem), localKeys, opts), /jwt_invalid_grants/);
   assert.throws(() => verifyRunJwt(forge({ alg: "EdDSA", kid: "k1" }, { ...base, grants: { ...grants, wildcard: true } }, pem), localKeys, opts), /jwt_invalid_grants/);
   assert.throws(() => verifyRunJwt(forge({ alg: "EdDSA", kid: "k1" }, { ...base, sub: "a b" }, pem), localKeys, opts), /jwt_missing_claims/);
+  // Addendum §4 Git: `repos` is required, an object of repository keys to read or write; `gitCalls` is a known limit.
+  const { repos: _repos, ...noRepos } = grants;
+  assert.throws(() => verifyRunJwt(forge({ alg: "EdDSA", kid: "k1" }, { ...base, grants: noRepos }, pem), localKeys, opts), /jwt_invalid_grants/);
+  for (const repos of [[], { "gh/team/demo": "admin" }, { "gh/team/demo": true }, { "team/demo": "read" }, { "gh/team/../x": "read" }, { "gh/team/demo.git": "read" }, { "GH/team/demo": "read" }, null]) {
+    assert.throws(() => verifyRunJwt(forge({ alg: "EdDSA", kid: "k1" }, { ...base, grants: { ...grants, repos } }, pem), localKeys, opts), /jwt_invalid_grants/, JSON.stringify(repos));
+  }
+  const withRepos = verifyRunJwt(forge({ alg: "EdDSA", kid: "k1" }, { ...base, grants: { ...grants, repos: { "gh/team/demo": "write", "gh/team/docs": "read" } }, limits: { gitCalls: 2 } }, pem), localKeys, opts);
+  assert.deepEqual(withRepos.grants.repos, { "gh/team/demo": "write", "gh/team/docs": "read" });
+  assert.deepEqual(withRepos.limits, { gitCalls: 2 });
+  assert.throws(() => verifyRunJwt(forge({ alg: "EdDSA", kid: "k1" }, { ...base, limits: { gitCalls: 0 } }, pem), localKeys, opts), /jwt_invalid_limits/);
   assert.throws(() => verifyRunJwt(forge({ alg: "none", kid: "k1" }, base, pem), localKeys, opts), /unsupported_jwt_alg/);
 });
 

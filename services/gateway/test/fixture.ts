@@ -69,7 +69,7 @@ export async function openRegistry(dir: string, policy: GatewayPolicy, now: () =
   return { runs, records, journal, close: () => (runs.stop(), records.close()) };
 }
 
-export const GRANTS: RunGrants = { allowedTools: ["read_document"], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false };
+export const GRANTS: RunGrants = { allowedTools: ["read_document"], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false, repos: {} };
 
 /** A run ready to PUT: its ID, session, key and a signed token. */
 export function runFor(auth: Ed25519Authority, nowSeconds: number, o: { deadline?: number; session?: string; grants?: RunGrants; random?: string } = {}) {

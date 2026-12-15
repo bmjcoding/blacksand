@@ -18,6 +18,8 @@ import { GRANTS, IMAGE, POLICY_SHA, openRegistry, runFor, signer, stateDir, test
 const T0 = 1_800_000_000;
 const refusal = (code: string) => (e: unknown) => e instanceof Refusal && e.code === code;
 const bearer = (value: string) => ({ authorization: [`Bearer ${value}`] });
+/** The example policy's one data path, which every test issuer here names. */
+const PATH = "cluster-gw";
 
 test("two issuers with equal local IDs are two runs; carriers resolve only their own", async () => {
   let now = T0 * 1000;
@@ -30,26 +32,26 @@ test("two issuers with equal local IDs are two runs; carriers resolve only their
   const aToken = a.token();
   await g.runs.admit("lab", a.runId, a.body(aToken));
   await g.runs.admit("ops", b.runId, b.body());
-  assert.equal((await g.runs.authenticate(bearer(a.runKey), false)).iss, "lab");
-  assert.equal((await g.runs.authenticate(bearer(b.runKey), false)).iss, "ops");
-  // An issuer cannot admit under another's prefix.
-  await assert.rejects(g.runs.admit("lab", b.runId, b.body()), refusal("invalid_id"));
+  assert.equal((await g.runs.authenticate(bearer(a.runKey), false, PATH)).iss, "lab");
+  assert.equal((await g.runs.authenticate(bearer(b.runKey), false, PATH)).iss, "ops");
+  // An issuer cannot admit under another's prefix (addendum §2: the prefix is checked before the deadline grammar).
+  await assert.rejects(g.runs.admit("lab", b.runId, b.body()), refusal("policy_denied"));
   // The JWT carrier must be the latest admitted token exactly.
-  assert.equal((await g.runs.authenticate(bearer(aToken), false)).runId, a.runId);
+  assert.equal((await g.runs.authenticate(bearer(aToken), false, PATH)).runId, a.runId);
   now += 1000;
-  await assert.rejects(g.runs.authenticate(bearer(a.token({ nowSeconds: T0 + 1 })), false), refusal("run_unknown"));
+  await assert.rejects(g.runs.authenticate(bearer(a.token({ nowSeconds: T0 + 1 })), false, PATH), refusal("run_unknown"));
   // Exactly one carrier: mixed, duplicate or x-api-key where not allowed.
   // R2-F4 (k3s run 2): Grok Build repeats its key in `x-api-key` beside the Bearer. Byte-equal, it is the same carrier, on any
   // route; any other value beside a Bearer (another run's key, a case or whitespace change, two values) stays mixed.
   for (const allow of [false, true]) {
-    assert.equal((await g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`], "x-api-key": [a.runKey] }, allow)).runId, a.runId, "R2-F4 repeated carrier");
+    assert.equal((await g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`], "x-api-key": [a.runKey] }, allow, PATH)).runId, a.runId, "R2-F4 repeated carrier");
     for (const other of [[b.runKey], [a.runKey.toUpperCase()], [` ${a.runKey}`], [a.runKey, a.runKey]]) {
-      await assert.rejects(g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`], "x-api-key": other }, allow), refusal("unauthorized"), `R2-F4 mixed ${allow}`);
+      await assert.rejects(g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`], "x-api-key": other }, allow, PATH), refusal("unauthorized"), `R2-F4 mixed ${allow}`);
     }
   }
-  await assert.rejects(g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`, `Bearer ${a.runKey}`] }, false), refusal("unauthorized"));
-  await assert.rejects(g.runs.authenticate({ "x-api-key": [a.runKey] }, false), refusal("unauthorized"));
-  assert.equal((await g.runs.authenticate({ "x-api-key": [a.runKey] }, true)).runId, a.runId);
+  await assert.rejects(g.runs.authenticate({ authorization: [`Bearer ${a.runKey}`, `Bearer ${a.runKey}`] }, false, PATH), refusal("unauthorized"));
+  await assert.rejects(g.runs.authenticate({ "x-api-key": [a.runKey] }, false, PATH), refusal("unauthorized"));
+  assert.equal((await g.runs.authenticate({ "x-api-key": [a.runKey] }, true, PATH)).runId, a.runId);
   g.close();
 });
 
@@ -92,14 +94,14 @@ test("kill cuts work and refuses both carriers; a session kill needs an admin re
   run.track({ abort: (reason) => (cut = reason), allowed: () => true });
   assert.ok(g.runs.killSession("lab", r.sessionId, "issuer", "operator"));
   assert.equal(cut!.code, "run_killed");
-  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("run_unknown"));
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false, PATH), refusal("run_unknown"));
   await assert.rejects(g.runs.admit("lab", r.runId, r.body(token)), refusal("run_killed"));
   g.runs.restoreSession("lab", r.sessionId);
   await g.runs.admit("lab", r.runId, r.body(token));
-  assert.equal((await g.runs.authenticate(bearer(r.runKey), false)).runId, r.runId);
+  assert.equal((await g.runs.authenticate(bearer(r.runKey), false, PATH)).runId, r.runId);
   // A run kill is permanent.
   assert.ok(g.runs.killRun("lab", r.runId, "issuer", "operator"));
-  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("run_killed"));
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false, PATH), refusal("run_killed"));
   await assert.rejects(g.runs.admit("lab", r.runId, r.body(token)), refusal("run_killed"));
   g.close();
 });
@@ -123,7 +125,7 @@ test("DELETE freezes one receipt; a repeat returns it; the ID never comes back",
   assert.ok(page.lines.every((l) => JSON.parse(l).run === r.runId));
   assert.deepEqual(page.lines.map((l) => `${JSON.parse(l).kind}/${JSON.parse(l).event}`), ["control/admit", "control/budget", "control/budget", "call/accept", "call/end", "control/closing", "control/end"]);
   await assert.rejects(g.runs.admit("lab", r.runId, r.body()), refusal("run_conflict"));
-  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("run_unknown"));
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false, PATH), refusal("run_unknown"));
   // DELETE overtaking the first PUT closes the ID for good.
   const early = runFor(lab, T0);
   const empty = await g.runs.close("lab", early.runId, "delete");
@@ -150,12 +152,12 @@ test("a restart rebuilds bindings and spend, gives no authority until a full PUT
 
   now += 5_000;
   const h = await openRegistry(dir, policy, () => now);
-  await assert.rejects(h.runs.authenticate(bearer(r.runKey), false), refusal("run_unknown"));
+  await assert.rejects(h.runs.authenticate(bearer(r.runKey), false, PATH), refusal("run_unknown"));
   await h.runs.admit("lab", r.runId, r.body(token)); // the same full PUT reattaches
   const back = h.runs.find("lab", r.runId)!;
   assert.equal(back.spent.calls, 8, "unused block tails count as spent");
   assert.equal(back.outputTokens, 100, "an orphaned attempt keeps its whole reservation");
-  assert.equal((await h.runs.authenticate(bearer(r.runKey), false)).runId, r.runId);
+  assert.equal((await h.runs.authenticate(bearer(r.runKey), false, PATH)).runId, r.runId);
   await assert.rejects(h.runs.admit("lab", r.runId, { ...r.body(token), runKeySha256: sha256("x") }), refusal("run_conflict"));
   h.close();
 
@@ -176,6 +178,56 @@ test("a duplicate live run key is refused; budgets saturate and never allocate p
   assert.equal(g.runs.charge(run, "usageCalls"), false);
   assert.equal(run.allocated.usageCalls, 3);
   assert.throws(() => g.runs.accept(run, "call", { operation: "messages" }, { inputBytes: run.effective!.limits.inputBytes + 1, outputTokens: 1, model: true }), refusal("budget_exhausted"));
+  g.close();
+});
+
+// Addendum §4 Git grant shape: repositories intersect catalogue ∩ ceiling ∩ claim at the lowest access (absent < read < write),
+// a renewal may only narrow them, and gitCalls is charged in durable blocks that a restart counts as spent.
+test("grant shape: repos intersect at the lowest access, renewals only narrow, gitCalls charged durably", async () => {
+  let now = T0 * 1000;
+  const lab = signer("lab");
+  const policy = testPolicy({ lab }, (p) => (p.principals.lab.limits.gitCalls = 3));
+  // The loader refuses repositories until Git is configured; here the catalogue and ceiling are set directly.
+  Object.assign(policy, { repositories: new Set(["gh/team/demo", "gh/team/docs", "gh/team/site"]) });
+  policy.principals.get("lab")!.grants.repos = { "gh/team/demo": "write", "gh/team/docs": "read", "gh/team/other": "write" };
+  const dir = stateDir();
+  const g = await openRegistry(dir, policy, () => now);
+  const r = runFor(lab, T0, { grants: { ...GRANTS, repos: { "gh/team/demo": "write", "gh/team/docs": "write", "gh/team/site": "read", "gh/team/other": "read" } } });
+  await g.runs.admit("lab", r.runId, r.body());
+  const run = g.runs.find("lab", r.runId)!;
+  // docs: claim write, ceiling read → read. site: no ceiling → absent. other: not catalogued → absent.
+  assert.deepEqual(run.effective!.grants.repos, { "gh/team/demo": "write", "gh/team/docs": "read" });
+  assert.equal(run.effective!.limits.gitCalls, 3);
+  // Widening read → write, or adding a repository, is refused; narrowing write → read is accepted.
+  now += 1000;
+  const narrowed = { ...GRANTS, repos: { "gh/team/demo": "read" as const } };
+  await g.runs.admit("lab", r.runId, r.body(r.token({ nowSeconds: T0 + 1, grants: narrowed })));
+  assert.deepEqual(run.effective!.grants.repos, { "gh/team/demo": "read" });
+  now += 1000;
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body(r.token({ nowSeconds: T0 + 2, grants: { ...GRANTS, repos: { "gh/team/demo": "write" } } }))), refusal("run_conflict"));
+  await assert.rejects(g.runs.admit("lab", r.runId, r.body(r.token({ nowSeconds: T0 + 2, grants: { ...GRANTS, repos: { "gh/team/demo": "read", "gh/team/docs": "read" } } }))), refusal("run_conflict"));
+  // gitCalls charges calls with it and saturates at the limit.
+  for (let i = 0; i < 3; i++) assert.ok(g.runs.charge(run, "gitCalls"));
+  assert.equal(g.runs.charge(run, "gitCalls"), false);
+  assert.deepEqual([run.spent.gitCalls, run.spent.calls, run.allocated.gitCalls], [3, 3, 3]);
+  g.close();
+  // A restart replays the gitCalls allocation as spent.
+  const h = await openRegistry(dir, policy, () => now);
+  assert.equal(h.runs.find("lab", r.runId)!.spent.gitCalls, 3);
+  h.close();
+});
+
+// A lower JWT gitCalls limit applies; a higher one is capped at the ceiling.
+test("grant shape: a token's gitCalls limit lowers the ceiling, never raises it", async () => {
+  const now = T0 * 1000;
+  const lab = signer("lab");
+  const g = await openRegistry(stateDir(), testPolicy({ lab }, (p) => (p.principals.lab.limits.gitCalls = 5)), () => now);
+  for (const [asked, effective] of [[2, 2], [9, 5]] as const) {
+    const r = runFor(lab, T0);
+    const token = lab.sign({ runId: r.runId, sessionId: r.sessionId, deadline: r.deadline, subject: "agent", grants: GRANTS, limits: { gitCalls: asked }, nowSeconds: T0 });
+    await g.runs.admit("lab", r.runId, r.body(token));
+    assert.equal(g.runs.find("lab", r.runId)!.effective!.limits.gitCalls, effective);
+  }
   g.close();
 });
 
@@ -217,7 +269,7 @@ test("a clock stepped back behind the last record stops admission and carriers",
   await g.runs.admit("lab", r.runId, r.body());
   now -= 60_000;
   assert.equal(g.runs.clockBehind(), true);
-  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false), refusal("state_unavailable"));
+  await assert.rejects(g.runs.authenticate(bearer(r.runKey), false, PATH), refusal("state_unavailable"));
   const other = runFor(lab, T0 - 60);
   await assert.rejects(g.runs.admit("lab", other.runId, other.body()), (e: unknown) => e instanceof Refusal || e instanceof RecordsUnavailable);
   g.close();

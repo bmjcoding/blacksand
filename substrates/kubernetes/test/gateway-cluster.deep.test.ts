@@ -9,6 +9,7 @@
 //     (a gateway installed with `bs k8s gateway-install`, its lab policy granting the fake agent's operation)
 //   BLACKSAND_K8S_STUB_MODEL=…    optional: the model the policy's vendor stub answers
 //   BLACKSAND_K8S_ALLOWED=example.com:443   optional: a public host the policy and the run allow
+//   BLACKSAND_K8S_DENIED=example.org:443    optional: a public host neither grants (the denied CONNECT)
 //   BLACKSAND_K8S_CSI=1           optional: the state volume's class is CSI, so ReadWriteOncePod is enforced by
 //     the cluster itself (EKS); without it (k3s local-path) the StatefulSet's one Pod identity is the fence tested
 //   BLACKSAND_K8S_ADMIN_BEARER_FILE=…   optional: the owner's admin bearer, to check admin answers only through a
@@ -43,6 +44,7 @@ const skip = process.env.BLACKSAND_KUBECTL && typeof settings !== "string" && op
 const { gateway: gw, release } = typeof settings === "string" ? ({} as { gateway: GatewaySettings; release: Release }) : settings;
 const stubModel = process.env.BLACKSAND_K8S_STUB_MODEL ?? "claude-opus-5-5";
 const allowed = process.env.BLACKSAND_K8S_ALLOWED ?? "example.com:443";
+const denied = process.env.BLACKSAND_K8S_DENIED ?? "example.org:443"; // a public name the policy and the run don't grant
 const csi = process.env.BLACKSAND_K8S_CSI === "1";
 const evidence = process.env.BLACKSAND_K8S_EVIDENCE ?? fs.mkdtempSync(path.join(os.tmpdir(), "substrate-k8s-gateway-"));
 const PROBE_NS = "blacksand-gatewaytest";
@@ -90,8 +92,9 @@ function spec(out: string, change: Partial<RunSpec> = {}): RunSpec {
     timeoutSeconds: 120,
     key: null,
     out: path.join(evidence, out),
-    // A private address by IP (cluster DNS) as the denied CONNECT: private bypass refused; the gateway's control port directly.
-    fake: { allowed, denied: `${dnsIp}:53`, direct: [`${gatewayIp}:${gw.ports.control}`, `${dnsIp}:53`, "1.1.1.1:443"] },
+    // An ungranted DNS name as the denied CONNECT (403); an IP literal (the first direct target, cluster DNS) is malformed at
+    // CONNECT (400); private bypass refused; the gateway's control port directly.
+    fake: { allowed, denied, direct: [`${dnsIp}:53`, `${gatewayIp}:${gw.ports.control}`, "1.1.1.1:443"] },
     ...change,
   };
 }
@@ -121,7 +124,8 @@ test("two concurrent jobs complete through one gateway, each with only its own r
     const seen = report(out);
     assert.equal(seen.ok, true, JSON.stringify(seen));
     assert.equal(seen.allowed.https, 200, "TLS to the gateway, then TLS to the destination inside the tunnel");
-    assert.equal(seen.denied.connect, 403, "a private address not granted is refused at CONNECT");
+    assert.deepEqual([seen.denied.connect, seen.denied.refusal], [403, "policy_denied"], "R1-7 E4 an ungranted DNS name is refused at CONNECT");
+    assert.deepEqual([seen.literal.connect, seen.literal.refusal], [400, "invalid_request"], "R1-7 E4 CONNECT to an IP literal is malformed: 400, never dialled");
     assert.equal(seen.dns.blocked, true);
     for (const d of seen.direct) assert.equal(d.blocked, true, `direct ${d.target}`);
   }

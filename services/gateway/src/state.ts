@@ -22,7 +22,7 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 
 import { type FsOps, message, realFs, syncDir, writeAtomic, writeFully } from "./atomic.ts";
-import { Journal, type JournalEntry, readJournal, serializeJournal } from "./journal.ts";
+import { Journal, type IssuerRow, type JournalEntry, readJournal, serializeJournal } from "./journal.ts";
 import { parseStrictJson } from "./json.ts";
 import { ANCHOR_FILE, Records, ZERO_HASH, formatLine, inspectRecords, segmentName } from "./records.ts";
 
@@ -247,7 +247,7 @@ export function migrateLegacyKills(legacyFile: string, mapping: { prefix: string
     added.push({ op: "kill-run", iss, id, actor: "owner", at: kill.at, reason: "operator", ...(kill.sessionId === null ? {} : { sessionId: kill.sessionId }) });
   }
   const existing = readJournal(journalFile, fsOps);
-  const key = (e: JournalEntry) => JSON.stringify([e.op, e.iss, e.id]);
+  const key = (e: JournalEntry | IssuerRow) => JSON.stringify([e.op, e.iss, e.op === "issuer-state" ? "" : e.id]);
   const present = new Set(existing.map(key));
   const fresh = added.filter((e) => !present.has(key(e)));
   writeAtomic(journalFile, serializeJournal([...existing, ...fresh]), { fs: fsOps });

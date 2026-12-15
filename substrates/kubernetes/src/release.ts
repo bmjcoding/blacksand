@@ -28,7 +28,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { parseStrictJson } from "../../../services/gateway/src/json.ts";
-import { hookTokenEnv, policyFromBytes, type GatewayPolicy, type Route } from "../../../services/gateway/src/policy.ts";
+import { hookTokenEnv, policyFromBytes, type GatewayPolicy, type Plane, type Route } from "../../../services/gateway/src/policy.ts";
 import { OWNER_READ_PROFILE, checkEvidence, profileSha256 } from "../../../services/gateway/src/qualify.ts";
 import { verifyHead } from "../../../src/trust/check.ts";
 import { catBatch, localGit, out, type Git } from "../../../src/trust/git.ts";
@@ -158,15 +158,21 @@ export const OWNER_READ_PROFILE_SHA256 = profileSha256(OWNER_READ_PROFILE);
 const ownerRead = (route: Route) => route.path === null && route.shape.kind === "usage";
 
 /**
- * The Pod's listeners as the policy binds them. Data and CONNECT (the sandboxes) and control (the runner) are reached at the
- * Pod's address, so each must be TLS on 0.0.0.0; admin is whatever the policy allows it (loopback or a socket), never exposed.
+ * The Pod's listeners as the policy binds them (addendum §2 "Cluster keeps cluster-gw"): exactly one multi-plane listener serving
+ * data, CONNECT (the sandboxes) and control (the runner) on separate ports, reached at the Pod's address, so TLS on 0.0.0.0. Admin
+ * is a separate loopback (or socket) listener, never exposed. Any other shape is a problem, never a guess.
  */
-function podPorts(l: GatewayPolicy["listeners"], problems: string[]): GatewayPorts | null {
+function podPorts(policy: GatewayPolicy, problems: string[]): GatewayPorts | null {
+  const floor = [...policy.listeners.values()].filter((l) => ["data", "connect", "control"].every((p) => l.planes.includes(p as Plane)));
+  if (floor.length !== 1) {
+    problems.push("the policy needs exactly one listener serving data, connect and control (the cluster floor)");
+    return null;
+  }
   const ports: Partial<GatewayPorts> = {};
-  for (const name of ["data", "connect", "control"] as const) {
-    const x = l[name];
-    if ("port" in x && x.host === "0.0.0.0" && x.tls) ports[name] = x.port;
-    else problems.push(`the policy's ${name} listener isn't TLS on 0.0.0.0, the Pod address its callers reach`);
+  for (const bind of floor[0]!.binds) {
+    if (bind.plane !== "data" && bind.plane !== "connect" && bind.plane !== "control") continue;
+    if ("port" in bind.at && bind.at.host === "0.0.0.0" && bind.tls) ports[bind.plane] = bind.at.port;
+    else problems.push(`the policy's ${bind.plane} plane isn't TLS on 0.0.0.0, the Pod address its callers reach`);
   }
   return ports.data !== undefined && ports.connect !== undefined && ports.control !== undefined ? { data: ports.data, connect: ports.connect, control: ports.control } : null;
 }
@@ -213,7 +219,7 @@ export function installProblems(release: Release, i: InstallInputs): { problems:
     const route = policy.routes.get(id);
     if (!route || route.route !== "on" || ownerRead(route)) problems.push(`the release maps ${id}, which isn't an on operation a run launches in the policy`);
   }
-  const ports = podPorts(policy.listeners, problems);
+  const ports = podPorts(policy, problems);
   for (const endpoint of policy.intranet.values()) if (endpoint.caFile !== null) problems.push(`intranet endpoint ${endpoint.name} names a CA file, which this installer doesn't mount`);
   return { problems, policy, ports };
 }

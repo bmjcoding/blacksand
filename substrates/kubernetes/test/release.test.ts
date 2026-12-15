@@ -139,7 +139,7 @@ test("install inputs are the release's: policy bytes, CA, a policy that loads, e
 // pinned bytes with a duplicate key pass the install check.
 test("the installer and the gateway load the same bytes the same way: a duplicate key, pinned exactly, is refused by both", () => {
   const policy = onPolicy();
-  const twice = Buffer.from(policy.toString().replace('"version":2', '"version":2,"version":2'));
+  const twice = Buffer.from(policy.toString().replace('"version":3', '"version":3,"version":3'));
   assert.notEqual(twice.toString(), policy.toString());
   const r = installProblems(releaseFor(twice), inputs(twice));
   assert.match(r.problems.join("; "), /policy isn't the release's.*strict JSON.*repeats the key "version"/, r.problems.join("; "));
@@ -153,13 +153,16 @@ test("the installer and the gateway load the same bytes the same way: a duplicat
 // whose control listened on another port was installed and declared ready. The ports are now the policy's, and each of data,
 // CONNECT and control must be TLS on every Pod address. Breaks if a listener the Pod's callers can't reach installs.
 test("the Pod's ports are the policy's listeners: data, CONNECT and control each TLS on 0.0.0.0", () => {
-  const moved = onPolicy((p) => (p.listeners.control.port = 9445));
+  const moved = onPolicy((p) => (p.listeners["cluster-gw"].ports.control = 9445));
   assert.deepEqual(installProblems(releaseFor(moved), inputs(moved)).ports, { data: 8080, connect: 3128, control: 9445 });
   const cases: [(p: Record<string, any>) => void, RegExp][] = [
-    [(p) => (p.listeners.control = { host: "127.0.0.1", port: 9443, tls: true }), /control listener isn't TLS on 0\.0\.0\.0/],
-    [(p) => (p.listeners.control = { socket: "/run/blacksand/control.sock", group: "blacksand" }), /control listener isn't TLS on 0\.0\.0\.0/],
-    [(p) => (p.listeners.data = { host: "10.0.0.1", port: 8080, tls: true }), /data listener isn't TLS on 0\.0\.0\.0/],
-    [(p) => (p.listeners.connect = { host: "127.0.0.1", port: 3128, tls: false }), /connect listener isn't TLS on 0\.0\.0\.0/],
+    [(p) => (p.listeners["cluster-gw"].host = "127.0.0.1"), /data plane isn't TLS on 0\.0\.0\.0/],
+    [(p) => (p.listeners["cluster-gw"].host = "10.0.0.1"), /control plane isn't TLS on 0\.0\.0\.0/],
+    // Addendum §2: the cluster keeps one multi-plane floor listener; a control split off into its own listener is not the floor.
+    [(p) => {
+      p.listeners["cluster-gw"] = { planes: ["data", "connect"], ports: { data: 8080, connect: 3128 }, host: "0.0.0.0", tls: true };
+      p.listeners["cluster-control"] = { planes: ["control"], for: "cluster-gw", host: "0.0.0.0", port: 9443, tls: true };
+    }, /exactly one listener serving data, connect and control/],
   ];
   for (const [change, problem] of cases) {
     const policy = onPolicy(change);

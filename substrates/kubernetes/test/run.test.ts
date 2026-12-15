@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 
 import { profileSha256 } from "../../../services/gateway/src/qualify.ts";
+import { Unanswered } from "../../../services/gateway/src/run-client.ts";
 import { AGENTS, launchProfile } from "../src/agents.ts";
 import { DEADLINE, LABEL, NS, runNames, sandboxObjects } from "../src/manifests.ts";
 import { FLOOR } from "../src/node.ts";
@@ -119,7 +120,7 @@ test("a run is admitted, runs, is closed, and its verified receipt and lines are
   assert.deepEqual(record.egress.tunnels, [{ host: "example.com", port: 443, result: "ok" }]);
   assert.deepEqual(record.egress.denied, { policy_denied: 1 });
   // The grant it asked for.
-  assert.deepEqual(record.policy.grants, { allowedTools: [], allowedModels: ["claude-opus-5-5"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [{ host: "example.com", port: 443, private: false }], intranet: [], creditFallback: false });
+  assert.deepEqual(record.policy.grants, { allowedTools: [], allowedModels: ["claude-opus-5-5"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [{ host: "example.com", port: 443, private: false }], intranet: [], creditFallback: false, repos: {} });
   // Exactly its three objects, the controller's Pod among them, each by the UID it was found with; never the gateway's.
   assert.deepEqual(deleted(cluster.calls).map(([p]) => p).sort(), [
     "/api/v1/namespaces/blacksand-runs/configmaps/sabcdef012345",
@@ -821,4 +822,37 @@ test("R2-F1 a short run whose gateway Pod was replaced before the close (no rene
   assert.ok((record.gateway.rows ?? 0) > 0, "the receipt came back from the replacement");
   assert.equal(record.run.complete, false, JSON.stringify(record.gateway.problems));
   assert.deepEqual(record.gateway.problems, ["the gateway Pod was replaced during the run (gateway-pod-uid → replacement-pod-uid): its receipt comes from the replacement"]);
+});
+
+// R1-12 A3: the runner called put() once before its loop, so a first PUT the gateway read but never answered aborted the launch.
+// Breaks if the first admission isn't retried through the same session (same bytes), or if retries that end leave the run open.
+test("R1-12 A3 an unanswered first PUT is sent again byte for byte and the run goes on; retries that end still close the run", async () => {
+  for (const unanswered of [1, Infinity]) {
+    const { cluster, deps, spec, gateway } = await setup();
+    let puts = 0;
+    deps.control = (settings, address) => {
+      const real = controlClient(settings, address);
+      // Astra's stand-in: the gateway reads the PUT, and the caller gets no answer.
+      return async (method, target, body, signal) => {
+        const answer = await real(method, target, body, signal);
+        if (method === "PUT" && ++puts <= unanswered) throw new Unanswered("socket hang up");
+        return answer;
+      };
+    };
+    const record = v2(await runOnce(spec, deps));
+    const sent = gateway.calls.filter((c) => c.method === "PUT");
+    if (unanswered === 1) {
+      assert.equal(record.run.complete, true, `${record.run.error} ${record.gateway.problems.join("; ")}`);
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1]?.body?.token, sent[0]?.body?.token, "the same token while it is valid");
+      assert.deepEqual(methods(gateway), ["PUT", "PUT", "DELETE", "GET"]);
+    } else {
+      assert.equal(record.run.complete, false);
+      assert.match(record.run.error ?? "", /socket hang up/);
+      assert.equal(sent.length, 3, "bounded: three attempts in all");
+      assert.ok(sent.every((c) => c.body?.token === sent[0]?.body?.token));
+      assert.equal(methods(gateway).at(3), "DELETE", "closed all the same");
+      assert.ok(!cluster.calls.some((c) => c.stdin.includes('"kind":"Sandbox"')), "no sandbox");
+    }
+  }
 });

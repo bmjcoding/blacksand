@@ -21,6 +21,14 @@
       "types": "./dist/ed25519-jwt.d.ts",
       "default": "./dist/ed25519-jwt.js"
     },
+    "./run-client": {
+      "types": "./dist/run-client.d.ts",
+      "default": "./dist/run-client.js"
+    },
+    "./manifest": {
+      "types": "./dist/manifest.d.ts",
+      "default": "./dist/manifest.js"
+    },
     "./policy.example.json": "./policy.example.json"
   },
   "files": [

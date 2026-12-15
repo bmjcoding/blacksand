@@ -1,6 +1,6 @@
 // The local refusal catalogue (S §10) on real sockets: every code the gateway answers itself, each produced by a request on a real
 // listener, with its HTTP status and its `x-blacksand-refusal` header, and no denied request reaching the vendor. Also an 8 KiB run
-// token as the data-plane carrier, an upload that stops or is cut mid-body, and the Serve admin socket's login check. The last
+// token as the data-plane carrier, an upload that stops or is cut mid-body, and the Serve data socket's login check. The last
 // test fails if any catalogue code had no case. Breaks if a refusal changes code or status, loses its header, or reaches upstream.
 //
 // Native and vendor cases run on a whole gateway with two Claude logins (stack.ts); admission, carrier and admin-socket cases on a
@@ -11,7 +11,6 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { after, mock, test } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
@@ -23,6 +22,7 @@ import { IMAGE, LOAD, runFor, signer, stateDir, testPolicy } from "./fixture.ts"
 import { ADMIN, CONTROL, SETUP_A, type Stack, UA, type VendorHandler, call as rawCall, messagesStream, startStack } from "./stack.ts";
 import { META, call as tool, harness, journalFaults, json, mcp } from "./stub-tools.ts";
 import { ERASURE, OPENAI_CLIENT, OPENAI_ISSUER, QUALIFIED_UA, codexAuthJson } from "./stub-vendor.ts";
+import { testRoot } from "./test-root.ts";
 
 /** S §10 "Local refusal catalogue", every code. */
 const CATALOGUE = [
@@ -85,11 +85,11 @@ function post(port: number, key: string | null, body: unknown, extra: Record<str
   const text = typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body);
   return send(port, { method: "POST", path: MESSAGES, headers: { ...nativeHeaders(key, extra), "content-length": String(Buffer.byteLength(text)) }, body: text });
 }
-const messages = (s: Stack, key: string | null, body: unknown = BODY, extra: Record<string, string> = {}): Promise<Answer> => post(s.gateway.ports.data, key, body, extra);
+const messages = (s: Stack, key: string | null, body: unknown = BODY, extra: Record<string, string> = {}): Promise<Answer> => post(s.ports.data, key, body, extra);
 const admin = (s: Stack, method: string, p: string, body?: unknown): Promise<Answer> =>
-  rawCall(s.gateway.ports.admin!, method, p, { authorization: `Bearer ${ADMIN}` }, body === undefined ? undefined : JSON.stringify(body));
+  rawCall(s.ports.admin, method, p, { authorization: `Bearer ${ADMIN}` }, body === undefined ? undefined : JSON.stringify(body));
 const control = (s: Stack, method: string, p: string, body?: unknown): Promise<Answer> =>
-  rawCall(s.gateway.ports.control!, method, p, { authorization: `Bearer ${CONTROL}` }, body === undefined ? undefined : JSON.stringify(body));
+  rawCall(s.ports.control, method, p, { authorization: `Bearer ${CONTROL}` }, body === undefined ? undefined : JSON.stringify(body));
 
 /** Drive mocked timers forward until `done` settles, letting the gateway's own I/O run between ticks. */
 async function tickUntil<T>(done: Promise<T>, stepMs: number, max = 200): Promise<T> {
@@ -127,14 +127,22 @@ interface Bare {
   close(): Promise<void>;
 }
 
-async function bare(o: { admin?: { socket: string; group: string; allowedAdminLogin: string }; runs?: number } = {}): Promise<Bare> {
+async function bare(o: { serveSocket?: string; runs?: number } = {}): Promise<Bare> {
   const [data, connect, ctl, adm] = (await freePorts(4)) as [number, number, number, number];
   const lab = signer("lab");
   const policy = testPolicy({ lab }, (p) => {
-    p.listeners = {
-      data: { host: "127.0.0.1", port: data, tls: false }, connect: { host: "127.0.0.1", port: connect, tls: false }, control: { host: "127.0.0.1", port: ctl, tls: false },
-      admin: o.admin ?? { host: "127.0.0.1", port: adm, tls: false },
-    };
+    p.listeners = o.serveSocket
+      ? {
+        // Serve (addendum §2): a private data socket its forwarder reaches with one login, and a separate control bind.
+        "serve-data": { planes: ["data"], socket: o.serveSocket, login: "operator@example.invalid" },
+        "serve-control": { planes: ["control"], for: "serve-data", host: "127.0.0.1", port: ctl, tls: false },
+        admin: { planes: ["admin"], host: "127.0.0.1", port: adm, tls: false },
+      }
+      : {
+        "cluster-gw": { planes: ["data", "connect", "control"], ports: { data, connect, control: ctl }, host: "127.0.0.1", tls: false },
+        admin: { planes: ["admin"], host: "127.0.0.1", port: adm, tls: false },
+      };
+    if (o.serveSocket) p.principals.lab.listener = "serve-data";
     p.adminSha256 = sha(ADMIN);
     p.principals.lab.controlSha256 = sha(CONTROL);
     if (o.runs !== undefined) p.capacity.runs = o.runs;
@@ -170,8 +178,8 @@ test("framing, routing and carriers: origin_forbidden, encoded_request, not_foun
   const { runKey } = await s.admit();
   refused(await messages(s, runKey, BODY, { origin: "https://example.com" }), 403, "origin_forbidden");
   refused(await messages(s, runKey, BODY, { "content-encoding": "gzip" }), 415, "encoded_request");
-  refused(await send(s.gateway.ports.data, { path: "/nope" }), 404, "not_found");
-  refused(await send(s.gateway.ports.data, { path: "/mcp" }), 405, "method_not_allowed");
+  refused(await send(s.ports.data, { path: "/nope" }), 404, "not_found");
+  refused(await send(s.ports.data, { path: "/mcp" }), 405, "method_not_allowed");
   refused(await messages(s, null), 401, "unauthorized");
   refused(await messages(s, randomBytes(32).toString("hex")), 401, "run_unknown");
   assert.equal(s.vendor.requests.length, 0, "no denied request reaches the vendor");
@@ -220,7 +228,7 @@ test("time bounds on fake timers: upload_timeout (a body that goes silent reache
   try {
     const text = JSON.stringify(BODY);
     const partial = new Promise<Answer>((resolve, reject) => {
-      const req = http.request({ host: "127.0.0.1", port: s.gateway.ports.data, method: "POST", path: MESSAGES, headers: { ...nativeHeaders(runKey), "content-length": String(text.length) } }, (res) => {
+      const req = http.request({ host: "127.0.0.1", port: s.ports.data, method: "POST", path: MESSAGES, headers: { ...nativeHeaders(runKey), "content-length": String(text.length) } }, (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer) => chunks.push(c));
         res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
@@ -246,7 +254,7 @@ test("an upload cut mid-body reaches no vendor and leaves the run serving", asyn
   const { runKey } = await s.admit();
   const before = s.vendor.requests.length;
   await new Promise<void>((resolve) => {
-    const socket = net.connect(s.gateway.ports.data, "127.0.0.1", () => {
+    const socket = net.connect(s.ports.data, "127.0.0.1", () => {
       const headers = Object.entries({ ...nativeHeaders(runKey), "content-length": "500" }).map(([k, v]) => `${k}: ${v}\r\n`).join("");
       socket.write(`POST ${MESSAGES} HTTP/1.1\r\nhost: gateway.test\r\n${headers}\r\n{"model":`, () => socket.destroy());
     });
@@ -304,7 +312,7 @@ test("an 8 KiB run token is a data-plane carrier; one byte more is unauthorized"
   try {
     const nowS = Math.floor(Date.now() / 1000);
     const r = runFor(b.lab, nowS);
-    const grants = (pad: string[]) => ({ allowedTools: ["read_document", ...pad], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false });
+    const grants = (pad: string[]) => ({ allowedTools: ["read_document", ...pad], allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: [], intranet: [], creditFallback: false, repos: {} });
     const sign = (pad: string[]): string => b.lab.sign({ runId: r.runId, sessionId: r.sessionId, deadline: r.deadline, subject: "agent", nowSeconds: nowS, grants: grants(pad) });
     // Tool names the ceiling drops pad the token: whole names first, then one name grown a character at a time.
     const pad: string[] = [];
@@ -422,7 +430,7 @@ test("stored-state (Responses store:true) and check_busy (a second owner check w
     assert.equal(activated.status, 200, activated.body);
     const { runKey } = await s.admit({ billing: ["subscription:anthropic", "subscription:openai"], operations: ["messages", "codex-responses"], allowedModels: ["demo-model", "demo-codex"] });
     const text = JSON.stringify({ model: "demo-codex", input: "hi", store: true, max_output_tokens: 100 });
-    refused(await send(s.gateway.ports.data, { method: "POST", path: "/openai/v1/responses", headers: { authorization: `Bearer ${runKey}`, "content-type": "application/json", "user-agent": QUALIFIED_UA, "content-length": String(text.length) }, body: text }), 403, "stored-state");
+    refused(await send(s.ports.data, { method: "POST", path: "/openai/v1/responses", headers: { authorization: `Bearer ${runKey}`, "content-type": "application/json", "user-agent": QUALIFIED_UA, "content-length": String(text.length) }, body: text }), 403, "stored-state");
 
     const first = admin(s, "POST", "/admin/v1/providers/openai/credentials/main/quota-check");
     await until(() => hold !== null);
@@ -488,28 +496,32 @@ test("hooks and journal: guard_response_blocked, guard_unavailable, taint_not_du
   }
 });
 
-// ---- The Serve admin socket ----
+// ---- The Serve data socket (addendum §2: its forwarder supplies exactly one login, on data only) ----
 
-test("a Serve admin socket takes only its configured login, once, with the bearer", async (t) => {
-  const gid = process.getgid?.();
-  const group = gid === undefined ? undefined : fs.readFileSync("/etc/group", "utf8").split("\n").map((l) => l.split(":")).find((f) => f[2] === String(gid))?.[0];
-  if (!group || !/^[a-z_][a-z0-9_-]{0,31}$/.test(group)) return t.skip("the process group has no name in /etc/group");
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-s-"));
-  const socket = path.join(dir, "admin.sock");
-  const b = await bare({ admin: { socket, group, allowedAdminLogin: "owner@example.com" } });
+test("a Serve data socket takes only its configured login, once, with data authentication", async () => {
+  const dir = testRoot("gw-s-");
+  fs.mkdirSync(path.join(dir, "serve"), { mode: 0o700 });
+  fs.chmodSync(path.join(dir, "serve"), 0o700);
+  const socket = path.join(dir, "serve", "s");
+  const b = await bare({ serveSocket: socket });
   try {
-    assert.equal(fs.statSync(socket).mode & 0o777, 0o660);
-    const ask = (headers: Record<string, string>) => send(0, { socketPath: socket, path: "/admin/v1/providers", headers });
-    const bearer = { authorization: `Bearer ${ADMIN}` };
-    const ok = await ask({ ...bearer, "tailscale-user-login": "owner@example.com" });
-    assert.equal(ok.status, 200, ok.body);
-    for (const headers of [bearer, { ...bearer, "tailscale-user-login": "other@example.com" }, { "tailscale-user-login": "owner@example.com" }]) {
-      const answer = await ask(headers);
-      assert.equal(answer.status, 401, JSON.stringify(headers));
-      assert.equal(answer.headers["x-blacksand-refusal"], "unauthorized");
-    }
-    const twice = await rawHead({ path: socket }, `GET /admin/v1/providers HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${ADMIN}\r\nTailscale-User-Login: owner@example.com\r\nTailscale-User-Login: owner@example.com\r\nConnection: close\r\n\r\n`);
+    assert.equal(fs.statSync(socket).mode & 0o777, 0o600, "private to the binder");
+    const login = { "tailscale-user-login": "operator@example.invalid" };
+    const r = runFor(b.lab, Math.floor(Date.now() / 1000));
+    assert.equal((await b.control("PUT", `/control/v1/runs/${r.runId}`, r.body())).status, 200);
+    const ask = (headers: Record<string, string>, p = "/healthz") => send(0, { socketPath: socket, path: p, headers });
+    assert.equal((await ask(login)).status, 200, "health is public only behind the login");
+    for (const headers of [{}, { "tailscale-user-login": "other@example.invalid" }, { authorization: `Bearer ${r.runKey}` }]) refused(await ask(headers), 401, "unauthorized");
+    // The login plus the run's own carrier reaches the run; the login alone authenticates none.
+    const text = JSON.stringify(BODY);
+    const native = (key: string | null) => send(0, { socketPath: socket, method: "POST", path: MESSAGES, headers: { ...nativeHeaders(key), ...login, "content-length": String(Buffer.byteLength(text)) }, body: text });
+    refused(await native(null), 401, "unauthorized");
+    const authed = await native(r.runKey);
+    assert.ok(authed.status !== 401 && authed.headers["x-blacksand-refusal"] !== "run_unknown", authed.body);
+    const twice = await rawHead({ path: socket }, `GET /healthz HTTP/1.1\r\nHost: x\r\nTailscale-User-Login: operator@example.invalid\r\nTailscale-User-Login: operator@example.invalid\r\nConnection: close\r\n\r\n`);
     assert.equal(twice.status, 401, "two login headers are not one login");
+    // Data only: no control route answers on the Serve socket, even with the control bearer and the login.
+    refused(await ask({ ...login, authorization: `Bearer ${CONTROL}` }, `/control/v1/sessions/${r.sessionId}/status`), 404, "not_found");
   } finally {
     await b.close();
     fs.rmSync(dir, { recursive: true, force: true });

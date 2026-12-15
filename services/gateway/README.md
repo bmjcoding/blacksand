@@ -56,6 +56,14 @@ The gateway reads only these. Every address, port and range is in the policy. No
 Any other `BLACKSAND_` variable is refused. Admin and issuer bearers are never inputs: only their SHA-256 digests are in the
 policy.
 
+Make the installation's CA and the gateway's TLS leaf ECDSA P-256 or RSA, not Ed25519: Apple's `/usr/bin/git` and `curl`, and
+other LibreSSL clients, can't verify an Ed25519 certificate (`unsupported algorithm`). The test fixtures in `test/tls/` are P-256
+for the same reason.
+
+`web_fetch` (fetched by standing egress) trusts Node's bundled roots plus the host's system store (the macOS keychain's trust
+settings, the Linux CA bundle). A TLS-inspection root installed on the host is then trusted for fetch as well: keep TLS inspection
+off on the Builder.
+
 ## Commands
 
 ```sh
@@ -63,6 +71,7 @@ node src/main.ts init                          # offline: create a new state dir
 node src/main.ts serve                         # verify everything, rebuild runs from records, listen
 node src/main.ts archive SEQ DEST LINE_BYTES   # offline: move whole record segments up to SEQ to DEST, write the anchor
 node src/main.ts migrate-kills LEGACY MAP      # offline: import a legacy kills.jsonl under an owner-verified prefix→issuer map
+node src/main.ts resolve-resume ISS            # offline: pair an unfinished issuer resume with what the journal holds
 ```
 
 Startup verifies the state directory, every record segment and the journal, refuses a clock behind the last record, rebuilds
@@ -74,10 +83,19 @@ admissions, spend and terminal state, and finishes interrupted closes before it 
 MCP upstream with one internal scanner hook. Its values are fixtures, never production defaults. Field rules (all enforced at
 load):
 
-- `listeners`, `adminSha256`, `capacity`, `records`: as in the example. Local control/admin may be `{socket, group}` Unix
-  sockets (`0660`); `allowedAdminLogin` only on an admin socket behind Serve.
-- `principals.<issuer>`: `audience`, a `prefix` disjoint from every other issuer's, `jwksUrl` or static `jwks`, the issuer
-  bearer's `controlSha256`, the grant ceiling and all limits. Tokens are intersected with the ceiling and the catalogue.
+- `version: 3`. `listeners` names each listener; every physical bind serves one plane. A single-plane listener is a Unix
+  `socket` (with a numeric `gid`: shared `0660` in a `0750`/`2750` leaf; without: private `0600` in `0700`) or a TCP
+  `host`/`port`; `tls: true` selects TLS on either, and TCP off loopback must be TLS. A control-only listener names its data
+  path in `for` (no aliases, chains, missing or duplicate partners). A data Unix socket may carry the Serve forwarder's one
+  `login` (private only). The cluster floor is one multi-plane listener with `planes: ["data","connect","control"]` and a
+  `ports` entry per plane. Exactly one `admin` listener (private socket or loopback). All binds go through `src/listen.ts`.
+- `adminSha256`, `capacity`, `records`: as in the example.
+- `principals.<issuer>`: the data `listener` it uses (never a control or admin bind), `audience`, a `prefix` disjoint from
+  every other issuer's, `jwksUrl` or static `jwks`, the issuer bearer's `controlSha256`, the grant ceiling (including
+  `repos`, empty until Git repositories are configured) and all limits (including `gitCalls`). Tokens are intersected with the
+  ceiling and the catalogue. Keys, tokens and control bearers work only on the issuer's own path.
+- `standing`: null for the cluster; otherwise the pinned egress policy digest, the state `volume`, the `suspend` socket,
+  `heartbeatMs < ackMs < leaseMs` and every issuer's standing egress listener (or null).
 - `providers.<anthropic|openai|grok|meta|antigravity>`: the approved acknowledgement, ordered logins `{label,kind}`, exact
   native model IDs, the CLI's pinned OAuth `refresh` or null, `quotaCheck`, Anthropic's `creditFallback`, and `routes`.
 - A route pins method, exact local path, absolute upstream URL (which must match the compiled operation table in
@@ -107,7 +125,9 @@ admitted again. No normal end enters the kill journal.
 
 `GET /admin/v1/providers` (catalogue: digests, acknowledgements, qualification, logins' expiry and state, unsupported
 field/beta counters), `GET /admin/v1/{usage,limits,records}` (filters `issuer`, `run`, `session`, `provider`; paging `after`,
-`through`, `limit` 1–500), `POST /admin/v1/issuers/:iss/{runs,sessions}/:id/kill`, `POST /admin/v1/issuers/:iss/sessions/:id/restore`
+`through`, `limit` 1–500), `POST /admin/v1/issuers/:iss/suspend {reason}` and `/resume {generation}` (durable issuer
+suspension; 200 only after standing egress acknowledges; `resolve-resume ISS` pairs an unfinished resume offline),
+`POST /admin/v1/issuers/:iss/{runs,sessions}/:id/kill`, `POST /admin/v1/issuers/:iss/sessions/:id/restore`
 (the only restore), and custody: `POST /admin/v1/providers/:p/credentials` `{label, material}`, `DELETE …/:label`,
 `POST …/:label/{activate,suspend,resume,quota-check}`.
 
@@ -138,6 +158,20 @@ JSON-RPC error numbers. A vendor's own answer keeps its status after guarding.
 | 409 / 429 | `run_conflict`, `check_busy` / `budget_exhausted`, `capacity_exceeded` |
 | 502 / 504 | `upstream_error`, `encoded_response`, `secret_in_response`, `upstream_response_too_large` / `upstream_timeout` |
 | 503 | `records_unavailable`, `taint_not_durable`, `state_unavailable`, `credential_needs_owner`, `guard_unavailable`, `jwks_unavailable` |
+
+## Launching a run (`blacksand-run`)
+
+`blacksand-run [--profile NAME] -- COMMAND …` starts a run at the local signer, runs COMMAND with the run's carriers, and stops
+the run when COMMAND ends (`src/blacksand-run.ts` has the full contract). COMMAND stays in the launcher's terminal, process group
+and session, so an interactive agent keeps its TUI, Ctrl-C, job control and `/dev/tty` prompts. SIGTERM sent to the launcher is
+forwarded to COMMAND; so are SIGINT and SIGHUP when the launcher has no terminal on stdin (from a terminal the kernel already
+delivers them to the whole foreground group, and forwarding would double them). On the launcher's own error COMMAND is killed
+and the run stopped; a normal exit stops the run and kills nothing else.
+
+The guarantee is authority: once the run stops, every process it started loses gateway access at once (the run key and token
+stop working). Background processes COMMAND leaves behind, and COMMAND itself after a SIGKILL of the launcher (which can't be
+caught), keep running locally with no gateway authority until they exit. To have them reaped as well, start launches in a
+systemd scope (or the platform's equivalent) and stop the scope.
 
 ## Not yet provided
 

@@ -9,6 +9,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { SHARED_LEAF, testRoot } from "./test-root.ts";
 import { afterEach, test } from "node:test";
 
 import { protectedAddresses } from "../src/connect.ts";
@@ -16,6 +17,7 @@ import { RecordsUnavailable } from "../src/records.ts";
 import { openState } from "../src/state.ts";
 import { ERASURE, OPENAI_CLIENT, OPENAI_ISSUER, codexAuthJson } from "./stub-vendor.ts";
 import { HOOK_TOKEN, MCP_TOKEN, messagesStream, startStack, type Stack } from "./stack.ts";
+import { startPaths, type Paths } from "./paths.ts";
 
 let stacks: Stack[] = [];
 afterEach(async () => {
@@ -131,13 +133,32 @@ test("health reports degraded and records one line when free space falls below t
   assert.equal(lines.length, 1, "one line for the crossing");
 });
 
-test("Unix management sockets are 0660 from creation", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-sock-"));
-  const socket = path.join(dir, "admin.sock");
-  const gid = String(process.getgid?.() ?? 0);
-  const s = await start({ handler: (_q, res) => messagesStream(res), mutate: (p) => (p.listeners.admin = { socket, group: gid }), logins: 1 });
-  void s;
-  assert.equal(fs.statSync(socket).mode & 0o777, 0o660);
+// Addendum §2 with listen.ts: a shared control socket is 0660 in its connector group, the owner's admin socket 0600, both bound
+// through the one bind helper; the admin socket answers the owner. Breaks if either is wider or bound outside listen.ts.
+test("Unix management sockets: shared control 0660 in its group, private admin 0600", async () => {
+  // A trusted root and the host's shared-leaf mode (2750 with setgid on Linux), as the binder requires (round 1 A13).
+  const dir = testRoot("gw-sock-");
+  const gid = process.getgid!();
+  for (const [leaf, mode] of [["control", SHARED_LEAF], ["admin", 0o700]] as const) {
+    fs.mkdirSync(path.join(dir, leaf));
+    fs.chownSync(path.join(dir, leaf), -1, gid);
+    fs.chmodSync(path.join(dir, leaf), mode);
+  }
+  const control = path.join(dir, "control", "s");
+  const admin = path.join(dir, "admin", "s");
+  const s = await start({ handler: (_q, res) => messagesStream(res), mutate: (p) => {
+    const floor = p.listeners["cluster-gw"];
+    p.listeners["cluster-gw"] = { ...floor, planes: ["data", "connect"], ports: { data: floor.ports.data, connect: floor.ports.connect } };
+    p.listeners["cluster-control"] = { planes: ["control"], for: "cluster-gw", socket: control, gid };
+    p.listeners["cluster-admin"] = { planes: ["admin"], socket: admin };
+  }, logins: 1 });
+  assert.equal(fs.statSync(control).mode & 0o777, 0o660);
+  assert.equal(fs.statSync(control).gid, gid);
+  assert.equal(fs.statSync(admin).mode & 0o777, 0o600);
+  assert.equal((await s.admin("GET", "/admin/v1/providers")).status, 200);
+  await s.close();
+  stacks = stacks.filter((x) => x !== s);
+  assert.equal(fs.existsSync(control) || fs.existsSync(admin), false, "close removes the sockets it bound");
 });
 
 test("owner check: disabled, expired, busy, guarded against every gateway secret, projection only", async () => {
@@ -191,7 +212,7 @@ test("blocked state stops admission and CONNECT on every source of blocking", as
   const run = await s.admit();
   const gw = s.gateway.gw;
   const connect = (): Promise<string> => new Promise((resolve) => {
-    const socket = net.connect(s.gateway.ports.connect, "127.0.0.1", () => socket.write(`CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from(`run:${run.runKey}`).toString("base64")}\r\n\r\n`));
+    const socket = net.connect(s.ports.connect, "127.0.0.1", () => socket.write(`CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from(`run:${run.runKey}`).toString("base64")}\r\n\r\n`));
     let text = "";
     socket.on("data", (c) => (text += c));
     socket.on("close", () => resolve(text.split("\r\n")[0] ?? ""));
@@ -324,4 +345,63 @@ test("A3-R3 Responses: another protocol's completion marker is not success", asy
   assert.equal(status, 200);
   const ends = [...s.gateway.gw.records.replay()].map((x) => x.record).filter((r) => r.kind === "call" && r.event === "end");
   assert.equal(ends.at(-1)!.result, "error");
+});
+
+// ---- run fix F1: bind before state, serve when ready ----
+
+/** Every file under `dir` by relative path, with its bytes (sockets and directories by kind). */
+function tree(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    const file = path.join(entry.parentPath, entry.name);
+    out[path.relative(dir, file)] = entry.isFile() ? fs.readFileSync(file).toString("base64") : entry.isSocket() ? "<socket>" : "<dir>";
+  }
+  return out;
+}
+const isBindUnsafe = (e: unknown): boolean => (e as { code?: string }).code === "bind_unsafe";
+/** The start records in a state directory's record segments. */
+const startRecords = (state: string): number =>
+  fs.readdirSync(path.join(state, "records")).filter((f) => f.endsWith(".jsonl")).flatMap((f) => fs.readFileSync(path.join(state, "records", f), "utf8").split("\n")).filter((l) => l.includes('"kind":"start"')).length;
+
+test("RUN-F1 gateway: a second start while the first is live exits bind_unsafe and leaves the records and journal byte-identical; the live copy keeps serving and restarts cleanly", async () => {
+  const p = await startPaths();
+  let restarted: Paths | null = null;
+  try {
+    await p.admit("cli");
+    const before = tree(p.stateDir);
+    for (let i = 0; i < 2; i++) await assert.rejects(startPaths({ dir: p.dir, stateDir: p.stateDir, signers: p.signers }), isBindUnsafe);
+    assert.deepEqual(tree(p.stateDir), before, "every record segment and the journal are byte-identical");
+    assert.equal((await p.call("cli-gw", "GET", "/healthz")).status, 200, "the live gateway still serves");
+    await p.admit("cli");
+    await p.close();
+    // Its chain was never forked: the next start verifies it and serves.
+    restarted = await startPaths({ dir: p.dir, stateDir: p.stateDir, signers: p.signers });
+    assert.equal((await restarted.call("cli-gw", "GET", "/healthz")).status, 200);
+  } finally {
+    await (restarted ?? p).close();
+  }
+});
+
+test("RUN-F1 gateway: two starts at the same moment leave exactly one running, one new start record and a chain that restarts cleanly", async () => {
+  const first = await startPaths();
+  const { dir, stateDir, signers } = first;
+  await first.close();
+  const starts = startRecords(stateDir);
+  const results = await Promise.allSettled([startPaths({ dir, stateDir, signers }), startPaths({ dir, stateDir, signers })]);
+  const won = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  try {
+    assert.equal(won.length, 1, "exactly one gateway runs");
+    assert.ok(results.some((r) => r.status === "rejected" && isBindUnsafe(r.reason)), "the other exits bind_unsafe");
+    assert.equal(startRecords(stateDir), starts + 1, "one start record, by the one that runs");
+    assert.equal((await won[0]!.call("cli-gw", "GET", "/healthz")).status, 200);
+    await won[0]!.admit("cli");
+  } finally {
+    await Promise.all(won.map((w) => w.close()));
+  }
+  const again = await startPaths({ dir, stateDir, signers });
+  try {
+    assert.equal((await again.call("cli-gw", "GET", "/healthz")).status, 200, "the chain verifies on the next start");
+  } finally {
+    await again.close();
+  }
 });

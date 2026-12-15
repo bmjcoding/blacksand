@@ -78,6 +78,7 @@ test("failures before the rename leave the old file and no temp", () => {
     ["zero write", { write: () => 0 }],
     ["fsync", { fsync: boom }],
     ["close", { close: boom }],
+    ["fchmod", { fchmod: boom }],
   ];
   for (const [name, overrides] of cases) {
     const dir = tempDir();
@@ -107,4 +108,24 @@ test("failures at the rename or the directory sync are uncertain", () => {
   });
   assert.throws(() => writeAtomic(file, "new", { fs: dirSyncFails.fs }), failsWith(true));
   assert.equal(fs.readFileSync(file, "utf8"), "new");
+});
+
+// Protects: an explicit mode is the file's mode whatever the process umask (a hardened service runs under 0077).
+// Breaks if: the mode is only passed to open, which the umask masks (0640 → 0600 under 0077).
+test("R1-11 A2 N7 writeAtomic gives the file its exact mode under umask 0022 and 0077, before the rename", () => {
+  const dir = tempDir();
+  const file = path.join(dir, "token");
+  const before = process.umask();
+  try {
+    for (const mask of [0o022, 0o077]) {
+      process.umask(mask);
+      let renamedMode = -1;
+      const ops: FsOps = { ...realFs, rename: (from, to) => ((renamedMode = fs.statSync(from).mode & 0o7777), realFs.rename(from, to)) };
+      writeAtomic(file, `under ${mask.toString(8)}`, { fs: ops, mode: 0o640 });
+      assert.equal(renamedMode, 0o640, `the temp file at the rename under umask ${mask.toString(8)}`);
+      assert.equal(fs.statSync(file).mode & 0o7777, 0o640, `umask ${mask.toString(8)}`);
+    }
+  } finally {
+    process.umask(before);
+  }
 });

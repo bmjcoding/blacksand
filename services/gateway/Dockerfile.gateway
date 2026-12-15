@@ -1,7 +1,9 @@
 # The Blacksand gateway (src/main.ts) as an image. Build it with this folder as the context:
 #   docker build --platform linux/arm64 -f services/gateway/Dockerfile.gateway -t blacksand-gateway services/gateway
 # The image holds Node and the gateway's TypeScript source, which Node runs as it is. Nothing is installed: the gateway has no
-# dependencies. It holds no policy, no state, no ports and no paths: every input is given at run time (README.md lists them), so
+# dependencies. The source is the one build every role ships from (addendum v2 §6): it also holds src/egress.ts, src/signer.ts,
+# src/blacksand-run.ts, src/blacksand-run-token.ts and src/validate.ts, but the image starts only the gateway, the one role a
+# cluster runs (egress and the signer run on Builder and its guest from the signed package, never from this image). It holds no policy, no state, no ports and no paths: every input is given at run time (README.md lists them), so
 # the image carries no environment value and no default. Health is probed by the deployment (`/healthz` on the data listener),
 # not by the image. Runs as 10001:10001 with a read-only root filesystem; the only path it writes is BLACKSAND_STATE_DIR, a
 # persistent volume initialized once with `node src/main.ts init`.

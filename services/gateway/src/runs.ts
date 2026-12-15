@@ -7,7 +7,7 @@
 // highest issuance, ceilings, spend and terminal state from verified records, with no live authority until a full PUT restores
 // it. Where its protection ends: a stolen run key spends the remaining grant until the run ends or is killed (§0).
 import { createHash, randomBytes } from "node:crypto";
-import type { RunClaims, RunGrants, RunLimits } from "./ed25519-jwt.ts";
+import type { RepoAccess, RunClaims, RunGrants, RunLimits } from "./ed25519-jwt.ts";
 import { ID_PATTERN, LIMIT_NAMES, MAX_JWT_BYTES, MAX_TOKEN_SECONDS, runIdDeadline } from "./ed25519-jwt.ts";
 import { REFUSAL_CODES, Refusal } from "./http.ts";
 import type { Journal, JournalActor, KillReason } from "./journal.ts";
@@ -17,10 +17,10 @@ import type { ParsedRecord, RecordInput, Records } from "./records.ts";
 import { RecordsUnavailable } from "./records.ts";
 import { TokenVerifier } from "./tokens.ts";
 
-export type Counter = "calls" | "modelCalls" | "usageCalls" | "intranetCalls" | "tunnels";
+export type Counter = "calls" | "modelCalls" | "usageCalls" | "intranetCalls" | "gitCalls" | "tunnels";
 /** Cumulative counters, allocated in durable blocks. `tunnels` is a concurrency cap (S §6.5), held in memory only. */
 type Durable = Exclude<Counter, "tunnels">;
-const COUNTERS: readonly Durable[] = ["calls", "modelCalls", "usageCalls", "intranetCalls"];
+const COUNTERS: readonly Durable[] = ["calls", "modelCalls", "usageCalls", "intranetCalls", "gitCalls"];
 /** How many calls one durable `control/budget` line allocates. After a crash the unused tail of a block counts as spent. */
 const BLOCK = 8;
 /** Lines kept back per live run for its closing, end, an emergency kill and its first denials, so those always commit (S §8.2). */
@@ -68,14 +68,31 @@ export interface Attempt {
 }
 
 const key = (iss: string, runId: string): string => `${iss}\n${runId}`;
+/** A suspended issuer's refusal, the same before and after a restart (addendum §3 step 3). */
+const suspended = (): Refusal => new Refusal(403, "issuer_suspended", "The issuer is suspended.");
+/** The one answer for a run key that resolves to nothing on this path: unknown and wrong-path keys are indistinguishable. */
+const unknownKey = (): Refusal => new Refusal(401, "run_unknown", "No live run holds that key.");
 const intersect = <T>(a: readonly T[], b: readonly T[], eq: (x: T, y: T) => boolean = Object.is): T[] => a.filter((x) => b.some((y) => eq(x, y)));
 const egressEq = (x: { host: string; port: number; private: boolean }, y: { host: string; port: number; private: boolean }): boolean => x.host === y.host && x.port === y.port && x.private === y.private;
+/** Repository access as a rank: absent 0 < read 1 < write 2. */
+const repoRank = (access: RepoAccess | undefined): number => (access === "write" ? 2 : access === "read" ? 1 : 0);
+/** The repositories both maps grant, each at the lower of the two accesses (absent < read < write). */
+export function intersectRepos(a: Readonly<Record<string, RepoAccess>>, b: Readonly<Record<string, RepoAccess>>): Record<string, RepoAccess> {
+  const out: Record<string, RepoAccess> = {};
+  for (const [repo, access] of Object.entries(a)) {
+    const rank = Math.min(repoRank(access), repoRank(Object.hasOwn(b, repo) ? b[repo] : undefined));
+    if (rank > 0) out[repo] = rank === 2 ? "write" : "read";
+  }
+  return out;
+}
 const subset = (inner: Effective, outer: Effective): boolean => {
   const g = inner.grants;
   const o = outer.grants;
   const within = <T>(a: readonly T[], b: readonly T[], eq: (x: T, y: T) => boolean = Object.is) => a.every((x) => b.some((y) => eq(x, y)));
   return within(g.allowedTools, o.allowedTools) && within(g.allowedModels, o.allowedModels) && within(g.billing, o.billing) && within(g.operations, o.operations) &&
-    within(g.egress, o.egress, egressEq) && within(g.intranet, o.intranet) && (!g.creditFallback || o.creditFallback) && LIMIT_NAMES.every((k) => inner.limits[k] <= outer.limits[k]);
+    within(g.egress, o.egress, egressEq) && within(g.intranet, o.intranet) && (!g.creditFallback || o.creditFallback) &&
+    Object.entries(g.repos).every(([repo, access]) => repoRank(access) <= repoRank(Object.hasOwn(o.repos, repo) ? o.repos[repo] : undefined)) &&
+    LIMIT_NAMES.every((k) => inner.limits[k] <= outer.limits[k]);
 };
 
 export class Run {
@@ -96,8 +113,8 @@ export class Run {
   leaseUntilMs = 0;
   readonly firstAccepted = new Map<string, number>();
   delegations = new Map<string, string>();
-  readonly spent: Record<Durable, number> = { calls: 0, modelCalls: 0, usageCalls: 0, intranetCalls: 0 };
-  readonly allocated: Record<Durable, number> = { calls: 0, modelCalls: 0, usageCalls: 0, intranetCalls: 0 };
+  readonly spent: Record<Durable, number> = { calls: 0, modelCalls: 0, usageCalls: 0, intranetCalls: 0, gitCalls: 0 };
+  readonly allocated: Record<Durable, number> = { calls: 0, modelCalls: 0, usageCalls: 0, intranetCalls: 0, gitCalls: 0 };
   /** Tunnels open now (S §6.5 caps their count). Memory only: a restart has none open. */
   openTunnels = 0;
   /** Data-plane requests in flight now, bounded by `inflight`. */
@@ -206,6 +223,33 @@ export function resolveRestore(records: Records, journal: Journal, iss: string, 
   return event;
 }
 
+/** Issuer resume intents with no `issuer-resume` or `issuer-resume-failed` after them, by issuer (addendum §3 step 6). */
+export function pendingResumes(records: Iterable<{ record: ParsedRecord }>): Map<string, { iss: string; generation: number; seq: number }> {
+  const intents = new Map<string, { iss: string; generation: number; seq: number }>();
+  for (const { record } of records) {
+    if (record.kind !== "control" || typeof record.iss !== "string" || record.run !== undefined) continue;
+    if (record.event === "issuer-resume-intent" && typeof record.generation === "number") intents.set(record.iss, { iss: record.iss, generation: record.generation, seq: record.seq });
+    else if (record.event === "issuer-resume" || record.event === "issuer-resume-failed") intents.delete(record.iss);
+  }
+  return intents;
+}
+
+/**
+ * The owner's offline recovery of one unfinished issuer resume (`main.ts resolve-resume`), by the same rule as resolve-restore: a
+ * journal whose row for the issuer is the resume of the intent's generation finished it on disk (`issuer-resume`); one still
+ * holding that suspension never loosened (`issuer-resume-failed`). No pending intent: nothing is written.
+ */
+export function resolveResume(records: Records, journal: Journal, iss: string, start: RecordInput): "issuer-resume" | "issuer-resume-failed" {
+  const intent = pendingResumes(records.replay()).get(iss);
+  if (!intent) throw new Error(`no unfinished resume of issuer ${iss} is in the records`);
+  const row = journal.issuer(iss);
+  const done = row !== null && !row.suspended && row.priorGeneration === intent.generation;
+  records.append(start);
+  if (done) records.append({ kind: "control", event: "issuer-resume", iss, generation: row.generation, priorGeneration: intent.generation, actor: "owner", reason: "recovered" });
+  else records.append({ kind: "control", event: "issuer-resume-failed", iss, generation: intent.generation, actor: "owner", reason: "recovered" });
+  return done ? "issuer-resume" : "issuer-resume-failed";
+}
+
 export class RunRegistry {
   readonly #o: RunsOptions;
   readonly #runs = new Map<string, Run>();
@@ -215,6 +259,13 @@ export class RunRegistry {
   /** Session restores whose journal change is on disk but whose completion line is not: still killed here. */
   readonly #restoring = new Set<string>();
   #blocked = false;
+  /** Issuers blocked in memory (addendum §3 step 1): set before the journal row is written, cleared only after a resume's ACK. */
+  readonly #blockedIssuers = new Set<string>();
+  /** Every admitted key hash with a future deadline, live or ended, by hash (addendum §3 step 3): never reused through its
+   *  deadline, and answered `issuer_suspended` while its issuer is suspended, also after a restart. */
+  readonly #reserved = new Map<string, { iss: string; runId: string; deadline: number }>();
+  /** Called with an issuer the moment it is blocked, so Git, fetch and other planes cut their own work too. */
+  readonly #onBlock = new Set<(iss: string) => void>();
   /** Attempts a crash left without an end: shown as unknown in the usage view (never given a synthetic end line). */
   readonly orphans = new Set<string>();
   /** Credential accepts holding a reserved line for their end, by attempt id. */
@@ -304,9 +355,91 @@ export class RunRegistry {
     return this.#o.journal.isSessionKilled(iss, sessionId) || this.#restoring.has(`${iss}\n${sessionId}`);
   }
 
+  // ---- Issuer suspension (addendum §3) ----
+
+  /** Whether `iss` is suspended: blocked in memory, or suspended in the journal's latest row. */
+  issuerBlocked(iss: string): boolean {
+    return this.#blockedIssuers.has(iss) || this.#o.journal.issuer(iss)?.suspended === true;
+  }
+
+  /** Register a cut for other planes (Git, fetch): called with each issuer as it is blocked. Returns the unregister function. */
+  onIssuerBlocked(listener: (iss: string) => void): () => void {
+    this.#onBlock.add(listener);
+    return () => this.#onBlock.delete(listener);
+  }
+
+  /**
+   * Block `iss` in memory before anything is written (addendum §3 step 1): every run of it loses its live authority (carriers,
+   * delegations) and its open work, waiters, streams and tunnels, is cut; other planes' listeners cut theirs.
+   */
+  blockIssuer(iss: string): void {
+    this.#blockedIssuers.add(iss);
+    for (const run of [...this.#runs.values(), ...this.#pending.values()]) {
+      if (run.iss !== iss) continue;
+      run.delegations = new Map();
+      run.token = null;
+      if (run.keyHash && this.#byKey.get(run.keyHash) === run) this.#byKey.delete(run.keyHash);
+      if (run.state === "live") run.state = "dormant";
+      run.cut(suspended());
+    }
+    for (const listener of this.#onBlock) {
+      try {
+        listener(iss);
+      } catch {
+        // A plane's cut that throws still leaves the block in force here.
+      }
+    }
+  }
+
+  /** Lift the in-memory block, after a resume's row is durable and its snapshot acknowledged. */
+  unblockIssuer(iss: string): void {
+    this.#blockedIssuers.delete(iss);
+  }
+
+  /** Durably end every admission of `iss` (addendum §3 step 2): each run closes, drains its cuts and commits `end`. */
+  async endIssuerRuns(iss: string): Promise<void> {
+    // Admissions in flight finish (and refuse, being blocked) first; then every run not yet ended closes.
+    await Promise.all([...this.#pending.values()].filter((r) => r.iss === iss).map((r) => r.locked(() => undefined)));
+    const open = [...this.#runs.values()].filter((r) => r.iss === iss && r.state !== "ended");
+    await Promise.all(open.map((r) => this.close(r.iss, r.runId, "suspended", { internal: true }).catch(() => undefined)));
+  }
+
+  /** Fence recovery (addendum §3 step 2 "On failure"): an uncertain suspension or resume stops loosening until the owner recovers. */
+  fence(): void {
+    this.#blocked = true;
+  }
+
+  /** PUT's issuer check (addendum §3 steps 3, 6): not suspended, and past a resume's fence by clock and by `iat`. */
+  #assertIssuerOpen(iss: string, iat: number): void {
+    if (this.issuerBlocked(iss)) throw suspended();
+    const row = this.#o.journal.issuer(iss);
+    if (row && !row.suspended && row.notBeforeIat !== undefined) {
+      const nowS = Math.floor(this.#o.now() / 1000);
+      if (nowS < row.notBeforeIat || iat <= row.notBeforeIat) throw new Refusal(403, "issuer_suspended", "The issuer was resumed: admissions need a fresh token issued after its cooldown.");
+    }
+  }
+
+  #reserve(keyHash: string, iss: string, runId: string, deadline: number): void {
+    if (Number.isSafeInteger(deadline) && deadline * 1000 > this.#o.now()) this.#reserved.set(keyHash, { iss, runId, deadline });
+  }
+
+  /** A reserved key hash of another run, with its deadline still ahead. */
+  #reservedFor(keyHash: string): { iss: string; runId: string; deadline: number } | null {
+    const entry = this.#reserved.get(keyHash);
+    if (!entry) return null;
+    if (entry.deadline * 1000 <= this.#o.now()) {
+      this.#reserved.delete(keyHash);
+      return null;
+    }
+    return entry;
+  }
+
   // ---- Restart: rebuild from verified records (S §2.2 "Restart") ----
 
   /** Replay every record line, then finish interrupted closes and end runs a changed release or the deadline left behind. */
+  /** web_fetch accepts of the minute before the last rebuild (web-fetch.ts seeds its rolling caps from them). */
+  readonly recentFetches: { iss: string; run: string; t: number }[] = [];
+
   rebuild(): void {
     const nowMs = this.#o.now();
     let lastT = 0;
@@ -319,6 +452,10 @@ export class RunRegistry {
         else if (record.event === "end") credentialOpen.delete(record.id);
       }
       if (record.iss === undefined || record.run === undefined) continue;
+      // The local fetch tool's rolling caps survive a restart: its accepts of the last minute, collected on this one pass.
+      if (record.kind === "call" && record.event === "accept" && record.tool === "web_fetch" && nowMs - Date.parse(record.t) < 60_000) {
+        this.recentFetches.push({ iss: record.iss, run: record.run, t: Date.parse(record.t) });
+      }
       this.#replayLine(record);
     }
     // Refuse service on clock rollback past the durable time watermark.
@@ -328,6 +465,11 @@ export class RunRegistry {
     for (const id of credentialOpen) this.orphans.add(id);
     for (const { iss, session } of pendingRestores(this.#o.records.replay()).values()) {
       if (!this.#o.journal.isSessionKilled(iss, session)) throw new Error(`a restore of session ${session} (issuer ${iss}) is unfinished: check the journal, then run \`node src/main.ts resolve-restore ${iss} ${session}\``);
+    }
+    // The same for an issuer resume (addendum §3 step 7): its intent on disk with the journal already resumed is unfinished.
+    for (const { iss, generation } of pendingResumes(this.#o.records.replay()).values()) {
+      const row = this.#o.journal.issuer(iss);
+      if (!(row?.suspended && row.generation === generation)) throw new Error(`a resume of issuer ${iss} (generation ${generation}) is unfinished: check the journal, then run \`node src/main.ts resolve-resume ${iss}\``);
     }
     for (const run of this.#runs.values()) {
       // Charge unused block tails, and full reservations for attempts with no end (crash orphans read unknown).
@@ -352,6 +494,7 @@ export class RunRegistry {
     if (!run) return;
     if (r.kind === "control") {
       if (r.event === "admit") {
+        this.#reserve(String(r.keyHash), r.iss!, r.run!, Number(r.deadline));
         run.keyHash = String(r.keyHash);
         run.subjectDigest = String(r.subject);
         run.highestIat = Number(r.iat);
@@ -402,7 +545,9 @@ export class RunRegistry {
         continue;
       }
       const changed = run.policySha256 !== this.#o.policySha256 || run.imageDigest !== this.#o.imageDigest;
-      if (run.state === "closing" || changed || run.deadline <= nowS) await this.close(run.iss, run.runId, changed ? "release_changed" : run.deadline <= nowS ? "deadline" : "interrupted", { internal: true });
+      // A suspended issuer's admissions end before readiness (addendum §3 step 2 "Rebuild and finish cuts before readiness").
+      const off = this.issuerBlocked(run.iss);
+      if (run.state === "closing" || changed || off || run.deadline <= nowS) await this.close(run.iss, run.runId, changed ? "release_changed" : off ? "suspended" : run.deadline <= nowS ? "deadline" : "interrupted", { internal: true });
       else this.#schedule(run);
     }
   }
@@ -415,12 +560,26 @@ export class RunRegistry {
     return p;
   }
 
-  /** Reject a malformed or expired ID before any lookup. Returns its embedded deadline. */
-  checkId(iss: string, runId: string): number {
-    const deadline = runIdDeadline(runId, this.#principal(iss).prefix);
+  /**
+   * A run ID, checked before any lookup in the order addendum §2 fixes for every run route: the raw ID (400 invalid_id), the
+   * authenticated issuer's prefix (403 policy_denied), the embedded deadline's grammar (400 invalid_id), then expiry (401 expired)
+   * unless `expiry` is false (a frozen receipt and a repeated close stay readable through their grace). Returns the deadline.
+   */
+  checkId(iss: string, runId: string, opts: { expiry?: boolean } = {}): number {
+    const prefix = this.#principal(iss).prefix;
+    if (!ID_PATTERN.test(runId)) throw new Refusal(400, "invalid_id", "The run id is not valid.");
+    if (!runId.startsWith(prefix)) throw new Refusal(403, "policy_denied", "The run id is not under this issuer's prefix.");
+    const deadline = runIdDeadline(runId, prefix);
     if (deadline === null) throw new Refusal(400, "invalid_id", "The run id is not valid for this issuer.");
-    if (deadline <= Math.floor(this.#o.now() / 1000)) throw new Refusal(401, "expired", "The run's deadline has passed.");
+    if (opts.expiry !== false && deadline <= Math.floor(this.#o.now() / 1000)) throw new Refusal(401, "expired", "The run's deadline has passed.");
     return deadline;
+  }
+
+  /** A session ID: the raw ID (400 invalid_id), then the authenticated issuer's prefix (403 policy_denied). */
+  checkSession(iss: string, sessionId: string): string {
+    if (!ID_PATTERN.test(sessionId)) throw new Refusal(400, "invalid_id", "The session id is not valid.");
+    if (!sessionId.startsWith(this.#principal(iss).prefix)) throw new Refusal(403, "policy_denied", "The session id is not under this issuer's prefix.");
+    return sessionId;
   }
 
   #effective(principal: Principal, claims: RunClaims): Effective {
@@ -436,6 +595,8 @@ export class RunRegistry {
       egress: intersect(c.egress, ceiling.egress, egressEq),
       intranet: intersect(intersect(c.intranet, ceiling.intranet), [...policy.intranet.keys()]),
       creditFallback: c.creditFallback && ceiling.creditFallback,
+      // Catalogue ∩ ceiling ∩ claim, each repository at the lowest of the three accesses.
+      repos: intersectRepos(intersectRepos(c.repos, ceiling.repos), Object.fromEntries([...policy.repositories].map((repo) => [repo, "write" as const]))),
     };
     grants.operations = grants.operations.filter((op) => grants.billing.includes(policy.routes.get(op)!.billing));
     const limits = Object.fromEntries(LIMIT_NAMES.map((k) => [k, Math.min(claims.limits?.[k] ?? principal.limits[k], principal.limits[k])])) as RunLimits;
@@ -467,6 +628,8 @@ export class RunRegistry {
     if (keys !== "deadline,delegations,runKeySha256,token") throw new Refusal(400, "invalid_request", "The body is {token, runKeySha256, deadline, delegations}.");
     if (typeof b.token !== "string" || typeof b.runKeySha256 !== "string" || !/^[0-9a-f]{64}$/.test(b.runKeySha256) || b.deadline !== idDeadline) throw new Refusal(400, "invalid_request", "The body's fields are not valid.");
     const claims = await this.#o.verifier.verify(iss, b.token);
+    // Suspension right after verification, before any lookup or closed-run conflict (addendum §3 step 3).
+    this.#assertIssuerOpen(iss, claims.iat);
     if (claims.runId !== runId || claims.deadline !== idDeadline) throw new Refusal(400, "invalid_id", "The token is for another run or deadline.");
     const principal = this.#principal(iss);
     const k = key(iss, runId);
@@ -486,6 +649,7 @@ export class RunRegistry {
     {
       // Restrictions are rechecked after every wait.
       this.checkId(iss, runId);
+      this.#assertIssuerOpen(iss, claims.iat);
       if (this.stateBlocked() || !this.#o.records.healthy) throw new Refusal(503, "state_unavailable", "The gateway admits nothing until the owner recovers its state.");
       if (existing.state === "closing" || existing.state === "ended") throw new Refusal(409, "run_conflict", "That run has closed.");
       if (this.#o.journal.isRunKilled(iss, runId) || this.sessionKilled(iss, claims.sessionId)) throw new Refusal(403, "run_killed", "The run or its session is killed.");
@@ -501,8 +665,11 @@ export class RunRegistry {
       if (!this.#runs.has(k)) {
         // S §2.2 / §3.3: the run's whole life fits the issuer's runSeconds.
         if (claims.deadline * 1000 - nowMs > effective.limits.runSeconds * 1000) throw new Refusal(403, "policy_denied", "The run's deadline is past the issuer's runSeconds.");
-        // A key hash bound to any run not yet ended, live or dormant after a restart, is refused.
+        // A key hash bound to any run not yet ended, live or dormant after a restart, is refused; so is one any admission
+        // reserved through its deadline, ended runs included (addendum §3 step 3).
         for (const other of this.#runs.values()) if (other !== existing && other.state !== "ended" && other.keyHash === keyHash) throw new Refusal(409, "run_conflict", "That run key is already bound to another run.");
+        const held = this.#reservedFor(keyHash);
+        if (held && (held.iss !== iss || held.runId !== runId)) throw new Refusal(409, "run_conflict", "That run key was bound to another run.");
         if (this.#liveCount() >= this.#o.policy.capacity.runs) throw new Refusal(429, "capacity_exceeded", "The gateway admits no more runs now.");
         const reserve = this.#o.records.claim(RUN_FIXED_LINES + RUN_DENY_LINES);
         if (!reserve) throw new RecordsUnavailable("records are at their reserve");
@@ -516,6 +683,7 @@ export class RunRegistry {
           reserve.release();
           throw error;
         }
+        this.#reserve(keyHash, iss, runId, claims.deadline);
         Object.assign(existing, { keyHash, subjectDigest: subject, highestIat: claims.iat, payloadDigest: payload, ceiling: effective, firstSeq: line.seq, policySha256: this.#o.policySha256, imageDigest: this.#o.imageDigest, denyLines: RUN_DENY_LINES });
         this.#reserves.set(existing, reserve);
         this.#runs.set(k, existing);
@@ -544,6 +712,8 @@ export class RunRegistry {
           existing.denyLines = unseen;
         }
       }
+      // Just before the run goes live: a suspension that landed during this admission's writes still refuses it.
+      if (this.issuerBlocked(iss)) throw suspended();
       // Commit before swapping, then cut work no longer authorized.
       if (existing.keyHash) this.#byKey.delete(existing.keyHash);
       existing.firstAccepted.set(claims.jti, first);
@@ -617,7 +787,7 @@ export class RunRegistry {
    * routes `x-api-key: <run key or JWT>`. Duplicate, mixed or malformed carriers are refused. Kill, closing and expiry are checked
    * only after authentication, so an invalid token learns nothing about another run.
    */
-  async authenticate(headers: { authorization?: string[] | undefined; "x-api-key"?: string[] | undefined }, allowApiKey: boolean): Promise<Run> {
+  async authenticate(headers: { authorization?: string[] | undefined; "x-api-key"?: string[] | undefined }, allowApiKey: boolean, path: string): Promise<Run> {
     const auth = headers.authorization ?? [];
     const keys = headers["x-api-key"] ?? [];
     // An `x-api-key` byte-equal to the one Bearer value is that carrier repeated (Grok Build sends both, k3s run 2), not a
@@ -632,25 +802,35 @@ export class RunRegistry {
       if (!m) throw new Refusal(401, "unauthorized", "The carrier is malformed.");
       value = m[1]!;
     } else value = apiKey[0]!;
-    let run: Run | undefined;
-    if (/^[0-9a-f]{64}$/.test(value)) return this.byRunKey(value);
-    {
-      const iss = TokenVerifier.claimedIssuer(value);
-      if (!iss || !this.#o.policy.principals.has(iss)) throw new Refusal(401, "unauthorized", "The carrier is not a run key or a run token.");
-      const claims = await this.#o.verifier.verify(iss, value);
-      run = this.#runs.get(key(iss, claims.runId));
-      // A direct JWT must match the latest admitted token exactly.
-      if (!run || run.token !== value) throw new Refusal(401, "run_unknown", "That token is not the run's current admission.");
-    }
+    if (/^[0-9a-f]{64}$/.test(value)) return this.byRunKey(value, path);
+    // A token of an issuer this path does not serve is refused before it is verified or looked up (addendum §2).
+    const iss = TokenVerifier.claimedIssuer(value);
+    if (!iss || this.#o.policy.principals.get(iss)?.listener !== path) throw new Refusal(401, "unauthorized", "The carrier is not a run key or a run token for this listener.");
+    const claims = await this.#o.verifier.verify(iss, value);
+    // Suspension right after path match and verification, before the current-token lookup (addendum §3 step 3).
+    if (this.issuerBlocked(iss)) throw suspended();
+    const run = this.#runs.get(key(iss, claims.runId));
+    // A direct JWT must match the latest admitted token exactly.
+    if (!run || run.token !== value) throw new Refusal(401, "run_unknown", "That token is not the run's current admission.");
     this.assertLive(run);
     return run;
   }
 
-  /** The live run a run key (64 lowercase hex) belongs to: the CONNECT carrier, and the key form of the data carriers. */
-  byRunKey(value: string): Run {
+  /**
+   * The live run a run key (64 lowercase hex) belongs to on logical path `path`: the CONNECT carrier, and the key form of the data
+   * carriers. A key no run holds and a key of a run whose issuer uses another path get the identical refusal.
+   */
+  byRunKey(value: string, path: string): Run {
     if (!/^[0-9a-f]{64}$/.test(value)) throw new Refusal(401, "unauthorized", "The carrier is malformed.");
-    const run = this.#byKey.get(sha256(Buffer.from(value, "ascii")));
-    if (!run) throw new Refusal(401, "run_unknown", "No live run holds that key.");
+    const hash = sha256(Buffer.from(value, "ascii"));
+    const run = this.#byKey.get(hash);
+    if (!run) {
+      // A denial-only hash: an admission of a suspended issuer on this path, live or ended, through its deadline.
+      const held = this.#reservedFor(hash);
+      if (held && this.#o.policy.principals.get(held.iss)?.listener === path && this.issuerBlocked(held.iss)) throw suspended();
+      throw unknownKey();
+    }
+    if (this.#o.policy.principals.get(run.iss)?.listener !== path) throw unknownKey();
     this.assertLive(run);
     return run;
   }
@@ -658,6 +838,7 @@ export class RunRegistry {
   /** Kill, suspension, closing, lease expiry and deadline, in that order. */
   assertLive(run: Run): void {
     if (this.#o.journal.isRunKilled(run.iss, run.runId) || this.sessionKilled(run.iss, run.sessionId)) throw new Refusal(403, "run_killed", "The run is killed.");
+    if (this.issuerBlocked(run.iss)) throw suspended();
     if (run.state !== "live" || !run.effective) throw new Refusal(401, "run_unknown", "The run is not live.");
     if (this.stateBlocked()) throw new Refusal(503, "state_unavailable", "The gateway is not serving until the owner recovers its state.");
     const nowMs = this.#o.now();
@@ -673,7 +854,7 @@ export class RunRegistry {
    */
   charge(run: Run, counter: Counter | null): boolean {
     const limits = run.effective!.limits;
-    const limitOf = (c: Durable): number => (c === "calls" ? limits.calls : c === "modelCalls" ? limits.modelCalls : c === "usageCalls" ? limits.usageCalls : limits.intranetCalls);
+    const limitOf = (c: Durable): number => limits[c];
     // A tunnel charges `calls` durably and takes one of the run's concurrent tunnel slots in memory.
     if (counter === "tunnels" && (run.openTunnels >= limits.tunnels || run.openTunnels + run.sockets.size >= limits.connections)) return false;
     const counters: Durable[] = counter && counter !== "calls" && counter !== "tunnels" ? ["calls", counter] : ["calls"];
@@ -785,7 +966,11 @@ export class RunRegistry {
   /** Close a run: admission first, then `closing`, drain, `end`, receipt. A repeat returns the same receipt. */
   close(iss: string, runId: string, reason: string, opts: { internal?: boolean } = {}): Promise<Receipt> {
     const k = key(iss, runId);
-    if (!opts.internal && this.#runs.get(k)?.state !== "ended") this.checkId(iss, runId);
+    if (!opts.internal) {
+      // Prefix and grammar before the lookup; expiry only for a run not yet ended (its frozen receipt answers through the grace).
+      this.checkId(iss, runId, { expiry: false });
+      if (this.#runs.get(k)?.state !== "ended") this.checkId(iss, runId);
+    }
     let run = this.#runs.get(k);
     if (!run) {
       // DELETE overtook the first PUT: the ID is closed for good.
@@ -862,8 +1047,9 @@ export class RunRegistry {
 
   /** GET /control/v1/runs/:runId/receipt: the frozen receipt and one page of its exact lines. */
   receiptPage(iss: string, runId: string, after: number, limit: number): { receipt: Receipt; lines: string[]; next: number; through: number } {
+    this.checkId(iss, runId, { expiry: false });
     const run = this.#runs.get(key(iss, runId));
-    // A frozen receipt stays readable through its grace period; anything else is rejected as expired before lookup.
+    // A frozen receipt stays readable through its grace period; anything else is rejected as expired.
     if (run?.state !== "ended") this.checkId(iss, runId);
     if (!run || run.state !== "ended") throw new Refusal(404, "not_found", "No closed run by that id.");
     const receipt = this.receipt(run);
@@ -961,7 +1147,9 @@ export class RunRegistry {
 }
 
 /** Fields of record lines that never leave in an export or a query (S §8.2: private admission digests). */
-export const PRIVATE_FIELDS = new Set(["keyHash", "subject", "payload"]);
+export const PRIVATE_FIELDS = new Set(["keyHash", "subject", "payload", "fetchUrl"]);
+/** The private fields the owner's `GET /admin/v1/records?includePrivate=1` adds back (addendum §4): the fetch URL only. */
+export const OWNER_READABLE_FIELDS = new Set(["fetchUrl"]);
 
 /** A record line as it leaves the gateway, in a receipt or a query: the stored line without private digests. */
 export function exportLine(record: ParsedRecord): string {

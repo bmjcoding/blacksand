@@ -23,6 +23,7 @@ import { handleMcp, refusalOf } from "../src/mcp.ts";
 import { MCP_PROTOCOL_VERSION } from "../src/mcp-protocol.ts";
 import { type GatewayPolicy, canonical, sha256, validatePolicy } from "../src/policy.ts";
 import type { ParsedRecord } from "../src/records.ts";
+import { Issuers } from "../src/issuers.ts";
 import { type Run, RunRegistry } from "../src/runs.ts";
 import { initState, openState } from "../src/state.ts";
 import { TokenVerifier } from "../src/tokens.ts";
@@ -90,7 +91,9 @@ export const json = (res: http.ServerResponse, status: number, body: unknown, he
 
 /** A tools server that answers every call with a JSON-RPC result holding `text`. */
 export const toolsReply = (text = "plain tool output"): Respond => (r, res) => {
-  const { id } = JSON.parse(r.body) as { id: unknown };
+  const { id, method } = JSON.parse(r.body) as { id: unknown; method: string };
+  // tools/list answers a list (the gateway rebuilds and checks it, addendum §4); everything else one text result.
+  if (method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id, result: { tools: [{ name: "read_document", inputSchema: {} }] } });
   json(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
 };
 
@@ -169,7 +172,7 @@ export interface Harness {
 
 const GRANTS = (h: { egress: { host: string; port: number; private: boolean }[] }): RunGrants => ({
   allowedTools: ["read_document", "list_trusted", "plan_change", "apply_change", "delete_document"],
-  allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: h.egress, intranet: ["wiki"], creditFallback: false,
+  allowedModels: ["demo-model"], billing: ["subscription:anthropic"], operations: ["messages"], egress: h.egress, intranet: ["wiki"], creditFallback: false, repos: {},
 });
 
 export async function harness(o: HarnessOptions = {}): Promise<Harness> {
@@ -229,7 +232,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
     const runs = new RunRegistry({ policy, policySha256, imageDigest: IMAGE, records: state.records, journal: state.journal, verifier, now, usableOperation: () => false });
     runs.rebuild();
     gw = {
-      policy, policySha256, imageDigest: IMAGE, runs, journal: state.journal, records: state.records, grants: null as unknown as GrantStore, now, resolve, rules,
+      policy, policySha256, imageDigest: IMAGE, runs, issuers: new Issuers({ policy, runs, journal: state.journal, write: (r, ordinary) => runs.write(r, ordinary), publisher: null }), journal: state.journal, records: state.records, grants: null as unknown as GrantStore, now, resolve, rules,
       secrets: { mcpToken: MCP_TOKEN, hookTokens: new Map([["content_scan", HOOK_TOKEN]]) }, upstreamCa: CA, readCa: () => CA,
     };
   };
@@ -238,7 +241,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
   // The data listener's routing, as server.ts does it after its own checks: authenticate, then MCP or intranet.
   const data = http.createServer((req, res) => {
     void (async () => {
-      const run = await gw.runs.authenticate({ authorization: req.headersDistinct.authorization, "x-api-key": req.headersDistinct["x-api-key"] }, false);
+      const run = await gw.runs.authenticate({ authorization: req.headersDistinct.authorization, "x-api-key": req.headersDistinct["x-api-key"] }, false, "cluster-gw");
       if (req.url === "/mcp") return handleMcp(gw, run, req, res);
       return handleIntranet(gw, run, req, res);
     })().catch((error: unknown) => {
@@ -248,7 +251,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
   });
   // CONNECT: any plain request gets 405 (server.ts's rule); the 'connect' events are attachConnect's.
   const connect = http.createServer({ requireHostHeader: false }, (_q, s) => void s.writeHead(405).end());
-  attachConnect(new Proxy({} as Gateway, { get: (_t, k) => gw[k as keyof Gateway] }), connect);
+  attachConnect(new Proxy({} as Gateway, { get: (_t, k) => gw[k as keyof Gateway] }), connect, "cluster-gw");
   await new Promise<void>((r) => data.listen(0, "127.0.0.1", () => r()));
   await new Promise<void>((r) => connect.listen(0, "127.0.0.1", () => r()));
 

@@ -42,7 +42,8 @@ import { createEd25519Authority, runIdDeadline, runKeySha256, type RunGrants, ty
 import { profileSha256 } from "../../../services/gateway/src/qualify.ts";
 import { agentEnv, agentNamed, gatewayBase, intranetUrl, launchProfile, type AgentName, type GatewayAddress } from "./agents.ts";
 import { collectFiles, collectPatch } from "./collect.ts";
-import { admit, close, controlClient as httpsControl, pinDigest, readPrivate, receiptLines, receiptProblems, renewLoop, settingsProblems, summarize, TOKEN_SECONDS, type AdmitBody, type ControlClient, type GatewayReceipt, type GatewaySettings, type Renewal } from "./gateway.ts";
+import { close, controlClient as httpsControl, pinDigest, readPrivate, receiptLines, receiptProblems, renewLoop, settingsProblems, summarize, type ControlClient, type GatewayReceipt, type GatewaySettings, type Renewal } from "./gateway.ts";
+import { admitRetrying, runSession } from "../../../services/gateway/src/run-client.ts";
 import { getJson, must, type Kubectl, type KubectlOptions, type KubectlResult } from "./kubectl.ts";
 import { census, deleteObjects, reconcile } from "./lifecycle.ts";
 import { COMMAND_INPUTS, GATEWAY, LABEL, NS, POLICY_NAMES, PROXY_CIDR, assertPinned, gatewayDrift, list, requiredFloor, runNames, sandboxObjects, sandboxPolicy, type LiveGatewaySet } from "./manifests.ts";
@@ -334,6 +335,8 @@ export function runGrants(spec: RunSpec): RunGrants {
     egress: [...spec.allow].sort((a, b) => `${a.host}:${a.port}`.localeCompare(`${b.host}:${b.port}`)),
     intranet: sorted([...(spec.intranet?.keys() ?? [])]),
     creditFallback: spec.creditFallback === true,
+    // No Git repositories until the run spec names them (addendum §4 Git): an empty map grants none.
+    repos: {},
   };
 }
 
@@ -377,11 +380,14 @@ export async function runOnce(spec: RunSpec, deps: RunDeps): Promise<StoredRecor
     gatewayImage: settings.image, policySha256: settings.policySha256, ca: caBytes,
   });
   if (mismatch.length) throw new Error(`the run isn't the verified release's: ${mismatch.join("; ")}`);
-  const admitBody = (): AdmitBody => ({
-    token: authority.sign({ runId: gatewayRun, sessionId: session, deadline, subject: names.id, grants, ...(spec.maxModelRequests === undefined ? {} : { limits }), ttlSeconds: TOKEN_SECONDS, nowSeconds: Math.floor(deps.now() / 1000) }),
-    runKeySha256: runKeySha256(runKey),
-    deadline,
-    delegations: Object.fromEntries(tokens),
+  // Signing, the full PUT, its verified ACK (both pins, every admission and renewal) and the close: run-client.ts, shared with
+  // the local signer. Each PUT signs a higher iat and new jti; one that got no answer is re-sent byte for byte while valid.
+  const control = runSession({
+    client,
+    authority,
+    binding: { runId: gatewayRun, sessionId: session, deadline, subject: names.id, grants, ...(spec.maxModelRequests === undefined ? {} : { limits }), runKeySha256: runKeySha256(runKey), delegations: Object.fromEntries(tokens) },
+    pins: { policySha256: settings.policySha256, imageDigest: pinDigest(settings.image) ?? "" },
+    now: deps.now,
   });
 
   const own = new AbortController();
@@ -543,15 +549,14 @@ export async function runOnce(spec: RunSpec, deps: RunDeps): Promise<StoredRecor
     // Admission before the sandbox: the gateway checks the token, the grants against the issuer's ceiling, and its own pins.
     deps.progress(`run ${names.id}: admitting ${gatewayRun} at the gateway`);
     putSent = true;
-    const admitted = await admit(client, gatewayRun, admitBody());
-    if (admitted.sessionId !== session) throw new Error("the gateway admitted the run under another session");
-    if (admitted.policySha256 !== settings.policySha256) throw new Error("the gateway's loaded policy isn't the pinned one");
-    if (admitted.imageDigest !== pinDigest(settings.image)) throw new Error("the gateway reports another image than the pinned one");
+    // A PUT that got no answer is sent again, the same bytes through the same session, a bounded number of times; a refusal or
+    // the run's cancellation ends that at once, and the close below reconciles whatever the gateway holds.
+    await admitRetrying((s) => control.put(s), { signal, sleep: deps.sleep });
     renewal = renewLoop({
       deadlineMs,
       now: deps.now,
       // The loop's signal cuts a renewal still waiting at the deadline.
-      put: async (signal) => void (await admit(client, gatewayRun, admitBody(), signal)),
+      put: async (signal) => void (await control.put(signal)),
       // A gateway that moved is unreachable from the sandbox (its hostAliases name the old address): the run ends, incomplete.
       tick: async () => {
         const ip = ipv4(await gatewayPod());

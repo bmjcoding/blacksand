@@ -12,7 +12,7 @@ import { recordProblems, RUN_SCHEMA, RUN_SCHEMA_V1, type RunRecord, type RunReco
 const digest = "a".repeat(64);
 const image = `docker.io/library/node@sha256:${digest}`;
 const gatewayImage = `registry.example.com/blacksand/gateway@sha256:${digest}`;
-const grants = { allowedTools: [], allowedModels: ["gpt-6.1-sol"], billing: ["subscription:openai"], operations: ["responses"], egress: [{ host: "example.com", port: 443, private: false }], intranet: [], creditFallback: false };
+const grants = { allowedTools: [], allowedModels: ["gpt-6.1-sol"], billing: ["subscription:openai"], operations: ["responses"], egress: [{ host: "example.com", port: 443, private: false }], intranet: [], creditFallback: false, repos: {} };
 const complete: RunRecord = {
   schema: RUN_SCHEMA,
   blacksand: { version: "0.1.0", commit: null },

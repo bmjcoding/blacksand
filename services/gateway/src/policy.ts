@@ -3,6 +3,7 @@
 // ambiguous routes, invalid types, empty required values, noncanonical destinations, missing pins and malformed state. It never
 // fills in an environment value: every address, port, origin and range is in the file. Where its protection ends: the policy is
 // only as good as the owner's review of it; a signed policy that grants too much is enforced as written.
+import { checkSocketPathAnywhere } from "./listen.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { BlockList, isIP } from "node:net";
@@ -37,9 +38,35 @@ export const SUBSCRIPTION_KIND: Record<Provider, string> = {
 /** Bumped whenever a body parser, header rule or meter changes meaning: part of every route's contract hash (S §9 step 6). */
 export const PARSER_VERSION = "blacksand-gateway-wire/1";
 
-export interface TcpListener { host: string; port: number; tls: boolean }
-export interface SocketListener { socket: string; group: string; allowedAdminLogin?: string }
-export type Listener = TcpListener | SocketListener;
+/** What a bind serves. Each physical bind serves exactly one plane (addendum §2). */
+export const PLANES = ["data", "connect", "control", "admin"] as const;
+export type Plane = (typeof PLANES)[number];
+/** A Unix socket (shared with a connector group when `gid` is set, else private to the binder) or a TCP address. */
+export type BindAt = { socket: string; gid: number | null } | { host: string; port: number };
+
+/** One physical bind: one listener's one plane at one address. */
+export interface Bind {
+  /** `<listener>` for a single-plane listener, `<listener>.<plane>` for a plane of a multi-plane one: unique. */
+  id: string;
+  listener: string;
+  plane: Plane;
+  /** The logical path (the data listener's name) this bind serves; null for admin. */
+  path: string | null;
+  at: BindAt;
+  /** TLS exactly when the policy says `tls: true`, on TCP and Unix alike. */
+  tls: boolean;
+  /** The one login a privileged forwarder supplies on this data bind (Serve), required with data authentication. */
+  login: string | null;
+}
+
+/** One named listener of policy v3: its planes, its bind(s), and for a control-only listener the data path it serves. */
+export interface Listener {
+  name: string;
+  planes: Plane[];
+  /** A control-only listener's data path; null otherwise. */
+  for: string | null;
+  binds: Bind[];
+}
 
 export interface Capacity {
   runs: number; connections: number; perSource: number; headersMs: number; uploadMs: number; idleMs: number; totalMs: number;
@@ -55,6 +82,8 @@ export interface Principal {
   /** Static keys, already checked (S §2.1). Null when `jwksUrl` is set. */
   jwks: Map<string, KeyObject> | null;
   controlSha256: string;
+  /** The one data listener (logical path) this issuer's runs use; its control plane is the path's control bind. */
+  listener: string;
   grants: RunGrants;
   limits: RunLimits;
 }
@@ -136,11 +165,27 @@ export interface IntranetEndpoint { name: string; origin: string; basePath: stri
 
 export interface Network { resolver: string[]; internalCidrs: string[]; destinations: { host: string; port: number }[] }
 
+/**
+ * The gateway's view of standing egress (addendum §3 "Gateway standing"): the egress policy it pins, the shared state volume, the
+ * suspend socket it publishes on, the channel timing, and every issuer's standing path (null: none). Null for the cluster.
+ */
+export interface Standing {
+  egressPolicySha256: string;
+  volume: string;
+  suspend: { socket: string };
+  heartbeatMs: number;
+  ackMs: number;
+  leaseMs: number;
+  paths: Map<string, string | null>;
+}
+
 export interface GatewayPolicy {
-  version: 2;
+  version: 3;
   policyId: string;
   qualifyIssuer: string | null;
-  listeners: { data: TcpListener; connect: TcpListener; control: Listener; admin: Listener };
+  listeners: Map<string, Listener>;
+  /** Every physical bind, resolved at load: each serves one plane of one logical path (or admin). */
+  binds: Bind[];
   adminSha256: string;
   capacity: Capacity;
   records: RecordsConfig;
@@ -153,9 +198,72 @@ export interface GatewayPolicy {
   hooks: Map<string, Hook>;
   intranet: Map<string, IntranetEndpoint>;
   network: Network;
+  /** Git repository keys the policy catalogues (addendum §4 Git): the keys of `git.repositories`, none without Git. */
+  repositories: ReadonlySet<string>;
+  /** The local `web_fetch` tool's channel to egress and its caps (addendum §4 web_fetch); null: no fetch. */
+  webFetch: WebFetch | null;
+  /** Git smart HTTP (addendum §4 Git); null: Git is off (the default until the owner picks a custody method). */
+  git: GitConfig | null;
+  /** Standing egress and its suspend channel; null (the cluster) disables fetch and cuts per-run tunnels locally. */
+  standing: Standing | null;
+  /**
+   * S §6.5, derived once at load: every `host:port` the gateway calls (routes, refresh, hooks, MCP, intranet, JWKS, the Git
+   * apps' API and Git origins) or listens on (TCP binds). No grant names one, no tunnel reaches one.
+   */
+  protectedAuthorities: ReadonlySet<string>;
+  /** The hosts of `protectedAuthorities` (DNS names, or the binds' numeric addresses): what standing egress must exclude. */
+  protectedHosts: ReadonlySet<string>;
+  /** The protected hosts the gateway resolves while serving (an `off` route is never looked up): CONNECT's private-alias check. */
+  dialedHosts: ReadonlySet<string>;
+}
+
+/** The reserved local tool name: never forwarded upstream, and an upstream entry of that name is refused. */
+export const WEB_FETCH = "web_fetch";
+
+/** Addendum §4 web_fetch: the gateway's side of the block egress holds the same of. */
+export interface WebFetch {
+  socket: string;
+  gid: number;
+  urlBytes: number;
+  responseBytes: number;
+  perRunPerMinute: number;
+  perIssuerPerMinute: number;
+  inflight: number;
+  totalMs: number;
+}
+
+export interface GitAppConfig { appId: number; installationId: number; apiOrigin: string; gitOrigin: string; refreshLeadSeconds: number }
+export interface GitRepositoryConfig {
+  /** `<forge>/<owner>/<name>`, the policy key. */
+  key: string;
+  id: number;
+  /** Exactly `<app gitOrigin>/<owner>/<name>.git`. */
+  origin: string;
+  /** Lowercase `<owner>/<name>`, the full name a mint reply must carry. */
+  fullName: string;
+  reviewed: string;
+  label: string;
+  maxPushBytes: number;
+}
+export interface GitConfig {
+  apps: Map<string, GitAppConfig>;
+  repositories: Map<string, GitRepositoryConfig>;
+  /** Bounds on one Git exchange: reply bytes, idle gap and total time. */
+  limits: { responseBytes: number; idleMs: number; totalMs: number };
 }
 
 export class PolicyError extends Error {}
+
+/** A Unix socket path every role can bind and dial on every supported platform (listen.ts's one check, round 1 A10). */
+function unixSocket(value: unknown, at: string): string {
+  const socket = text(value, at, /^\/[A-Za-z0-9._/-]{1,200}$/);
+  try {
+    checkSocketPathAnywhere(socket);
+  } catch (error) {
+    fail(at, (error as Error).message);
+  }
+  return socket;
+}
 
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -223,24 +331,90 @@ export function contractSha256(route: Omit<Route, "route" | "qualified" | "fixtu
   }));
 }
 
-function listener(value: unknown, at: string, tcpOnly: boolean, admin: boolean): Listener {
-  if (isObject(value) && Object.hasOwn(value, "socket")) {
-    if (tcpOnly) return fail(at, "must be a TCP listener");
-    const v = shape(value, at, ["socket", "group"], admin ? ["allowedAdminLogin"] : []);
-    const socket = text(v.socket, `${at}.socket`, /^\/[\x21-\x7e]{1,200}$/);
-    const out: SocketListener = { socket, group: text(v.group, `${at}.group`, /^(?:[a-z_][a-z0-9_-]{0,31}|[0-9]{1,10})$/) };
-    if (v.allowedAdminLogin !== undefined) out.allowedAdminLogin = text(v.allowedAdminLogin, `${at}.allowedAdminLogin`, /^[\x21-\x7e]{1,128}$/);
-    return out;
+const LISTENER_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+const isLoopback = (host: string): boolean => host === "::1" || (isIP(host) === 4 && host.startsWith("127."));
+
+function tcpHost(value: unknown, at: string): string {
+  const host = text(value, at);
+  if (!isIP(host)) fail(at, "must be a numeric address");
+  return host;
+}
+
+/**
+ * Policy v3 listeners (addendum §2): named listeners, each physical bind one plane. A single-plane listener is a Unix `socket`
+ * (with `gid` it is shared with that connector group, without it private to the binder) or a TCP `host`/`port`; a control-only
+ * one names its data path in `for`. A multi-plane listener (the cluster's floor) gives each of its data, connect and control
+ * planes its own port on one host. TLS is `tls === true`, on Unix and TCP alike. Resolved here, once: a `for` must name a
+ * single-plane data listener (no aliases, chains, missing or duplicate partners), every data path has exactly one control
+ * plane, exactly one admin listener exists, and a TCP listener off loopback is TLS.
+ */
+function parseListeners(value: unknown): { listeners: Map<string, Listener>; binds: Bind[] } {
+  if (!isObject(value) || Object.keys(value).length === 0) return fail("listeners", "must name at least one listener");
+  const listeners = new Map<string, Listener>();
+  const binds: Bind[] = [];
+  for (const [name, entry] of Object.entries(value)) {
+    const at = `listeners.${name}`;
+    if (!LISTENER_NAME.test(name)) fail(at, "listener name is not valid");
+    const e0 = isObject(entry) ? entry : fail(at, "must be an object");
+    if (!Array.isArray(e0.planes) || e0.planes.length === 0) fail(`${at}.planes`, "must list at least one plane");
+    const planes = (e0.planes as unknown[]).map((x, i) => oneOf(x, `${at}.planes[${i}]`, PLANES));
+    if (new Set(planes).size !== planes.length) fail(`${at}.planes`, "has a duplicate");
+    if (planes.length > 1) {
+      // The cluster floor: data, CONNECT and control on separate ports of one host, never one route table.
+      const e = shape(entry, at, ["planes", "ports", "host", "tls"]);
+      if (!planes.includes("data") || planes.includes("admin")) fail(`${at}.planes`, "a multi-plane listener serves data with connect and/or control, never admin");
+      const ports = shape(e.ports, `${at}.ports`, planes);
+      const host = tcpHost(e.host, `${at}.host`);
+      const tls = bool(e.tls, `${at}.tls`);
+      if (!isLoopback(host) && !tls) fail(at, "is a non-loopback TCP listener without TLS");
+      const own = planes.map((plane) => ({ id: `${name}.${plane}`, listener: name, plane, path: name, at: { host, port: port(ports[plane], `${at}.ports.${plane}`) }, tls, login: null }));
+      binds.push(...own);
+      listeners.set(name, { name, planes, for: null, binds: own });
+      continue;
+    }
+    const plane = planes[0]!;
+    if (plane === "connect") fail(`${at}.planes`, "connect is served only beside data, in a multi-plane listener");
+    const unix = Object.hasOwn(e0, "socket");
+    const optional = plane === "data" ? ["login"] : [];
+    const e = unix
+      ? shape(entry, at, ["planes", "socket", ...(plane === "control" ? ["for"] : [])], ["gid", "tls", ...optional])
+      : shape(entry, at, ["planes", "host", "port", "tls", ...(plane === "control" ? ["for"] : [])]);
+    const tls = e.tls === undefined ? false : bool(e.tls, `${at}.tls`);
+    let where: BindAt;
+    if (unix) {
+      const socket = unixSocket(e.socket, `${at}.socket`);
+      const gid = e.gid === undefined ? null : typeof e.gid === "number" && Number.isSafeInteger(e.gid) && e.gid >= 0 && e.gid <= 0xffffffff ? e.gid : fail(`${at}.gid`, "must be a numeric group id");
+      // S §1.2, addendum §2: the owner's admin socket and the Serve forwarder's data socket are private to the binder.
+      if (plane === "admin" && gid !== null) fail(`${at}.gid`, "the admin socket is private: no connector group");
+      if (e.login !== undefined && gid !== null) fail(`${at}.gid`, "a login data socket is private to its forwarder: no connector group");
+      where = { socket, gid };
+    } else {
+      const host = tcpHost(e.host, `${at}.host`);
+      if (!isLoopback(host) && !tls) fail(at, "is a non-loopback TCP listener without TLS");
+      if (plane === "admin" && !isLoopback(host)) fail(at, "admin must bind loopback");
+      where = { host, port: port(e.port, `${at}.port`) };
+    }
+    const login = e.login === undefined ? null : text(e.login, `${at}.login`, /^[\x21-\x7e]{1,128}$/);
+    const forName = plane === "control" ? text(e.for, `${at}.for`, LISTENER_NAME) : null;
+    const bind: Bind = { id: name, listener: name, plane, path: plane === "admin" ? null : plane === "data" ? name : forName, at: where, tls, login };
+    binds.push(bind);
+    listeners.set(name, { name, planes, for: forName, binds: [bind] });
   }
-  const v = shape(value, at, ["host", "port", "tls"]);
-  const host = text(v.host, `${at}.host`);
-  if (!isIP(host)) fail(`${at}.host`, "must be a numeric address");
-  const loopback = host === "127.0.0.1" || host === "::1";
-  const tls = bool(v.tls, `${at}.tls`);
-  // S §1.1: server-authenticated TLS on every non-loopback TCP listener, no plaintext fallback.
-  if (!loopback && !tls) fail(at, "is a non-loopback TCP listener without TLS");
-  if (admin && !loopback) fail(at, "admin must bind loopback");
-  return { host, port: port(v.port, `${at}.port`), tls };
+  // Partners: each control-only listener names a single-plane data listener, and each data path ends up with exactly one control.
+  const controlOf = new Map<string, string>();
+  for (const l of listeners.values()) if (l.planes.length > 1 && l.planes.includes("control")) controlOf.set(l.name, l.name);
+  for (const l of listeners.values()) {
+    if (l.for === null) continue;
+    const target = listeners.get(l.for) ?? fail(`listeners.${l.name}.for`, `names unknown listener ${l.for}`);
+    if (!target.planes.includes("data")) fail(`listeners.${l.name}.for`, `${l.for} is not a data listener (no chains or aliases)`);
+    if (controlOf.has(target.name)) fail(`listeners.${l.name}.for`, `${l.for} already has a control plane (${controlOf.get(target.name)})`);
+    controlOf.set(target.name, l.name);
+  }
+  for (const l of listeners.values()) if (l.planes.includes("data") && !controlOf.has(l.name)) fail(`listeners.${l.name}`, "has no control listener naming it in for");
+  if ([...listeners.values()].filter((l) => l.planes.includes("admin")).length !== 1) fail("listeners", "exactly one admin listener is required");
+  const addresses = binds.map((b) => ("socket" in b.at ? `unix:${b.at.socket}` : `tcp:${b.at.port}`));
+  if (new Set(addresses).size !== addresses.length) fail("listeners", "ports and sockets must be unique");
+  return { listeners, binds };
 }
 
 function additions(value: unknown, at: string): Record<string, HeaderAddition> {
@@ -423,26 +597,105 @@ export interface LoadContext {
   mcpToken: boolean;
 }
 
+/**
+ * The `webFetch` block (addendum §4): the egress fetch socket and every cap, no defaults. The worst-case escaped URL in the private
+ * accept line plus its envelope must fit one record line.
+ */
+function parseWebFetch(value: unknown, records: RecordsConfig): WebFetch {
+  const e = shape(value, "webFetch", ["socket", "gid", "urlBytes", "responseBytes", "perRunPerMinute", "perIssuerPerMinute", "inflight", "totalMs"]);
+  const gid = e.gid;
+  if (typeof gid !== "number" || !Number.isSafeInteger(gid) || gid < 0) fail("webFetch.gid", "must be a numeric group id");
+  const w: WebFetch = {
+    socket: unixSocket(e.socket, "webFetch.socket"), gid: gid as number,
+    urlBytes: positive(e.urlBytes, "webFetch.urlBytes"), responseBytes: positive(e.responseBytes, "webFetch.responseBytes"),
+    perRunPerMinute: positive(e.perRunPerMinute, "webFetch.perRunPerMinute"), perIssuerPerMinute: positive(e.perIssuerPerMinute, "webFetch.perIssuerPerMinute"),
+    inflight: positive(e.inflight, "webFetch.inflight"), totalMs: positive(e.totalMs, "webFetch.totalMs"),
+  };
+  if (w.urlBytes > 8192) fail("webFetch.urlBytes", "must be at most 8192");
+  // Every URL byte may escape to `\u00XX` (6 bytes); the rest of an accept line is bounded by FETCH_ACCEPT_ENVELOPE.
+  if (w.urlBytes * 6 + FETCH_ACCEPT_ENVELOPE > records.lineBytes) fail("webFetch.urlBytes", `its escaped worst case does not fit records.lineBytes ${records.lineBytes}`);
+  return w;
+}
+/** The fields of a fetch accept line other than the URL, at their longest (ids, issuer, operation, counters, hashes). */
+export const FETCH_ACCEPT_ENVELOPE = 2048;
+
+const GIT_LABEL = /^[a-z][a-z0-9-]{0,30}$/;
+const GIT_SEGMENT = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+
+/** The `git` block (addendum §4 Git): Apps by label, reviewed repositories bound exactly to their App's Git origin, and bounds. */
+function parseGit(value: unknown, listed: (url: URL, at: string) => void): GitConfig {
+  const e = shape(value, "git", ["apps", "repositories", "limits"]);
+  const apps = new Map<string, GitAppConfig>();
+  for (const [label, entry] of Object.entries(isObject(e.apps) ? e.apps : fail("git.apps", "must be an object"))) {
+    const at = `git.apps.${label}`;
+    if (!GIT_LABEL.test(label)) fail(at, "label is not valid");
+    const a = shape(entry, at, ["appId", "installationId", "apiOrigin", "gitOrigin", "refreshLeadSeconds"]);
+    // An origin as the policy writes it, without a trailing slash: `https://<host>[:<port>]`, canonical.
+    const origin = (v: unknown, where: string): string => {
+      if (typeof v !== "string" || v.endsWith("/")) return fail(where, "must be an https origin with no trailing slash");
+      const url = canonicalUrl(`${v}/`, where, false);
+      if (url.origin !== v) fail(where, "must be an https origin with no trailing slash");
+      listed(url, where);
+      return url.origin;
+    };
+    const lead = positive(a.refreshLeadSeconds, `${at}.refreshLeadSeconds`);
+    if (lead >= 3600) fail(`${at}.refreshLeadSeconds`, "must be under an hour");
+    apps.set(label, { appId: positive(a.appId, `${at}.appId`), installationId: positive(a.installationId, `${at}.installationId`), apiOrigin: origin(a.apiOrigin, `${at}.apiOrigin`), gitOrigin: origin(a.gitOrigin, `${at}.gitOrigin`), refreshLeadSeconds: lead });
+  }
+  if (apps.size === 0) fail("git.apps", "must name at least one App");
+  const repositories = new Map<string, GitRepositoryConfig>();
+  const ids = new Set<number>();
+  for (const [key, entry] of Object.entries(isObject(e.repositories) ? e.repositories : fail("git.repositories", "must be an object"))) {
+    const at = `git.repositories.${key}`;
+    const parts = key.split("/");
+    if (parts.length !== 3 || !parts.every((p) => GIT_SEGMENT.test(p) && !p.endsWith(".git"))) fail(at, "key must be <forge>/<owner>/<name>, lowercase");
+    const r = shape(entry, at, ["id", "origin", "reviewed", "label", "maxPushBytes"]);
+    const label = text(r.label, `${at}.label`, GIT_LABEL);
+    const app = apps.get(label) ?? fail(`${at}.label`, "names no App");
+    const [, owner, name] = parts as [string, string, string];
+    if (r.origin !== `${app.gitOrigin}/${owner}/${name}.git`) fail(`${at}.origin`, `must be exactly ${app.gitOrigin}/${owner}/${name}.git`);
+    const reviewed = text(r.reviewed, `${at}.reviewed`, /^\d{4}-\d{2}-\d{2}$/);
+    if (Number.isNaN(Date.parse(`${reviewed}T00:00:00Z`))) fail(`${at}.reviewed`, "is not a date");
+    const id = positive(r.id, `${at}.id`);
+    if (ids.has(id)) fail(`${at}.id`, "is listed twice");
+    ids.add(id);
+    repositories.set(key, { key, id, origin: r.origin as string, fullName: `${owner}/${name}`, reviewed, label, maxPushBytes: positive(r.maxPushBytes, `${at}.maxPushBytes`) });
+  }
+  if (repositories.size === 0) fail("git.repositories", "must name at least one reviewed repository");
+  const l = shape(e.limits, "git.limits", ["responseBytes", "idleMs", "totalMs"]);
+  return { apps, repositories, limits: { responseBytes: positive(l.responseBytes, "git.limits.responseBytes"), idleMs: positive(l.idleMs, "git.limits.idleMs"), totalMs: positive(l.totalMs, "git.limits.totalMs") } };
+}
+
+/** The `standing` block: the egress pin, volume, suspend socket, `heartbeatMs < ackMs < leaseMs`, and the complete issuer map. */
+function parseStanding(value: unknown, principals: ReadonlyMap<string, Principal>): Standing {
+  const e = shape(value, "standing", ["egressPolicySha256", "volume", "suspend", "heartbeatMs", "ackMs", "leaseMs", "paths"]);
+  const suspend = shape(e.suspend, "standing.suspend", ["socket"]);
+  const timing = { heartbeatMs: positive(e.heartbeatMs, "standing.heartbeatMs"), ackMs: positive(e.ackMs, "standing.ackMs"), leaseMs: positive(e.leaseMs, "standing.leaseMs") };
+  if (!(timing.heartbeatMs < timing.ackMs && timing.ackMs < timing.leaseMs)) fail("standing", "needs heartbeatMs < ackMs < leaseMs");
+  const raw = isObject(e.paths) ? e.paths : fail("standing.paths", "must be an object");
+  const paths = new Map<string, string | null>();
+  for (const [iss, path] of Object.entries(raw)) {
+    if (!principals.has(iss)) fail(`standing.paths.${iss}`, "is not an issuer");
+    paths.set(iss, path === null ? null : text(path, `standing.paths.${iss}`, LISTENER_NAME));
+  }
+  for (const iss of principals.keys()) if (!paths.has(iss)) fail("standing.paths", `must name every issuer: ${iss} is missing`);
+  return {
+    egressPolicySha256: digest(e.egressPolicySha256, "standing.egressPolicySha256"), volume: digest(e.volume, "standing.volume"),
+    suspend: { socket: unixSocket(suspend.socket, "standing.suspend.socket") }, ...timing, paths,
+  };
+}
+
 /** The environment variable a hook's bearer comes from: its id uppercased, non-alphanumerics as `_` (G §4.1). */
 export const hookTokenEnv = (id: string): string => `BLACKSAND_HOOK_${id.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_TOKEN`;
 
 /** Validate a parsed policy object against every §3 rule. Throws PolicyError naming the first problem. */
 export function validatePolicy(value: unknown, ctx: LoadContext): GatewayPolicy {
-  const top = shape(value, "", ["version", "policyId", "qualifyIssuer", "listeners", "adminSha256", "capacity", "records", "principals", "providers", "mcp", "tools", "hooks", "intranet", "network"]);
-  if (top.version !== 2) fail("version", "must be 2");
+  const top = shape(value, "", ["version", "policyId", "qualifyIssuer", "listeners", "adminSha256", "capacity", "records", "principals", "providers", "mcp", "tools", "hooks", "intranet", "network", "standing", "webFetch", "git"]);
+  if (top.version !== 3) fail("version", "must be 3");
   const policyId = text(top.policyId, "policyId", ID_PATTERN);
   const qualifyIssuer = top.qualifyIssuer === null ? null : text(top.qualifyIssuer, "qualifyIssuer", ID_PATTERN);
 
-  const l = shape(top.listeners, "listeners", ["data", "connect", "control", "admin"]);
-  const listeners = {
-    data: listener(l.data, "listeners.data", true, false) as TcpListener,
-    connect: listener(l.connect, "listeners.connect", true, false) as TcpListener,
-    control: listener(l.control, "listeners.control", false, false),
-    admin: listener(l.admin, "listeners.admin", false, true),
-  };
-  const ports = Object.values(listeners).flatMap((x) => ("port" in x ? [x.port] : []));
-  if (new Set(ports).size !== ports.length) fail("listeners", "ports must be unique");
-  if ("socket" in listeners.control && listeners.control.allowedAdminLogin !== undefined) fail("listeners.control", "allowedAdminLogin is admin-only");
+  const { listeners, binds } = parseListeners(top.listeners);
 
   const c = shape(top.capacity, "capacity", ["runs", "connections", "perSource", "headersMs", "uploadMs", "idleMs", "totalMs", "connectMs", "errorBytes"]);
   const capacity = Object.fromEntries(Object.entries(c).map(([k, x]) => [k, positive(x, `capacity.${k}`)])) as unknown as Capacity;
@@ -586,7 +839,14 @@ export function validatePolicy(value: unknown, ctx: LoadContext): GatewayPolicy 
     mcp = { url: url.href, internal, bearer: bool(e.bearer, "mcp.bearer"), timeoutMs: positive(e.timeoutMs, "mcp.timeoutMs") };
   }
   if ((mcp?.bearer ?? false) !== ctx.mcpToken) fail("mcp.bearer", "BLACKSAND_UPSTREAM_MCP_TOKEN is required exactly when MCP bearer auth is configured");
-  if (!mcp && (tools.size || hooks.size)) fail("mcp", "tools and hooks need an MCP upstream");
+  // A local-only MCP surface is allowed: `web_fetch` alone needs no upstream (addendum §4). Upstream tools and hooks still do.
+  // Hooks run on the local tool too (addendum §4 "run hooks"), so a local-only surface keeps them; upstream tools need MCP.
+  if (!mcp && [...tools.keys()].some((name) => name !== WEB_FETCH)) fail("mcp", "upstream tools need an MCP upstream");
+  const webFetch = top.webFetch === null ? null : parseWebFetch(top.webFetch, records);
+  const fetchTool = tools.get(WEB_FETCH);
+  if ((fetchTool === undefined) !== (webFetch === null)) fail("webFetch", "the web_fetch tool and the webFetch block come together");
+  // outputTrust defaults to trusted, so this also requires it to be written out (addendum §4: explicit `"untrusted"`).
+  if (fetchTool && fetchTool.outputTrust !== "untrusted") fail(`tools.${WEB_FETCH}.outputTrust`, "must be untrusted, written out");
 
   const it = isObject(top.intranet) ? top.intranet : fail("intranet", "must be an object");
   const intranet = new Map<string, IntranetEndpoint>();
@@ -623,30 +883,48 @@ export function validatePolicy(value: unknown, ctx: LoadContext): GatewayPolicy 
   const pr = isObject(top.principals) ? top.principals : fail("principals", "must be an object");
   if (Object.keys(pr).length === 0) fail("principals", "must name at least one issuer");
   const principals = new Map<string, Principal>();
+  const git = top.git === null ? null : parseGit(top.git, listed);
+  const repositories: ReadonlySet<string> = new Set(git?.repositories.keys() ?? []);
   const catalogueModels = new Set([...providers.values()].flatMap((pc) => pc.models));
-  const protectedAuthorities = new Set([...routes.values()].map((rt) => rt.authority));
-  for (const pc of providers.values()) if (pc.refresh) protectedAuthorities.add(authorityOf(new URL(pc.refresh.url)));
-  for (const hook of hooks.values()) protectedAuthorities.add(authorityOf(new URL(hook.url)));
-  if (mcp) protectedAuthorities.add(authorityOf(new URL(mcp.url)));
-  for (const ep of intranet.values()) protectedAuthorities.add(authorityOf(new URL(`${ep.origin}/`)));
+  // S §6.5, the one derivation: every destination the gateway itself calls or listens on. `dialed` keeps the hosts it resolves
+  // while serving: a route that is `off` (and the refresh host of a provider with no other route) is never looked up.
+  const protectedAuthorities = new Set<string>();
+  const dialedHosts = new Set<string>();
+  const protect = (url: URL, dialed = true): void => {
+    protectedAuthorities.add(authorityOf(url));
+    if (dialed) dialedHosts.add(url.hostname.replace(/^\[|\]$/g, ""));
+  };
+  for (const rt of routes.values()) protect(new URL(rt.url), rt.route !== "off");
+  const liveProviders = new Set([...routes.values()].filter((rt) => rt.route !== "off").map((rt) => rt.provider));
+  for (const pc of providers.values()) if (pc.refresh) protect(new URL(pc.refresh.url), liveProviders.has(pc.provider));
+  for (const hook of hooks.values()) protect(new URL(hook.url));
+  if (mcp) protect(new URL(mcp.url));
+  for (const ep of intranet.values()) protect(new URL(`${ep.origin}/`));
+  // The forge's API and Git origins: only the gateway's own Git relay reaches them, never a tunnel or a fetch.
+  for (const app of git?.apps.values() ?? []) for (const origin of [app.apiOrigin, app.gitOrigin]) protect(new URL(`${origin}/`));
+  // The gateway's own TCP binds (numeric addresses; its interface addresses are refused by the transport rules as well).
+  for (const b of binds) if ("port" in b.at) protectedAuthorities.add(`${b.at.host}:${b.at.port}`);
   // Every issuer's JWKS host is protected from every issuer's tunnels, so collect them all before any ceiling is checked.
   for (const entry of Object.values(pr)) {
     const url = isObject(entry) && typeof entry.jwksUrl === "string" && URL.canParse(entry.jwksUrl) ? new URL(entry.jwksUrl) : null;
-    if (url) protectedAuthorities.add(authorityOf(url));
+    if (url) protect(url);
   }
   /** Static public keys seen so far: no two issuers may share a key. */
   const staticKeys = new Set<string>();
   for (const [iss, entry] of Object.entries(pr)) {
     const at = `principals.${iss}`;
     if (!ID_PATTERN.test(iss)) fail(at, "issuer id is not valid");
-    const e = shape(entry, at, ["audience", "prefix", "controlSha256", "grants", "limits"], ["jwksUrl", "jwks"]);
+    const e = shape(entry, at, ["listener", "audience", "prefix", "controlSha256", "grants", "limits"], ["jwksUrl", "jwks"]);
+    const path = text(e.listener, `${at}.listener`, LISTENER_NAME);
+    // Addendum §2: an issuer names one data path; no issuer names a control or admin bind.
+    if (!listeners.get(path)?.planes.includes("data")) fail(`${at}.listener`, `${path} is not a data listener`);
     if ((e.jwksUrl === undefined) === (e.jwks === undefined)) fail(at, "needs exactly one of jwksUrl or jwks");
     let jwksUrl: string | null = null;
     let jwks: Map<string, KeyObject> | null = null;
     if (e.jwksUrl !== undefined) {
       const url = canonicalUrl(e.jwksUrl, `${at}.jwksUrl`, false);
       listed(url, `${at}.jwksUrl`);
-      protectedAuthorities.add(authorityOf(url));
+      protect(url);
       jwksUrl = url.href;
     } else {
       try {
@@ -687,23 +965,35 @@ export function validatePolicy(value: unknown, ctx: LoadContext): GatewayPolicy 
     }
     // creditFallback grants only the conditional §7.3 transition; the issuer's billing class for Anthropic stays its subscription.
     if (grants.creditFallback && !grants.billing.includes("subscription:anthropic")) fail(`${at}.grants.creditFallback`, "follows only Anthropic subscription billing");
+    for (const repo of Object.keys(grants.repos)) if (!repositories.has(repo)) fail(`${at}.grants.repos`, `${repo} is not a configured Git repository`);
     const lim = shape(e.limits, `${at}.limits`, LIMIT_NAMES);
     const limits = Object.fromEntries(LIMIT_NAMES.map((k) => [k, positive(lim[k], `${at}.limits.${k}`)])) as RunLimits;
     principals.set(iss, {
       iss, audience: text(e.audience, `${at}.audience`, /^[\x21-\x7e]{1,120}$/), prefix: text(e.prefix, `${at}.prefix`, /^[A-Za-z0-9][A-Za-z0-9._:-]{0,31}$/),
-      jwksUrl, jwks, controlSha256: digest(e.controlSha256, `${at}.controlSha256`), grants, limits,
+      jwksUrl, jwks, controlSha256: digest(e.controlSha256, `${at}.controlSha256`), listener: path, grants, limits,
     });
   }
   const prefixes = [...principals.values()].map((x) => x.prefix);
   for (const a of prefixes) for (const b of prefixes) if (a !== b && a.startsWith(b)) fail("principals", `prefixes ${a} and ${b} overlap`);
   if (new Set(prefixes).size !== prefixes.length) fail("principals", "prefixes must be distinct");
+  // Addendum §2: a unique audience per issuer, so no token is valid for two.
+  const audiences = [...principals.values()].map((x) => x.audience);
+  if (new Set(audiences).size !== audiences.length) fail("principals", "audiences must be distinct");
   const controls = [...principals.values()].map((x) => x.controlSha256);
   const adminSha256 = digest(top.adminSha256, "adminSha256");
   if (new Set([...controls, adminSha256]).size !== controls.length + 1) fail("principals", "admin and issuer bearers must be distinct");
   if (qualifyIssuer !== null && (principals.size !== 1 || !principals.has(qualifyIssuer))) fail("qualifyIssuer", "a qualification deployment admits exactly its one issuer");
+  for (const l of listeners.values()) if (l.planes.includes("data") && ![...principals.values()].some((x) => x.listener === l.name)) fail(`listeners.${l.name}`, "no issuer uses this data path");
   for (const d of destinationSet) if (!used.has(d)) fail("network.destinations", `${d} is listed but nothing uses it`);
+  const standing = top.standing === null ? null : parseStanding(top.standing, principals);
+  // Fetch goes through standing egress's fetch channel, derived from its last acknowledged snapshot: no standing, no fetch.
+  if (webFetch && !standing) fail("webFetch", "needs standing egress (the cluster has no fetch)");
+  // A Git push names refs/heads/agent/<runId>: every issuer whose ceiling grants a repository needs a ref-safe prefix.
+  for (const x of principals.values()) if (Object.keys(x.grants.repos).length && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(x.prefix)) fail(`principals.${x.iss}.prefix`, "must be ref-safe (letters, digits, - and _) for Git");
+  // Addendum §2 "Static JWKS on Builder": with standing egress every issuer's keys are in the signed policy, never fetched.
+  if (standing) for (const x of principals.values()) if (x.jwksUrl !== null) fail(`principals.${x.iss}.jwksUrl`, "a policy with standing egress takes static jwks only");
 
-  return { version: 2, policyId, qualifyIssuer, listeners, adminSha256, capacity, records, principals, providers, routes, mcp, tools, hooks, intranet, network: { resolver, internalCidrs, destinations } };
+  return { version: 3, policyId, qualifyIssuer, listeners, binds, adminSha256, capacity, records, principals, providers, routes, mcp, tools, hooks, intranet, network: { resolver, internalCidrs, destinations }, repositories, standing, webFetch, git, protectedAuthorities, protectedHosts: new Set([...protectedAuthorities].map((a) => a.slice(0, a.lastIndexOf(":")))), dialedHosts };
 }
 
 /**

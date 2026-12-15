@@ -2,6 +2,7 @@
 // checked numeric address with the original TLS name and Host, send the checked body, and wait for the response head within the
 // connect and total bounds. An abort destroys the request at once. Nothing here retries or follows a redirect.
 import type { IncomingMessage, OutgoingHttpHeaders } from "node:http";
+import { Readable } from "node:stream";
 import type { AddressRules, Resolve } from "./transport.ts";
 import { checkedRequest, resolveChecked } from "./transport.ts";
 
@@ -19,7 +20,8 @@ export class UpstreamFailure extends Error {
 export interface ExchangeOptions {
   method: string;
   headers: OutgoingHttpHeaders;
-  body: Buffer | null;
+  /** The checked body, or a stream the caller has bounded (Git's pack, never buffered); a stream error fails the exchange. */
+  body: Buffer | null | Readable;
   rules: AddressRules;
   resolve: Resolve;
   signal: AbortSignal;
@@ -41,7 +43,7 @@ export async function exchange(url: URL, o: ExchangeOptions): Promise<{ response
   let late: NodeJS.Timeout | undefined;
   try {
     addresses = await Promise.race([
-      resolveChecked(url.hostname.replace(/^\[|\]$/g, ""), o.rules, o.resolve),
+      resolveChecked(url.hostname.replace(/^\[|\]$/g, ""), o.rules, o.resolve, o.signal),
       new Promise<never>((_, reject) => (late = setTimeout(() => reject(new UpstreamFailure("unsent", true, "resolution ran past the time bound")), o.totalMs))),
     ]);
   } catch (error) {
@@ -55,7 +57,8 @@ export async function exchange(url: URL, o: ExchangeOptions): Promise<{ response
   return new Promise((resolve, reject) => {
     let sent = false;
     let settled = false;
-    const request = checkedRequest(url, { method: o.method, headers: o.headers, address: addresses[0]!, ...(o.ca ? { ca: o.ca } : {}), ...(o.internal ? { internal: true } : {}), timeoutMs: o.connectMs });
+    // The address is checked once more right before the dial (addendum §1 On-link: "recheck immediately before each numeric dial").
+    const request = checkedRequest(url, { method: o.method, headers: o.headers, address: addresses[0]!, rules: o.rules, ...(o.ca ? { ca: o.ca } : {}), ...(o.internal ? { internal: true } : {}), timeoutMs: o.connectMs });
     const fail = (timeout: boolean, message: string): void => {
       if (settled) return;
       settled = true;
@@ -98,7 +101,10 @@ export async function exchange(url: URL, o: ExchangeOptions): Promise<{ response
       o.signal.addEventListener("abort", destroy, { once: true });
       resolve({ response, destroy, sentAt: Date.now() });
     });
-    request.end(o.body ?? undefined);
+    if (o.body instanceof Readable) {
+      o.body.once("error", () => fail(false, "the request body was cut"));
+      o.body.pipe(request);
+    } else request.end(o.body ?? undefined);
   });
 }
 

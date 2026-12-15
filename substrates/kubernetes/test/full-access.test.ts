@@ -204,7 +204,7 @@ test("the condition: every adapter's sandbox Pod is locked down, so full access 
       assert.deepEqual(record.policy.grants.intranet, ["wiki"], at);
       assert.ok(pod.containers[0].volumeMounts.some((m: Any) => m.mountPath === COMMAND_INPUTS && m.readOnly), at);
       const bare = await runPod(name, { intranet: false });
-      assert.deepEqual(bare.record.policy.grants, { allowedTools: [], allowedModels: [], billing: [], operations: [], egress: [], intranet: [], creditFallback: false }, `${at}, no intranet: no grant at all`);
+      assert.deepEqual(bare.record.policy.grants, { allowedTools: [], allowedModels: [], billing: [], operations: [], egress: [], intranet: [], creditFallback: false, repos: {} }, `${at}, no intranet: no grant at all`);
       assert.equal(bare.record.run.complete, true, `${at}: ${bare.record.run.error}`);
     }
     // And the record says how the harness ran, and whether the adapter is qualified.
