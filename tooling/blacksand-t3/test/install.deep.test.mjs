@@ -255,18 +255,6 @@ test("with --unisolated-build saved, builds may run as you, and status says so",
   assert.match(optedIn.run(["status"]).stdout, /^builds: +as you \(installed with --unisolated-build/m);
 });
 
-test("ci/run sets BLACKSAND_T3_UNISOLATED_BUILD=1 on every step that checks or builds upstream", () => {
-  const ciRun = fs.readFileSync(path.join(ROOT, "..", "..", "ci", "run"), "utf8");
-  const lines = ciRun
-    .split("\n")
-    .filter((line) => !/^\s*#/.test(line))
-    .filter((line) => /node bin\/t3 (check|upgrade|update|smoke|poll)\b/.test(line));
-  assert.ok(lines.length >= 2, "ci/run checks and build both invoke bin/t3 check");
-  for (const line of lines) {
-    assert.match(line, /\bBLACKSAND_T3_UNISOLATED_BUILD=1\b/, line.trim());
-  }
-});
-
 // ------------------------------------------------------ the build account --
 
 /** Stubs for setup_builder: sudo and account creation do nothing; the build account is this one. */

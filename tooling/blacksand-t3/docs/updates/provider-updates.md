@@ -58,7 +58,7 @@ own advisories.
 
 A held version shows in `blacksand updates`, with the exact approval entry, and in the
 morning message, as does a provider move waiting for your signature, one released, and a
-provider the night couldn't check (by name only) ([the update pipeline](../../../../docs/ci/update-pipeline.md)).
+provider the night couldn't check (by name only) ([0003](../../../../docs/decisions/0003-update-pipeline.md)).
 
 ### Installing the pinned version
 
@@ -309,8 +309,7 @@ from before the provider lane can't read a `providers` section. So the order is:
 2. Wait for the machines' reports, not a check by hand
    ([0004](../../../../docs/decisions/0004-morning-message-and-machine-reports.md)):
    every machine on the signer's list (the desktop, each SSH host, and each phone service
-   host) writes the verified commit it runs to its own key in the CI bucket
-   ([the machines' reports](../../../../docs/ci/signer.md#the-machines-reports)). When
+   host) writes the verified commit it runs to its own key in the CI bucket. When
    every listed machine's report names a commit at or after step 1's, go on. The signer
    applies the same wait to every provider move after this, so a machine that's off, or
    can't self-update, holds the provider lane back (and nothing else) until it reports or

@@ -81,12 +81,12 @@ NODE_CHECK='
   process.exit(maj === fmaj && (min > fmin || (min === fmin && pat >= fpat)) ? 0 : 1);
 '
 NODE_NEED="Node 26, $NODE_FLOOR or a later 26 release (Oct 2026 security fixes)"
-# The Node the Linux fallback installs when no Node on PATH meets the floor: the
-# release #10's CI images pin (ci/images/linux.sh), nodejs.org's SHASUMS256.txt
-# for v26.15.0 (2026-12-09), checked with gpgv against Node's release key
-# 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 when pinned. No keyring ships on a
-# fresh Linux, so the signature is checked when the pin moves, not here; the
-# pinned hash is. Move all three together, to a release at least 24 hours old.
+# The Node the Linux fallback installs when no Node on PATH meets the floor:
+# nodejs.org's SHASUMS256.txt for v26.15.0 (2026-12-09), checked with gpgv
+# against Node's release key 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 when
+# pinned. No keyring ships on a fresh Linux, so the signature is checked when
+# the pin moves, not here; the pinned hash is. Move all three together, to a
+# release at least 24 hours old.
 NODE_LINUX_VERSION=v26.15.0
 NODE_LINUX_SHA256_X64=8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
 NODE_LINUX_SHA256_ARM64=9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af

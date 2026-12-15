@@ -14,7 +14,8 @@ installs that pin ([self-update](self-update.md)).
 hand, and `.allowed_signers` lists no evaluator key. `evaluate.yml` has no schedule: it
 runs only when dispatched by hand, and its `commit` job stays off unless
 `BLACKSAND_EVALUATOR_PUBLISH` is `true`. Only one pin publisher runs at a time. The next
-step is the operator's own signer ([signer](../../../../docs/ci/signer.md)), with a
+step is the operator's own signer ([0003](../../../../docs/decisions/0003-update-pipeline.md),
+[0004](../../../../docs/decisions/0004-morning-message-and-machine-reports.md)), with a
 fresh state; scheduling this workflow to publish instead would need its own decision,
 because it lacks two of that signer's controls: the check that the fleet is ready
 before a `providers` move, and a commit SHA (it outputs a tag) as the outcome the

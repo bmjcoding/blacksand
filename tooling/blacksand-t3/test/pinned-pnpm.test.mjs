@@ -426,12 +426,6 @@ test("every build checks Vite+'s home before the install and after packaging; on
   assert.ok(after > at("await packageApp("), "and after packaging");
 });
 
-test("CI installs the pinned pnpm through install.sh, never Corepack", () => {
-  const text = read("../../ci/run");
-  assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ""), /corepack/);
-  assert.match(text, /source \.\/install\.sh && install_pnpm "\$HOME\/\.local"/);
-});
-
 const REAL = process.env.BLACKSAND_T3_REAL_PNPM;
 
 test("real pnpm: the pinned binary verifies, and with the build's settings a project asking for another pnpm still runs it", { skip: !REAL && "set BLACKSAND_T3_REAL_PNPM to the pinned pnpm (<prefix>/lib/node_modules/pnpm/pnpm)" }, () => {

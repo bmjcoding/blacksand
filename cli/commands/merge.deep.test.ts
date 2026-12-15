@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { after, test } from "node:test";
 
-import { cleanup, key, scratch, signersLine, type Key } from "../../ci/test/fixtures.ts";
+import { cleanup, key, scratch, signersLine, type Key } from "../../scripts/git-fixtures.ts";
 import { remoteRefs } from "../../scripts/push-main.ts";
 import { fakeClock } from "../../src/core/clock.ts";
 import type { Context } from "../../src/core/command.ts";

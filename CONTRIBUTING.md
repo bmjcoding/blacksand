@@ -11,9 +11,8 @@ Issues and pull requests are welcome. Follow the private reporting process in
 | `src/` | Shared core runtime, platform discovery, and commit trust checks (`src/trust/`) |
 | `services/gateway/` | The gateway: the one service between sandboxes and vendors, tools and intranet, holding the owner's logins, with its signed policy, records, journal and Kill Switch |
 | `tooling/blacksand-t3/` | blacksand-t3: builds T3 Code from upstream source with its calls home removed |
-| `ci/` | Owned CI: the job table (`ci/jobs.json`), job runner (`ci/run`), launcher, guests and images |
 | `scripts/` | Test runner, property-test replayer, single-executable build, history/GitHub verifiers and `land-pr.ts` / `push-main.ts` |
-| `docs/` | Architecture decisions, CI guides and the threat model |
+| `docs/` | Architecture decisions and the threat model |
 
 ## Set up
 
@@ -28,7 +27,7 @@ git config core.hooksPath .githooks   # typecheck, fast tests, ShellCheck, and t
 ## Build, lint and test
 
 ```sh
-npm run typecheck    # tsc --noEmit, for src/, cli/, scripts/, ci/ and services/, then tooling/blacksand-t3's TypeScript tests
+npm run typecheck    # tsc --noEmit, for src/, cli/, scripts/ and services/, then tooling/blacksand-t3's TypeScript tests
 npm test             # the fast tier: a few seconds
 npm run test:deep    # signed histories, installer runs, real timeouts, property sweeps
 shellcheck -S warning path/to/script.sh
@@ -60,8 +59,7 @@ SHA-256 hash before writing `dist/blacksand`.
 
 Changes under `tooling/blacksand-t3/bin/` or `tooling/blacksand-t3/lib/` also need a full
 build: run `./blacksand t3 upgrade` (or `./blacksand t3 check --build`) on a Mac with the
-build account, or `ci/run build` in an isolated CI guest.
-[Testing](tooling/blacksand-t3/docs/security/testing.md) describes the suite.
+build account. [Testing](tooling/blacksand-t3/docs/security/testing.md) describes the suite.
 
 ## Commits and sign-off
 
@@ -142,8 +140,6 @@ the change.
 | `tooling/blacksand-t3/lib/rules.mjs`, `tooling/blacksand-t3/lib/features.mjs` | what is stripped and replaced, and which rules may be left out |
 | `tooling/blacksand-t3/lib/overrides.json`, `tooling/blacksand-t3/lib/known-resolutions.txt` | security overrides, and non-registry dependency sources |
 | `tooling/blacksand-t3/lib/pnpm.mjs` | the pinned pnpm and its digests |
-| `ci/jobs.json`, `ci/run`, `ci/launcher/` | which jobs run, where, for how long, and the program that starts them |
-| `ci/guest/start.sh`, `ci/cloud/boot.sh`, `ci/images/` | what a guest and a CI machine run as root, and what the images hold |
 
 For a T3 rule change, include the output of `blacksand t3 check` against the pinned release,
 and say which upstream commit moved the code. For a new dependency, say what it's for and why
