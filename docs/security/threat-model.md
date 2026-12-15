@@ -84,4 +84,3 @@ Gateway paths are written `gateway/src/…` and
 
 - blacksand-t3: [threat model](../../tooling/blacksand-t3/docs/security/threat-model.md)
 - The agent gateway: [gateway README](../../services/gateway/README.md)
-- CI on owned machines: [what it doesn't protect against](../ci/README.md#what-it-doesnt-protect-against)

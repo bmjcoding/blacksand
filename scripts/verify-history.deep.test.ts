@@ -13,7 +13,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { after, test } from "node:test";
 
-import { cleanup, git, key, repository, scratch, signersLine, type Key } from "../ci/test/fixtures.ts";
+import { cleanup, git, key, repository, scratch, signersLine, type Key } from "./git-fixtures.ts";
 import { anchorOf } from "../src/trust/check.ts";
 import { localGit } from "../src/trust/git.ts";
 import { fingerprint } from "../src/trust/signers.ts";

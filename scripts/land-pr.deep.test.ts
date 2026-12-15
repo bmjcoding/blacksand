@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { after, test } from "node:test";
 
-import { cleanup, key, scratch, signersLine, type Key } from "../ci/test/fixtures.ts";
+import { cleanup, key, scratch, signersLine, type Key } from "./git-fixtures.ts";
 import { landPr } from "./land-pr.ts";
 import { remoteRefs } from "./push-main.ts";
 import { verifyHistory, type PinCheck } from "./verify-history.ts";

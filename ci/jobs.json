@@ -1,8 +1,0 @@
-{
-  "version": 1,
-  "jobs": {
-    "checks": {"trigger": {"push": {"refs": ["refs/heads/main", "refs/pull/*/head"]}}, "platform": "linux-x64", "size": "large", "minutes": 10},
-    "deep": {"trigger": {"push": {"refs": ["refs/heads/main", "refs/pull/*/head"]}}, "platform": "linux-x64", "size": "large", "minutes": 15},
-    "build": {"trigger": {"push": {"refs": ["refs/heads/main", "refs/pull/*/head"], "paths": ["tooling/blacksand-t3/bin/**", "tooling/blacksand-t3/lib/**", "tooling/blacksand-t3/pin.json", "tooling/blacksand-t3/ci/build-channels.mjs", "tooling/blacksand-t3/ci/is-main.mjs", "tooling/blacksand-t3/ci/render-runner.mjs", "ci/run", "ci/jobs.json"]}}, "platform": "linux-x64", "size": "large", "minutes": 25}
-  }
-}

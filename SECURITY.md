@@ -30,9 +30,7 @@ Everything in this repository is in scope:
     `tooling/blacksand-t3/lib/`);
   - self-update and the pin trust rules (`tooling/blacksand-t3/lib/selfupdate.mjs`);
   - the setup scripts (`tooling/blacksand-t3/install.sh`, `tooling/blacksand-t3/scripts/`);
-- repository rulesets and landing hooks (`.github/rulesets.json`, `.githooks/`, `scripts/`) and
-  CI on owned machines (`ci/`), including the job table, launcher, guest startup script, and
-  image scripts;
+- repository rulesets and landing hooks (`.github/rulesets.json`, `.githooks/`, `scripts/`);
 - instructions in a README or `docs/` folder that would weaken a machine's security if
   followed as written.
 

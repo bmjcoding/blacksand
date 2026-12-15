@@ -1,5 +1,5 @@
-// Test fixtures for CI: throwaway folders, SSH keys, signed git repositories
-// and ustar archives. Every value is synthetic.
+// Test fixtures for signed git histories: throwaway folders, SSH keys and
+// repositories. Every value is synthetic.
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -9,7 +9,7 @@ import * as path from "node:path";
 const made: string[] = [];
 
 /** A new folder, removed by `cleanup`. */
-export function scratch(name = "ci"): string {
+export function scratch(name = "git"): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `blacksand-${name}-`)));
   made.push(dir);
   return dir;
@@ -77,36 +77,4 @@ export function repository(dir: string) {
     branch: (name: string) => git(dir, ["checkout", "-q", "-B", name]),
     head: () => git(dir, ["rev-parse", "HEAD"]),
   };
-}
-
-/** A ustar archive of `files` (name -> text; a name ending in / is a folder). */
-export function ustar(files: Record<string, string>): Buffer {
-  const blocks: Buffer[] = [];
-  for (const [name, text] of Object.entries(files)) {
-    const header = Buffer.alloc(512);
-    const body = Buffer.from(name.endsWith("/") ? "" : text);
-    header.write(name, 0, 100);
-    header.write("0000644\0", 100);
-    header.write(`${body.length.toString(8).padStart(11, "0")}\0`, 124);
-    header.write("00000000000\0", 136);
-    header.write(name.endsWith("/") ? "5" : "0", 156);
-    header.write("ustar\u000000", 257);
-    header.fill(" ", 148, 156);
-    let sum = 0;
-    for (const byte of header) sum += byte;
-    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
-    blocks.push(header, body, Buffer.alloc((512 - (body.length % 512)) % 512));
-  }
-  return Buffer.concat([...blocks, Buffer.alloc(1024)]);
-}
-
-/**
- * A self-signed certificate and key for 127.0.0.1, made by openssl in `dir`, for an HTTPS server a test runs:
- * synthetic, made fresh each time, and trusted only where a test says so.
- */
-export function selfSigned(dir: string): { cert: string; key: string; certFile: string } {
-  const [keyFile, certFile] = [path.join(dir, "tls-key.pem"), path.join(dir, "tls-cert.pem")];
-  const made = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyFile, "-out", certFile], { encoding: "utf8", timeout: 30_000 });
-  if (made.status !== 0) throw new Error(`openssl couldn't make a certificate: ${made.stderr ?? made.error}`);
-  return { cert: fs.readFileSync(certFile, "utf8"), key: fs.readFileSync(keyFile, "utf8"), certFile };
 }
