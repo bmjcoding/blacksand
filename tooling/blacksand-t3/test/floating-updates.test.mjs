@@ -40,7 +40,15 @@ import {
 } from "../lib/ledger.mjs";
 import { emitOsc7501, formatOsc7501 } from "../lib/osc7501.mjs";
 import { channelEntry, pinReleaseOf, readPin, validatePin } from "../lib/pin.mjs";
-import { PROVIDER_MIN_AGE_HOURS, refreshProviderVersions, selectEligibleProviderVersion } from "../lib/providers.mjs";
+import {
+  PROVIDER_MIN_AGE_HOURS,
+  compareMuseVersions,
+  refreshProviderVersions,
+  selectEligibleProviderVersion,
+  validateAntigravityManifest,
+  validateMuseChannel,
+  validateMuseManifest,
+} from "../lib/providers.mjs";
 import { makeRules } from "../lib/rules.mjs";
 import { consumeRequests, ensureRequestDir } from "../lib/shared-dir.mjs";
 
@@ -490,6 +498,8 @@ test("new provider-update-advisories and update-drift-handoff features fail open
   assert.ok(featureByName("update-drift-handoff"));
   assert.equal(index.get("provider/claude-usage-limits-probe"), "claude-usage-limits");
   assert.equal(index.get("provider/blacksand-provider-versions-advisory"), "provider-update-advisories");
+  assert.equal(index.get("provider/blacksand-provider-versions-antigravity"), "provider-update-advisories");
+  assert.equal(index.get("provider/blacksand-provider-versions-muse"), "provider-update-advisories");
   assert.equal(index.get("web/blacksand-sidebar-update-drift"), "update-drift-handoff");
   assert.equal(index.get("contracts/blacksand-evaluation-state"), "update-drift-handoff");
   assert.equal(index.get("desktop/blacksand-evaluation-listener"), "update-drift-handoff");
@@ -537,6 +547,192 @@ test("readBlacksandHostStatus rejects group/world-writable parent dirs and accep
     fs.chmodSync(safeFile, 0o666);
     assert.equal(readBlacksandHostStatus(safeFile), null, "world-writable status file refused");
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("4h-gated Antigravity and Muse channel advisories validate origins/integrity, soak new releases, and preserve prior state on errors", async () => {
+  const sha512A = "a".repeat(128);
+  const sha512B = "b".repeat(128);
+  const sha256A = "c".repeat(64);
+  const sha256B = "d".repeat(64);
+  const agyUrl = (ver) =>
+    `https://storage.googleapis.com/antigravity-public/antigravity-cli/${ver}-12345/darwin-arm/cli_mac_arm64.tar.gz`;
+  const museManifestUrl = (ver) =>
+    `https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${ver}&file=manifest.json`;
+
+  // Origin/path validation rejects tampered hosts/paths.
+  assert.equal(
+    validateAntigravityManifest(
+      { version: "1.5.31", url: "https://evil.example/cli_mac_arm64.tar.gz", sha512: sha512A },
+      { platform: "darwin", arch: "arm64", musl: false },
+    ),
+    null,
+  );
+  assert.equal(
+    validateMuseChannel({ channel: "muse-stable", version: "1.4.28-R10562.1", manifest_url: "https://evil.example/m.json" }, "muse-stable"),
+    null,
+  );
+  assert.equal(
+    validateMuseManifest({ version: "1.4.28-R10562.1", checksum_algorithm: "md5", artifacts: { aarch64_macos: { checksum: sha256A } } }, "1.4.28-R10562.1", "aarch64_macos"),
+    null,
+  );
+  assert.ok(compareMuseVersions("1.4.28-R10562.1", "1.4.29-R10799.1") < 0);
+
+  const t0 = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const hours = (h) => h * 3_600_000;
+
+  // Step 1: Antigravity 1.5.30 is >= 4h old via Last-Modified -> immediately eligible.
+  // Muse 1.4.28-R10562.1 has no Last-Modified -> enters local observed soak at t0.
+  const first = await refreshProviderVersions({
+    packages: [],
+    channels: ["antigravity", "muse:muse-stable"],
+    minHours: 4,
+    now: t0,
+    checkClock: false,
+    platform: "darwin",
+    arch: "arm64",
+    musl: false,
+    fetchJson: async (url) => {
+      if (url.endsWith("/darwin_arm64.json")) {
+        return { version: "1.5.30", url: agyUrl("1.5.30"), sha512: sha512A };
+      }
+      if (url.endsWith("/muse-stable")) {
+        return { channel: "muse-stable", version: "1.4.28-R10562.1", manifest_url: museManifestUrl("1.4.28-R10562.1") };
+      }
+      if (url === museManifestUrl("1.4.28-R10562.1")) {
+        return { version: "1.4.28-R10562.1", checksum_algorithm: "sha256", artifacts: { aarch64_macos: { checksum: sha256A } } };
+      }
+      throw new Error(`unexpected URL ${url}`);
+    },
+    fetchHead: async () => ({ lastModified: new Date(t0 - hours(5)).toUTCString() }),
+  });
+  assert.equal(first.channels?.antigravity?.version, "1.5.30");
+  assert.equal(first.channels?.antigravity?.target, "darwin_arm64");
+  assert.equal(first.channels?.["muse:muse-stable"], undefined, "Muse must soak 4h from firstSeenAt");
+  assert.equal(first.observed?.["muse:muse-stable"]?.version, "1.4.28-R10562.1");
+
+  // Step 2 (t0 + 2h): Antigravity bumps to 1.5.31 uploaded 1h ago (< 4h) -> carries forward 1.5.30 with heldLatest 1.5.31.
+  // Muse still only 2h old -> stays in observed.
+  const second = await refreshProviderVersions({
+    packages: [],
+    channels: ["antigravity", "muse:muse-stable"],
+    minHours: 4,
+    now: t0 + hours(2),
+    checkClock: false,
+    previous: first,
+    platform: "darwin",
+    arch: "arm64",
+    musl: false,
+    fetchJson: async (url) => {
+      if (url.endsWith("/darwin_arm64.json")) {
+        return { version: "1.5.31", url: agyUrl("1.5.31"), sha512: sha512B };
+      }
+      if (url.endsWith("/muse-stable")) {
+        return { channel: "muse-stable", version: "1.4.28-R10562.1", manifest_url: museManifestUrl("1.4.28-R10562.1") };
+      }
+      return { version: "1.4.28-R10562.1", checksum_algorithm: "sha256", artifacts: { aarch64_macos: { checksum: sha256A } } };
+    },
+    fetchHead: async () => ({ lastModified: new Date(t0 + hours(1)).toUTCString() }),
+  });
+  assert.equal(second.channels?.antigravity?.version, "1.5.30", "carries forward prior eligible Antigravity while 1.5.31 soaks");
+  assert.equal(second.channels?.antigravity?.heldLatest?.version, "1.5.31");
+  assert.equal(second.channels?.["muse:muse-stable"], undefined);
+  assert.equal(second.observed?.["muse:muse-stable"]?.firstSeenAt, first.observed["muse:muse-stable"].firstSeenAt);
+
+  // Step 3 (t0 + 3h): Transient fetch error preserves prior eligible channels AND Muse's soak timer.
+  const transient = await refreshProviderVersions({
+    packages: [],
+    channels: ["antigravity", "muse:muse-stable"],
+    minHours: 4,
+    now: t0 + hours(3),
+    checkClock: false,
+    previous: second,
+    platform: "darwin",
+    arch: "arm64",
+    musl: false,
+    fetchJson: async () => {
+      throw new Error("network down");
+    },
+  });
+  assert.equal(transient.channels?.antigravity?.version, "1.5.30");
+  assert.equal(transient.observed?.["muse:muse-stable"]?.firstSeenAt, first.observed["muse:muse-stable"].firstSeenAt);
+
+  // Step 4 (t0 + 5h): Both Antigravity 1.5.31 (4h since t0+1h) and Muse 1.4.28-R10562.1 (5h since t0) graduate!
+  const third = await refreshProviderVersions({
+    packages: [],
+    channels: ["antigravity", "muse:muse-stable"],
+    minHours: 4,
+    now: t0 + hours(5),
+    checkClock: false,
+    previous: transient,
+    platform: "darwin",
+    arch: "arm64",
+    musl: false,
+    fetchJson: async (url) => {
+      if (url.endsWith("/darwin_arm64.json")) {
+        return { version: "1.5.31", url: agyUrl("1.5.31"), sha512: sha512B };
+      }
+      if (url.endsWith("/muse-stable")) {
+        return { channel: "muse-stable", version: "1.4.28-R10562.1", manifest_url: museManifestUrl("1.4.28-R10562.1") };
+      }
+      return { version: "1.4.28-R10562.1", checksum_algorithm: "sha256", artifacts: { aarch64_macos: { checksum: sha256A } } };
+    },
+    fetchHead: async () => ({ lastModified: new Date(t0 + hours(1)).toUTCString() }),
+  });
+  assert.equal(third.channels?.antigravity?.version, "1.5.31");
+  assert.equal(third.channels?.["muse:muse-stable"]?.version, "1.4.28-R10562.1");
+
+  // Integrity change on the same Muse version resets the soak timer instead of promoting silently.
+  const tampered = await refreshProviderVersions({
+    packages: [],
+    channels: ["muse:muse-stable"],
+    minHours: 4,
+    now: t0 + hours(6),
+    checkClock: false,
+    previous: first,
+    platform: "darwin",
+    arch: "arm64",
+    musl: false,
+    fetchJson: async (url) => {
+      if (url.endsWith("/muse-stable")) {
+        return { channel: "muse-stable", version: "1.4.28-R10562.1", manifest_url: museManifestUrl("1.4.28-R10562.1") };
+      }
+      return { version: "1.4.28-R10562.1", checksum_algorithm: "sha256", artifacts: { aarch64_macos: { checksum: sha256B } } };
+    },
+  });
+  assert.equal(tampered.channels?.["muse:muse-stable"], undefined, "changed integrity must re-soak");
+  assert.equal(tampered.observed?.["muse:muse-stable"]?.firstSeenAt, new Date(t0 + hours(6)).toISOString());
+
+  // Server-side local reader reads both packages and channels cleanly with zero network I/O.
+  const { readBlacksandProviderChannel, readBlacksandProviderVersion, isBlacksandVersionNewer } = await import(
+    "../lib/files/blacksandProviderVersions.ts"
+  );
+  const dir = tmpDir("t3b-pv-reader-");
+  const prevEnv = process.env.BLACKSAND_T3_PROVIDER_VERSIONS;
+  const prevHome = process.env.BLACKSAND_T3_HOME;
+  try {
+    const manifestPath = path.join(dir, "provider-versions.json");
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        ...third,
+        packages: { "@anthropic-ai/claude-code": { version: "2.1.347", publishedAt: new Date(t0).toISOString(), integrity: "sha512-AAAA" } },
+      }),
+    );
+    process.env.BLACKSAND_T3_PROVIDER_VERSIONS = manifestPath;
+    process.env.BLACKSAND_T3_HOME = dir;
+    assert.equal(readBlacksandProviderVersion("@anthropic-ai/claude-code")?.latestVersion, "2.1.347");
+    assert.equal(readBlacksandProviderChannel("antigravity")?.latestVersion, "1.5.31");
+    assert.equal(readBlacksandProviderChannel("muse:muse-stable")?.latestVersion, "1.4.28-R10562.1");
+    assert.equal(isBlacksandVersionNewer("1.5.14", "1.5.31"), true);
+    assert.equal(isBlacksandVersionNewer("1.5.31", "1.5.31"), false);
+    assert.equal(isBlacksandVersionNewer("1.5.32", "1.5.31"), false);
+  } finally {
+    if (prevEnv === undefined) delete process.env.BLACKSAND_T3_PROVIDER_VERSIONS;
+    else process.env.BLACKSAND_T3_PROVIDER_VERSIONS = prevEnv;
+    if (prevHome === undefined) delete process.env.BLACKSAND_T3_HOME;
+    else process.env.BLACKSAND_T3_HOME = prevHome;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

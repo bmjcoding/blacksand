@@ -491,14 +491,15 @@ async function refreshProviders({ force = false } = {}) {
     if (!force && existing?.checkedAt && Date.now() - Date.parse(existing.checkedAt) < PROVIDER_REFRESH_INTERVAL_MS) {
       return;
     }
-    const manifest = await refreshProviderVersions({ log });
+    const manifest = await refreshProviderVersions({ previous: existing, log });
     writeProviderVersions(manifest, {
       homeFile: PROVIDER_VERSIONS_PATH,
       share: platform.shareWithAccounts,
       log,
     });
-    const count = Object.keys(manifest.packages).length;
-    log(`refreshed ${PROVIDER_MIN_AGE_HOURS}h-gated provider version advisories for ${count} package(s)`);
+    const pkgCount = Object.keys(manifest.packages ?? {}).length;
+    const chanCount = Object.keys(manifest.channels ?? {}).length;
+    log(`refreshed ${PROVIDER_MIN_AGE_HOURS}h-gated provider version advisories (${pkgCount} package(s), ${chanCount} channel(s))`);
   } catch (error) {
     log(`warning: provider version advisories not refreshed (${error.message})`);
   }
