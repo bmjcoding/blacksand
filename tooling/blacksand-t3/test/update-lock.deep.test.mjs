@@ -240,8 +240,11 @@ function cli() {
   fs.mkdirSync(home, { mode: 0o700 });
   const state = path.join(repo, "state");
   fs.mkdirSync(state, { mode: 0o700 });
-  const env = { PATH: process.env.PATH, HOME: home, BLACKSAND_T3_HOME: path.join(home, ".blacksand/t3"), BLACKSAND_T3_APPS: path.join(dir, "Apps"), BLACKSAND_T3_UPDATE_REQUESTS: path.join(dir, "Shared", "requests"), XDG_DATA_HOME: path.join(dir, "data"), XDG_CONFIG_HOME: path.join(dir, "config"), BLACKSAND_T3_HEADLESS: "1" };
-  return { dir, repo, state, env, bin: path.join(repo, "bin", "t3"), lock: path.join(state, "update.lock") };
+  const t3bHome = path.join(home, ".blacksand/t3");
+  const lockDir = path.join(t3bHome, "state");
+  fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const env = { PATH: process.env.PATH, HOME: home, BLACKSAND_T3_HOME: t3bHome, BLACKSAND_T3_APPS: path.join(dir, "Apps"), BLACKSAND_T3_UPDATE_REQUESTS: path.join(dir, "Shared", "requests"), XDG_DATA_HOME: path.join(dir, "data"), XDG_CONFIG_HOME: path.join(dir, "config"), BLACKSAND_T3_HEADLESS: "1" };
+  return { dir, repo, state, env, bin: path.join(repo, "bin", "t3"), lock: path.join(lockDir, "update.lock") };
 }
 
 test("the CLI runs under a lock handed to it, and refuses one that isn't", async () => {
@@ -272,7 +275,7 @@ test("killing the run that self-updated doesn't free the lock while the rerun CL
   const fifo = path.join(c.state, "current.json");
   assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
   const parent = parentRunning(c.lock, [c.bin, "rollback"], { env: c.env });
-  const pidFile = path.join(c.state, "update.lock.pid");
+  const pidFile = `${c.lock}.pid`;
   let rerun = null;
   try {
     await until(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, "utf8")) !== parent.pid && Number(fs.readFileSync(pidFile, "utf8")) > 0, "the rerun to take the lock");
@@ -295,5 +298,23 @@ test("killing the run that self-updated doesn't free the lock while the rerun CL
     try {
       if (rerun) process.kill(rerun, "SIGKILL");
     } catch {}
+  }
+});
+
+test("two distinct clones/worktrees sharing BLACKSAND_T3_HOME serialize on one machine-wide lock (B1)", async () => {
+  const first = cli();
+  const second = cli();
+  const held = await tryLock(first.lock);
+  try {
+    // Second clone points at the same BLACKSAND_T3_HOME as the first: must be refused.
+    const competing = spawnSync(process.execPath, [second.bin, "rollback"], {
+      encoding: "utf8",
+      env: { ...second.env, BLACKSAND_T3_HOME: first.env.BLACKSAND_T3_HOME },
+      timeout: 30_000,
+    });
+    assert.equal(competing.status, 1);
+    assert.match(competing.stdout + competing.stderr, /another blacksand t3 update is running/);
+  } finally {
+    await held();
   }
 });

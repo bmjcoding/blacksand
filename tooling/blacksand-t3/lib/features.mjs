@@ -63,6 +63,24 @@ export const features = [
     description: "A Linux build checks the folder it installs against this machine's glibc, not upstream's release ceiling (2.39)",
     rules: ["build/linux-glibc-*"],
   },
+  {
+    name: "provider-update-advisories",
+    label: "Local 4h-gated provider CLI update advisories",
+    description: "Reads local provider-versions.json produced by blacksand-t3 under a 4h release-age gate so provider updates surface with zero boot egress",
+    rules: ["provider/blacksand-provider-versions-*"],
+  },
+  {
+    name: "update-drift-handoff",
+    label: "Theme green ready button and amber rule-drift handoff",
+    description: "Colors ready updates in theme green and adds an amber rule-drift confirmation popover that opens a worktree evaluation thread",
+    rules: [
+      "contracts/blacksand-evaluation-state",
+      "desktop/blacksand-evaluation-listener",
+      "web/blacksand-drift-popover-file",
+      "web/blacksand-update-icon-states",
+      "web/blacksand-sidebar-update-drift",
+    ],
+  },
 ];
 
 const matches = (pattern, id) => (pattern.endsWith("*") ? id.startsWith(pattern.slice(0, -1)) : id === pattern);

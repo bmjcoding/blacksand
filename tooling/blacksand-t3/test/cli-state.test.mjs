@@ -50,7 +50,7 @@ function cli() {
   const version = (where) => (fs.existsSync(where) ? fs.readFileSync(path.join(where, "version"), "utf8") : null);
   const record = (name) => JSON.parse(fs.readFileSync(path.join(state, name), "utf8"));
   const writeRecord = (name, value) => fs.writeFileSync(path.join(state, name), JSON.stringify(value));
-  return { dir, repo, state, slots, run, make, version, record, writeRecord };
+  return { dir, repo, home, state, lock: path.join(home, ".blacksand/t3", "state", "update.lock"), slots, run, make, version, record, writeRecord };
 }
 
 /** Installed v2 recorded as current, v1 as previous. */
@@ -64,7 +64,8 @@ function installedTwo(c) {
 test("rollback waits its turn: refused while an update holds the lock, then swaps", async () => {
   const c = cli();
   installedTwo(c);
-  const release = await tryLock(path.join(c.state, "update.lock"));
+  fs.mkdirSync(path.dirname(c.lock), { recursive: true, mode: 0o700 });
+  const release = await tryLock(c.lock);
   try {
     const refused = c.run(["rollback"]);
     assert.equal(refused.status, 1);
@@ -80,7 +81,8 @@ test("rollback waits its turn: refused while an update holds the lock, then swap
   assert.deepEqual([c.record("current.json").ref, c.record("previous.json").ref], ["v1", "v2"]);
   // The lock, the records and the log are yours alone.
   assert.equal(fs.statSync(c.state).mode & 0o777, 0o700);
-  assert.equal(fs.statSync(path.join(c.state, "update.lock")).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.dirname(c.lock)).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(c.lock).mode & 0o777, 0o600);
 });
 
 test("a record that isn't a file stops a rollback before anything moves", () => {

@@ -891,7 +891,7 @@ export const makeRules = ({ updater }) => [
       {
         find: '      return yield* failWith(\n        "Remote updates require the T3 Code background service. Run `t3 service install` on the server machine.",\n      );',
         replace:
-          "      if (!(yield* Effect.sync(() => requestBlacksandHostUpdate()))) {\n" +
+          "      if (!(yield* Effect.sync(() => requestBlacksandHostUpdate(undefined, input.targetVersion)))) {\n" +
           "        return yield* failWith(\n" +
           '          "This host has no blacksand-t3 update agent (install.sh --role host sets one up), so it cannot be updated from here.",\n' +
           "        );\n" +
@@ -902,12 +902,12 @@ export const makeRules = ({ updater }) => [
   },
   {
     id: "server/self-update-host-capability",
-    why: "Advertise blacksandHostUpdate capability when the host update agent exists",
+    why: "Advertise blacksandHostUpdate capability and bounded-timeout host-status.json when the host update agent exists",
     file: "apps/server/src/environment/ServerEnvironment.ts",
     edits: [
       {
         find: 'import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";\n',
-        replace: 'import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";\nimport { hasBlacksandUpdateAgent } from "../cloud/blacksandHostUpdate.ts";\n',
+        replace: 'import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";\nimport { hasBlacksandUpdateAgent, readBlacksandHostStatus } from "../cloud/blacksandHostUpdate.ts";\n',
       },
       {
         find: "      ...(serverSelfUpdate === null ? {} : { serverSelfUpdate }),\n",
@@ -915,11 +915,47 @@ export const makeRules = ({ updater }) => [
           "      ...(serverSelfUpdate === null ? {} : { serverSelfUpdate }),\n" +
           "      ...(serverSelfUpdate === null && hasBlacksandUpdateAgent() ? { blacksandHostUpdate: true } : {}),\n",
       },
+      {
+        find:
+          "  const readRuntimeFields = Effect.all({\n" +
+          "    agentActivityPublishing: readAgentActivityPublishingActive(secrets),\n" +
+          "    alwaysOn: readAlwaysOn(secrets),\n" +
+          "  });\n" +
+          "  type RuntimeFields = Effect.Success<typeof readRuntimeFields>;\n" +
+          "  let lastRuntimeFields: RuntimeFields = { agentActivityPublishing: false, alwaysOn: undefined };\n",
+        replace:
+          "  const readRuntimeFields = Effect.all({\n" +
+          "    agentActivityPublishing: readAgentActivityPublishingActive(secrets),\n" +
+          "    alwaysOn: readAlwaysOn(secrets),\n" +
+          "    blacksandHostStatus: Effect.sync(() =>\n" +
+          "      baseDescriptor.capabilities.blacksandHostUpdate ? readBlacksandHostStatus() : null,\n" +
+          "    ),\n" +
+          "  });\n" +
+          "  type RuntimeFields = Effect.Success<typeof readRuntimeFields>;\n" +
+          "  let lastRuntimeFields: RuntimeFields = {\n" +
+          "    agentActivityPublishing: false,\n" +
+          "    alwaysOn: undefined,\n" +
+          "    blacksandHostStatus: null,\n" +
+          "  };\n",
+      },
+      {
+        find: "      const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn }, name] =\n",
+        replace: "      const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn, blacksandHostStatus }, name] =\n",
+      },
+      {
+        find: "        capabilities: { ...baseDescriptor.capabilities, agentActivityPublishing },\n",
+        replace:
+          "        capabilities: {\n" +
+          "          ...baseDescriptor.capabilities,\n" +
+          "          agentActivityPublishing,\n" +
+          "          ...(blacksandHostStatus ? { blacksandHostStatus } : {}),\n" +
+          "        },\n",
+      },
     ],
   },
   {
     id: "contracts/self-update-blacksand-host",
-    why: "Add blacksand-host self-update capability/method on the wire",
+    why: "Add blacksand-host self-update capability/method and host status on the wire",
     file: "packages/contracts/src/environment.ts",
     edits: [
       {
@@ -928,11 +964,25 @@ export const makeRules = ({ updater }) => [
       },
       {
         find: 'export const ServerSelfUpdateCapability = Schema.Literals([\n  "boot-service",\n  "respawn",\n  "desktop-managed",\n]);',
-        replace: 'export const ServerSelfUpdateCapability = Schema.Literals([\n  "boot-service",\n  "respawn",\n  "desktop-managed",\n  "blacksand-host",\n]);',
+        replace:
+          'export const ServerSelfUpdateCapability = Schema.Literals([\n  "boot-service",\n  "respawn",\n  "desktop-managed",\n  "blacksand-host",\n]);\n\n' +
+          "export const BlacksandHostStatus = Schema.Struct({\n" +
+          "  version: Schema.NullOr(Schema.String),\n" +
+          "  sha: Schema.NullOr(Schema.String),\n" +
+          "  policyHead: Schema.NullOr(Schema.String),\n" +
+          '  needs: Schema.Literals(["ok", "staged", "fix", "wait", "retry", "owner", "maintainer"]),\n' +
+          "  driftId: Schema.NullOr(Schema.String),\n" +
+          "  targetVersion: Schema.NullOr(Schema.String),\n" +
+          "  updatedAt: Schema.String,\n" +
+          "});\n" +
+          "export type BlacksandHostStatus = typeof BlacksandHostStatus.Type;",
       },
       {
         find: "  serverSelfUpdate: Schema.optionalKey(ServerSelfUpdateCapability),\n",
-        replace: "  serverSelfUpdate: Schema.optionalKey(ServerSelfUpdateCapability),\n  blacksandHostUpdate: Schema.optionalKey(Schema.Boolean),\n",
+        replace:
+          "  serverSelfUpdate: Schema.optionalKey(ServerSelfUpdateCapability),\n" +
+          "  blacksandHostUpdate: Schema.optionalKey(Schema.Boolean),\n" +
+          "  blacksandHostStatus: Schema.optionalKey(BlacksandHostStatus),\n",
       },
     ],
   },
@@ -962,6 +1012,41 @@ export const makeRules = ({ updater }) => [
         replace:
           "  const capabilities = serverConfig?.environment.capabilities;\n" +
           '  return capabilities?.serverSelfUpdate ?? (capabilities?.blacksandHostUpdate === true ? "blacksand-host" : null);\n',
+      },
+    ],
+  },
+  {
+    id: "web/self-update-blacksand-host-toast",
+    why: "Report queued blacksand-host builds honestly instead of claiming the remote server already reconnected",
+    file: "apps/web/src/components/ServerUpdateAction.tsx",
+    edits: [
+      {
+        find:
+          "    if (!quiet) {\n" +
+          "      toastManager.add({\n" +
+          '        type: "success",\n' +
+          "        title: m(msg`${{ serverLabel }} updated`),\n" +
+          "        description:\n" +
+          '          selfUpdate === "desktop-managed"\n' +
+          "            ? m(msg`Desktop app relaunched on ${{ version: result.value.targetVersion }}.`)\n" +
+          "            : m(msg`Reconnected on t3@${{ version: result.value.targetVersion }}.`),\n" +
+          "      });\n" +
+          "    }\n",
+        replace:
+          "    if (!quiet) {\n" +
+          '      const queuedOnHost = result.value.method === "blacksand-host";\n' +
+          "      toastManager.add({\n" +
+          '        type: "success",\n' +
+          "        title: queuedOnHost\n" +
+          "          ? `${serverLabel} update queued`\n" +
+          "          : m(msg`${{ serverLabel }} updated`),\n" +
+          "        description: queuedOnHost\n" +
+          "          ? `Host updater requested to build v${result.value.targetVersion} under signed policy.`\n" +
+          '          : selfUpdate === "desktop-managed"\n' +
+          "            ? m(msg`Desktop app relaunched on ${{ version: result.value.targetVersion }}.`)\n" +
+          "            : m(msg`Reconnected on t3@${{ version: result.value.targetVersion }}.`),\n" +
+          "      });\n" +
+          "    }\n",
       },
     ],
   },
@@ -1849,6 +1934,531 @@ export const makeRules = ({ updater }) => [
     ["web-default-favicon-ico", "apps/web/public/favicon.ico", "backdrop-favicon.ico", "Same, as the .ico the page links"],
     ["web-default-splash", "apps/web/public/apple-touch-icon.png", "backdrop-180.png", "The web app's default startup splash"],
   ].map(([id, file, name, why]) => ({ id: `desktop/app-icon-${id}`, why, kind: "write", overwrite: true, file, content: readBinary(name) })),
+  // --- Local 4h-gated provider CLI advisories (optional, fail-open) ----------
+  {
+    id: "provider/blacksand-provider-versions-file",
+    why: "Read-only local loader for 4h-gated provider CLI version advisories (zero boot egress)",
+    kind: "write",
+    file: "packages/provider-core/src/server/blacksandProviderVersions.ts",
+    content: readFile("blacksandProviderVersions.ts"),
+  },
+  {
+    id: "provider/blacksand-provider-versions-advisory",
+    why: "Feed locally verified 4h-gated provider versions into versionAdvisory when live npm checks are off",
+    file: "packages/provider-core/src/server/maintenanceResolver.ts",
+    edits: [
+      {
+        find: 'import * as NodeCrypto from "node:crypto";\n',
+        replace:
+          'import * as NodeCrypto from "node:crypto";\n' +
+          'import { readBlacksandProviderVersion } from "./blacksandProviderVersions.ts";\n',
+      },
+      {
+        find:
+          "  if (!shouldResolveLatestVersion) {\n" +
+          "    return {\n" +
+          "      ...snapshot,\n" +
+          "      versionAdvisory: createProviderVersionAdvisory({\n" +
+          "        driver: snapshot.driver,\n" +
+          "        currentVersion,\n" +
+          "        checkedAt: snapshot.checkedAt,\n" +
+          "        maintenanceCapabilities: capabilities,\n" +
+          "      }),\n" +
+          "    };\n" +
+          "  }\n",
+        replace:
+          "  if (!shouldResolveLatestVersion) {\n" +
+          "    const localAdvisory =\n" +
+          "      snapshot.enabled && snapshot.installed && Boolean(currentVersion)\n" +
+          "        ? readBlacksandProviderVersion(capabilities.packageName)\n" +
+          "        : null;\n" +
+          "    return {\n" +
+          "      ...snapshot,\n" +
+          "      versionAdvisory: createProviderVersionAdvisory({\n" +
+          "        driver: snapshot.driver,\n" +
+          "        currentVersion,\n" +
+          "        ...(localAdvisory ? { latestVersion: localAdvisory.latestVersion } : {}),\n" +
+          "        checkedAt: localAdvisory?.checkedAt ?? snapshot.checkedAt,\n" +
+          "        maintenanceCapabilities: capabilities,\n" +
+          "      }),\n" +
+          "    };\n" +
+          "  }\n",
+      },
+    ],
+  },
+  // --- Theme green ready button & amber rule-drift handoff (optional, fail-open) ---
+  {
+    id: "contracts/blacksand-evaluation-state",
+    why: "Carry host-only L0 Blacksand evaluation state on DesktopUpdateState",
+    file: "packages/contracts/src/ipc.ts",
+    edits: [
+      {
+        find: "  /** The check failed only because this build's track differs from the saved `channel`. */\n  trackMismatch?: { readonly buildChannel: DesktopUpdateChannel };\n}\n",
+        replace:
+          "  /** The check failed only because this build's track differs from the saved `channel`. */\n" +
+          "  trackMismatch?: { readonly buildChannel: DesktopUpdateChannel };\n" +
+          "  /** Host-only L0 evaluation state when a newer upstream release is held by Blacksand rules. */\n" +
+          "  blacksandEvaluation?: BlacksandEvaluationState | null;\n" +
+          "}\n\n" +
+          "export interface BlacksandEvaluationState {\n" +
+          "  readonly driftId: string | null;\n" +
+          '  readonly tool: "blacksand-t3";\n' +
+          '  readonly channel: "nightly" | "preview" | "stable";\n' +
+          '  readonly needs: "fix" | "owner" | "maintainer";\n' +
+          "  readonly reasonClass: string;\n" +
+          "  readonly fromRef: string | null;\n" +
+          "  readonly toRef: string | null;\n" +
+          "  readonly toVersion: string | null;\n" +
+          "  readonly brokenRuleIds: ReadonlyArray<string>;\n" +
+          "  readonly fallbackVersion: string | null;\n" +
+          "  readonly repoRoot: string | null;\n" +
+          "  readonly verifiedBranch: string;\n" +
+          "  readonly updatedAt: string;\n" +
+          "}\n\n" +
+          "export const BlacksandEvaluationStateSchema = Schema.Struct({\n" +
+          "  driftId: Schema.NullOr(Schema.String),\n" +
+          '  tool: Schema.Literal("blacksand-t3"),\n' +
+          '  channel: Schema.Literals(["nightly", "preview", "stable"]),\n' +
+          '  needs: Schema.Literals(["fix", "owner", "maintainer"]),\n' +
+          "  reasonClass: Schema.String,\n" +
+          "  fromRef: Schema.NullOr(Schema.String),\n" +
+          "  toRef: Schema.NullOr(Schema.String),\n" +
+          "  toVersion: Schema.NullOr(Schema.String),\n" +
+          "  brokenRuleIds: Schema.Array(Schema.String),\n" +
+          "  fallbackVersion: Schema.NullOr(Schema.String),\n" +
+          "  repoRoot: Schema.NullOr(Schema.String),\n" +
+          "  verifiedBranch: Schema.String,\n" +
+          "  updatedAt: Schema.String,\n" +
+          "});\n",
+      },
+      {
+        find: "  trackMismatch: Schema.optionalKey(Schema.Struct({ buildChannel: DesktopUpdateChannelSchema })),\n});",
+        replace:
+          "  trackMismatch: Schema.optionalKey(Schema.Struct({ buildChannel: DesktopUpdateChannelSchema })),\n" +
+          "  blacksandEvaluation: Schema.optionalKey(Schema.NullOr(BlacksandEvaluationStateSchema)),\n" +
+          "});",
+      },
+    ],
+  },
+  {
+    id: "desktop/blacksand-evaluation-listener",
+    why: "Propagate BlacksandUpdater's host-only blacksand-evaluation events into DesktopUpdateState",
+    file: "apps/desktop/src/updates/DesktopUpdates.ts",
+    edits: [
+      {
+        find:
+          '      yield* electronUpdater.on("update-downloaded", (info: unknown) => {\n' +
+          "        runEffect(handleUpdateDownloaded(info));\n" +
+          "      });\n",
+        replace:
+          '      yield* electronUpdater.on("update-downloaded", (info: unknown) => {\n' +
+          "        runEffect(handleUpdateDownloaded(info));\n" +
+          "      });\n" +
+          '      yield* electronUpdater.on("blacksand-evaluation", (evaluation: unknown) => {\n' +
+          "        runEffect(\n" +
+          "          updateState((current) => ({\n" +
+          "            ...current,\n" +
+          '            blacksandEvaluation: (evaluation as DesktopUpdateState["blacksandEvaluation"]) ?? null,\n' +
+          "          })),\n" +
+          "        );\n" +
+          "      });\n",
+      },
+    ],
+  },
+  {
+    id: "web/blacksand-drift-popover-file",
+    why: "Confirmation popover and worktree handoff launcher for held upstream updates",
+    kind: "write",
+    file: "apps/web/src/components/sidebar/BlacksandDriftPopover.tsx",
+    content: readFile("BlacksandDriftPopover.tsx"),
+  },
+  {
+    id: "web/blacksand-update-icon-states",
+    why: "Style ready-to-install badge in theme green and add amber shield+wrench needs-rules icon",
+    file: "apps/web/src/components/sidebar/DesktopUpdateStatusIcon.tsx",
+    edits: [
+      {
+        find: 'import { CheckIcon, CircleArrowUpIcon, DownloadIcon, RotateCwIcon } from "lucide-react";\n',
+        replace:
+          'import { CheckIcon, CircleArrowUpIcon, DownloadIcon, RotateCwIcon, ShieldAlertIcon, WrenchIcon } from "lucide-react";\n',
+      },
+      {
+        find: '  | "downloaded"\n  | "everything";\n',
+        replace: '  | "downloaded"\n  | "everything"\n  | "needs-rules";\n',
+      },
+      {
+        find: '      <span className="absolute -right-1 -bottom-1 grid size-2.5 place-items-center rounded-full bg-foreground text-background">\n',
+        replace: '      <span className="absolute -right-1 -bottom-1 grid size-2.5 place-items-center rounded-full bg-success text-background">\n',
+      },
+      {
+        find: "export function DesktopUpdateStatusIcon({\n",
+        replace:
+          "function DesktopUpdateNeedsRulesIcon() {\n" +
+          "  return (\n" +
+          '    <span className="relative grid size-4 place-items-center">\n' +
+          '      <ShieldAlertIcon className="size-4" />\n' +
+          '      <span className="absolute -right-1 -bottom-1 grid size-2.5 place-items-center rounded-full bg-warning text-background">\n' +
+          '        <WrenchIcon className="size-2" strokeWidth={2.5} />\n' +
+          "      </span>\n" +
+          "    </span>\n" +
+          "  );\n" +
+          "}\n\n" +
+          "export function DesktopUpdateStatusIcon({\n",
+      },
+      {
+        find: '  if (status === "everything") return <CircleArrowUpIcon className="size-4" />;\n',
+        replace:
+          '  if (status === "everything") return <CircleArrowUpIcon className="size-4" />;\n' +
+          '  if (status === "needs-rules") return <DesktopUpdateNeedsRulesIcon />;\n',
+      },
+    ],
+  },
+  {
+    id: "web/blacksand-sidebar-update-drift",
+    why: "Theme green ready button, amber drift confirmation popover, and composite fallback indicator",
+    file: "apps/web/src/components/sidebar/SidebarUpdatePill.tsx",
+    edits: [
+      {
+        find: 'import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";\n',
+        replace:
+          'import { BlacksandDriftPopover } from "./BlacksandDriftPopover";\n' +
+          'import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";\n',
+      },
+      {
+        find:
+          "  isDownloading,\n" +
+          "  showCheckIcon,\n" +
+          "}: {\n" +
+          "  readonly action: ReturnType<typeof resolveDesktopUpdateButtonAction>;\n" +
+          "  readonly showsEverything: boolean;\n" +
+          "  readonly run: UpdateEverythingRun | null;\n" +
+          "  readonly isDownloading: boolean;\n" +
+          "  readonly showCheckIcon: boolean;\n" +
+          "}) {\n" +
+          '  const showUpdateDetails = action !== "none" || showsEverything || run !== null || isDownloading;\n' +
+          "  const iconStatus: DesktopUpdateStatusIconState = showCheckIcon\n" +
+          '    ? "checking"\n' +
+          "    : isDownloading\n" +
+          '      ? "downloading"\n' +
+          "      : run !== null\n" +
+          '        ? run.localVersion !== null && action === "install"\n' +
+          '          ? "downloaded"\n' +
+          '          : "everything"\n' +
+          "        : showsEverything\n" +
+          '          ? "everything"\n' +
+          '          : action === "install"\n' +
+          '            ? "downloaded"\n' +
+          '            : action === "download"\n' +
+          '              ? "available"\n' +
+          '              : "idle";\n',
+        replace:
+          "  isDownloading,\n" +
+          "  showCheckIcon,\n" +
+          "  hasDriftHold = false,\n" +
+          "}: {\n" +
+          "  readonly action: ReturnType<typeof resolveDesktopUpdateButtonAction>;\n" +
+          "  readonly showsEverything: boolean;\n" +
+          "  readonly run: UpdateEverythingRun | null;\n" +
+          "  readonly isDownloading: boolean;\n" +
+          "  readonly showCheckIcon: boolean;\n" +
+          "  readonly hasDriftHold?: boolean;\n" +
+          "}) {\n" +
+          '  const showUpdateDetails = action !== "none" || showsEverything || run !== null || isDownloading || hasDriftHold;\n' +
+          "  const iconStatus: DesktopUpdateStatusIconState = showCheckIcon\n" +
+          '    ? "checking"\n' +
+          "    : isDownloading\n" +
+          '      ? "downloading"\n' +
+          "      : run !== null\n" +
+          '        ? run.localVersion !== null && action === "install"\n' +
+          '          ? "downloaded"\n' +
+          '          : "everything"\n' +
+          "        : showsEverything\n" +
+          '          ? "everything"\n' +
+          '          : action === "install"\n' +
+          '            ? "downloaded"\n' +
+          '            : action === "download"\n' +
+          '              ? "available"\n' +
+          "              : hasDriftHold\n" +
+          '                ? "needs-rules"\n' +
+          '                : "idle";\n',
+      },
+      {
+        find: "  const [isConfirmingEverything, setIsConfirmingEverything] = useState(false);\n",
+        replace:
+          "  const [isConfirmingEverything, setIsConfirmingEverything] = useState(false);\n" +
+          "  const [driftPopoverOpen, setDriftPopoverOpen] = useState(false);\n",
+      },
+      {
+        find:
+          "  const { iconStatus, showUpdateDetails, showUpdateIconState } = resolveSidebarUpdatePresentation({\n" +
+          "    action,\n" +
+          "    showsEverything: runsEverything,\n" +
+          "    run,\n" +
+          "    isDownloading,\n" +
+          "    showCheckIcon,\n" +
+          "  });\n",
+        replace:
+          "  const blacksandEvaluation = state?.blacksandEvaluation ?? null;\n" +
+          "  const hasDriftHold = blacksandEvaluation !== null;\n" +
+          "  const { iconStatus, showUpdateDetails, showUpdateIconState } = resolveSidebarUpdatePresentation({\n" +
+          "    action,\n" +
+          "    showsEverything: runsEverything,\n" +
+          "    run,\n" +
+          "    isDownloading,\n" +
+          "    showCheckIcon,\n" +
+          "    hasDriftHold,\n" +
+          "  });\n",
+      },
+      {
+        find:
+          "  const tooltip = runsEverything\n" +
+          "    ? everything.summary\n" +
+          "    : showUpdateDetails\n" +
+          "      ? state\n" +
+          "        ? getDesktopUpdateButtonTooltip(state, messages)\n" +
+          "        : gt`Update available`\n" +
+          "      : showCheckIcon\n" +
+          "        ? gt`Checking for updates…`\n" +
+          "        : (idleTooltip?.title ?? gt`Check for updates`);\n" +
+          "  const disabled = showCheckIcon\n" +
+          "    ? true\n" +
+          "    : runsEverything\n" +
+          "      ? false\n" +
+          "      : showUpdateDetails\n" +
+          "        ? isDesktopUpdateButtonDisabled(state)\n" +
+          "        : !canCheckForUpdate(state);\n" +
+          "  const isInteractionDisabled = disabled || isActionPending || isRunningEverything;\n" +
+          "  const showReleaseNotesPopover =\n" +
+          "    !isRunningEverything && shouldUseSidebarUpdateReleaseNotesPopover(showUpdateDetails, state);\n",
+        replace:
+          "  const tooltip =\n" +
+          '    iconStatus === "needs-rules"\n' +
+          '      ? blacksandEvaluation?.needs === "maintainer"\n' +
+          '        ? "Update held · Maintainer review required"\n' +
+          '        : blacksandEvaluation?.needs === "owner"\n' +
+          '          ? "Update held · Owner action required"\n' +
+          '          : "Update held · Rule drift — click to inspect"\n' +
+          "      : runsEverything\n" +
+          "        ? everything.summary\n" +
+          "        : showUpdateDetails\n" +
+          "          ? state\n" +
+          "            ? getDesktopUpdateButtonTooltip(state, messages)\n" +
+          "            : gt`Update available`\n" +
+          "          : showCheckIcon\n" +
+          "            ? gt`Checking for updates…`\n" +
+          "            : (idleTooltip?.title ?? gt`Check for updates`);\n" +
+          "  const disabled = showCheckIcon\n" +
+          "    ? true\n" +
+          '    : iconStatus === "needs-rules" || runsEverything\n' +
+          "      ? false\n" +
+          "      : showUpdateDetails\n" +
+          "        ? isDesktopUpdateButtonDisabled(state)\n" +
+          "        : !canCheckForUpdate(state);\n" +
+          "  const isInteractionDisabled = disabled || isActionPending || isRunningEverything;\n" +
+          "  const showReleaseNotesPopover =\n" +
+          "    !isRunningEverything && shouldUseSidebarUpdateReleaseNotesPopover(showUpdateDetails, state);\n" +
+          "  const showDriftPopover = !isRunningEverything && !showReleaseNotesPopover && hasDriftHold;\n",
+      },
+      {
+        find:
+          "    if (!bridge || !state) return;\n" +
+          "    setIsActionPending(true);\n",
+        replace:
+          '    if (iconStatus === "needs-rules") {\n' +
+          "      setDriftPopoverOpen((open) => !open);\n" +
+          "      return;\n" +
+          "    }\n\n" +
+          "    if (!bridge || !state) return;\n" +
+          "    setIsActionPending(true);\n",
+      },
+      {
+        find:
+          '            "inline-flex size-8 items-center justify-center rounded-full outline-hidden ring-ring transition-colors focus-visible:ring-2 focus-visible:ring-inset",\n' +
+          '            isInteractionDisabled ? "cursor-not-allowed" : "cursor-pointer",\n' +
+          "            showUpdateIconState\n" +
+          "              ? cn(\n" +
+          '                  "bg-sidebar-control-surface text-sidebar-foreground",\n' +
+          '                  !isInteractionDisabled && "hover:bg-sidebar-row-hover",\n' +
+          "                )\n",
+        replace:
+          '            "relative inline-flex size-8 items-center justify-center rounded-full outline-hidden ring-ring transition-colors focus-visible:ring-2 focus-visible:ring-inset",\n' +
+          '            isInteractionDisabled ? "cursor-not-allowed" : "cursor-pointer",\n' +
+          '            iconStatus === "downloaded"\n' +
+          "              ? cn(\n" +
+          '                  "bg-success/16 text-success-foreground",\n' +
+          '                  !isInteractionDisabled && "hover:bg-success/24",\n' +
+          "                )\n" +
+          '              : iconStatus === "needs-rules"\n' +
+          "                ? cn(\n" +
+          '                    "bg-warning-surface text-warning-foreground",\n' +
+          '                    !isInteractionDisabled && "hover:bg-warning/20",\n' +
+          "                  )\n" +
+          "                : showUpdateIconState\n" +
+          "                  ? cn(\n" +
+          '                      "bg-sidebar-control-surface text-sidebar-foreground",\n' +
+          '                      !isInteractionDisabled && "hover:bg-sidebar-row-hover",\n' +
+          "                    )\n",
+      },
+      {
+        find: "          {statusIcon}\n        </button>\n",
+        replace:
+          "          {statusIcon}\n" +
+          '          {(iconStatus === "downloaded" || iconStatus === "everything") && hasDriftHold ? (\n' +
+          '            <span aria-hidden="true" className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-warning ring-2 ring-sidebar-control-surface" />\n' +
+          "          ) : null}\n" +
+          "        </button>\n",
+      },
+      {
+        find:
+          "          <Popover\n" +
+          "            handle={releaseNotesPopoverHandle}\n" +
+          "            open={releaseNotesOpen && showReleaseNotesPopover}\n" +
+          "            triggerId={releaseNotesTriggerId}\n" +
+          "            onOpenChange={(open, details) => {\n" +
+          "              if (open && !showReleaseNotesPopover) {\n" +
+          "                details.cancel();\n" +
+          "                return;\n" +
+          "              }\n" +
+          "              handleSidebarUpdateReleaseNotesPopoverOpenChange(open, details);\n" +
+          "              if (!details.isCanceled) setReleaseNotesOpen(open);\n" +
+          "            }}\n" +
+          "          >\n" +
+          "            <Tooltip disabled={showReleaseNotesPopover}>\n" +
+          "              <TooltipTrigger\n" +
+          "                id={releaseNotesTriggerId}\n" +
+          "                render={\n" +
+          "                  <PopoverTrigger\n" +
+          "                    {...(!showReleaseNotesPopover\n" +
+          "                      ? {\n" +
+          '                          "aria-controls": undefined,\n' +
+          '                          "aria-expanded": undefined,\n' +
+          '                          "aria-haspopup": undefined,\n' +
+          "                        }\n" +
+          "                      : {})}\n" +
+          "                    closeDelay={150}\n" +
+          "                    handle={releaseNotesPopoverHandle}\n" +
+          "                    id={releaseNotesTriggerId}\n" +
+          "                    openOnHover={showReleaseNotesPopover}\n" +
+          "                    render={updateButton}\n" +
+          "                  />\n" +
+          "                }\n" +
+          "              />\n" +
+          "              {!showReleaseNotesPopover ? (\n",
+        replace:
+          "          <Popover\n" +
+          "            handle={releaseNotesPopoverHandle}\n" +
+          "            open={showReleaseNotesPopover ? releaseNotesOpen : showDriftPopover ? driftPopoverOpen : false}\n" +
+          "            triggerId={releaseNotesTriggerId}\n" +
+          "            onOpenChange={(open, details) => {\n" +
+          "              if (showDriftPopover) {\n" +
+          "                setDriftPopoverOpen(open);\n" +
+          "                return;\n" +
+          "              }\n" +
+          "              if (open && !showReleaseNotesPopover) {\n" +
+          "                details.cancel();\n" +
+          "                return;\n" +
+          "              }\n" +
+          "              handleSidebarUpdateReleaseNotesPopoverOpenChange(open, details);\n" +
+          "              if (!details.isCanceled) setReleaseNotesOpen(open);\n" +
+          "            }}\n" +
+          "          >\n" +
+          "            <Tooltip disabled={showReleaseNotesPopover || (showDriftPopover && driftPopoverOpen)}>\n" +
+          "              <TooltipTrigger\n" +
+          "                id={releaseNotesTriggerId}\n" +
+          "                render={\n" +
+          "                  <PopoverTrigger\n" +
+          "                    {...(!showReleaseNotesPopover && !showDriftPopover\n" +
+          "                      ? {\n" +
+          '                          "aria-controls": undefined,\n' +
+          '                          "aria-expanded": undefined,\n' +
+          '                          "aria-haspopup": undefined,\n' +
+          "                        }\n" +
+          "                      : {})}\n" +
+          "                    closeDelay={150}\n" +
+          "                    handle={releaseNotesPopoverHandle}\n" +
+          "                    id={releaseNotesTriggerId}\n" +
+          "                    openOnHover={showReleaseNotesPopover}\n" +
+          "                    render={updateButton}\n" +
+          "                  />\n" +
+          "                }\n" +
+          "              />\n" +
+          "              {!showReleaseNotesPopover && !(showDriftPopover && driftPopoverOpen) ? (\n",
+      },
+      {
+        find:
+          "            {showReleaseNotesPopover && state ? (\n" +
+          "              <PopoverPopup\n" +
+          '                align="center"\n' +
+          "                aria-label={gt`Update release notes`}\n" +
+          "                initialFocus={false}\n" +
+          "                onKeyDownCapture={(event) => {\n" +
+          "                  if (\n" +
+          '                    event.key === "Escape" &&\n' +
+          "                    releaseNotesPopupRef.current?.contains(document.activeElement)\n" +
+          "                  ) {\n" +
+          "                    suppressReleaseNotesFocusOpen.current = true;\n" +
+          "                  }\n" +
+          "                }}\n" +
+          "                ref={releaseNotesPopupRef}\n" +
+          '                side="top"\n' +
+          "                tooltipStyle\n" +
+          "              >\n" +
+          "                <SidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} />\n" +
+          "              </PopoverPopup>\n" +
+          "            ) : null}\n",
+        replace:
+          "            {(showReleaseNotesPopover && state) || (showDriftPopover && blacksandEvaluation) ? (\n" +
+          "              <PopoverPopup\n" +
+          '                align="center"\n' +
+          '                aria-label={showDriftPopover ? "Held update details" : gt`Update release notes`}\n' +
+          "                initialFocus={showDriftPopover}\n" +
+          "                onKeyDownCapture={(event) => {\n" +
+          "                  if (\n" +
+          '                    event.key === "Escape" &&\n' +
+          "                    releaseNotesPopupRef.current?.contains(document.activeElement)\n" +
+          "                  ) {\n" +
+          "                    suppressReleaseNotesFocusOpen.current = true;\n" +
+          "                  }\n" +
+          "                }}\n" +
+          "                ref={releaseNotesPopupRef}\n" +
+          '                side="top"\n' +
+          "                tooltipStyle={!showDriftPopover}\n" +
+          "              >\n" +
+          "                {showReleaseNotesPopover && state ? (\n" +
+          "                  <SidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} />\n" +
+          "                ) : null}\n" +
+          "                {blacksandEvaluation ? (\n" +
+          '                  <div className={showReleaseNotesPopover ? "mt-2 border-t border-border/60 pt-2" : undefined}>\n' +
+          "                    <BlacksandDriftPopover\n" +
+          "                      evaluation={blacksandEvaluation}\n" +
+          "                      isChecking={showCheckIcon}\n" +
+          '                      hasFallbackReady={action === "install"}\n' +
+          "                      onClose={() => {\n" +
+          "                        setDriftPopoverOpen(false);\n" +
+          "                        setReleaseNotesOpen(false);\n" +
+          "                      }}\n" +
+          "                      onCheckAgain={() => {\n" +
+          "                        const bridge = window.desktopBridge;\n" +
+          "                        if (!bridge) return;\n" +
+          "                        if (!prefersReducedMotion) {\n" +
+          "                          setIsCheckAnimationLatched(true);\n" +
+          "                          setCheckAnimationKey((key) => key + 1);\n" +
+          "                        }\n" +
+          "                        setIsActionPending(true);\n" +
+          '                        setProviderCheck("button");\n' +
+          "                        void Promise.allSettled([\n" +
+          "                          bridge.checkForUpdate(),\n" +
+          "                          checkProviderUpdates().finally(() => setProviderCheck(null)),\n" +
+          "                        ]).then(() => setIsActionPending(false));\n" +
+          "                      }}\n" +
+          "                    />\n" +
+          "                  </div>\n" +
+          "                ) : null}\n" +
+          "              </PopoverPopup>\n" +
+          "            ) : null}\n",
+      },
+    ],
+  },
 ];
 
 /**

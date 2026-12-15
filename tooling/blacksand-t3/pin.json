@@ -1,11 +1,14 @@
 {
-  "version": 1,
+  "version": 2,
   "channels": {
     "nightly": {
-      "ref": "v0.1.17-nightly.20261212.6120",
-      "sha": "5637ac704f4a8fd40232386e75d41b4171fc63e8",
-      "evaluatedAt": "2026-12-12T22:37:28.485Z",
-      "leftOut": []
+      "mode": "floating",
+      "floor": {
+        "ref": "v0.1.17-nightly.20261212.6120",
+        "sha": "5637ac704f4a8fd40232386e75d41b4171fc63e8",
+        "evaluatedAt": "2026-12-12T22:37:28.485Z",
+        "leftOut": []
+      }
     }
   }
 }

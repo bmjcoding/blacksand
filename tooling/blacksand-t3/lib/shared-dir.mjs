@@ -15,7 +15,11 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { isReleaseTag } from "./pin.mjs";
+
 const OPEN_DIR = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+const OPEN_FILE = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+const MAX_REQUEST_BYTES = 512;
 const STICKY = 0o1000;
 const uid = () => process.getuid();
 
@@ -163,15 +167,37 @@ export function ensureRequestDir(dir) {
   return real;
 }
 
+/** Safely reads an optional canonical `{ targetRef }` hint from a regular marker file (never following symlinks). */
+function readRequestTarget(name) {
+  let fd;
+  try {
+    fd = fs.openSync(name, OPEN_FILE);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_REQUEST_BYTES) return null;
+    const buf = Buffer.allocUnsafe(stat.size);
+    const bytes = fs.readSync(fd, buf, 0, stat.size, 0);
+    const parsed = JSON.parse(buf.subarray(0, bytes).toString("utf8"));
+    return typeof parsed?.targetRef === "string" && isReleaseTag(parsed.targetRef) ? parsed.targetRef : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 /**
- * Removes every request in `dir`, one entry at a time, and never fails the
- * update over one: a symlink is unlinked (never followed), an empty directory
- * removed, anything else (a directory another account filled) left in place and
- * logged. Nothing is deleted recursively, and only inside the folder checked.
- * Returns how many requests there were.
+ * Reads any valid canonical targetRef hints and removes every request in `dir`,
+ * one entry at a time, never failing the update over one: a symlink is unlinked
+ * (never followed or read), an empty directory removed, anything else left in
+ * place and logged. Returns `{ count, targets }` (unique canonical release tags).
  */
-export function clearRequests(dir, { log = () => {} } = {}) {
+export function consumeRequests(dir, { log = () => {} } = {}) {
   let count = 0;
+  const targets = new Set();
   try {
     const root = checkChain(path.dirname(dir));
     const real = path.join(root, path.basename(dir));
@@ -180,6 +206,8 @@ export function clearRequests(dir, { log = () => {} } = {}) {
       checkUnreplaceable(real, stat);
       for (const name of fs.readdirSync(".")) {
         count++;
+        const hint = readRequestTarget(name);
+        if (hint) targets.add(hint);
         try {
           fs.unlinkSync(name);
         } catch (error) {
@@ -200,8 +228,11 @@ export function clearRequests(dir, { log = () => {} } = {}) {
   } catch (error) {
     if (error.code !== "ENOENT") log(`not reading update requests: ${error.message}`);
   }
-  return count;
+  return { count, targets: [...targets] };
 }
+
+/** Removes every request in `dir` and returns how many requests there were. */
+export const clearRequests = (dir, opts) => consumeRequests(dir, opts).count;
 
 /** Writes `content` to `name` in the shared folder (mode 644, replaced atomically). Returns its path. */
 export function publishShared(root, name, content) {

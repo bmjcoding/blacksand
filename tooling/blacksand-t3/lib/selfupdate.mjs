@@ -1,9 +1,12 @@
 // Fetch one exact tip, verify its first-parent history with src/trust, then
 // fast-forward to that id. Both update and direct pre-build verification share
 // the same versioned record and TS verifier.
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { checkTip, verifyHead as verifyHeadTs, verifiedHere, writeVerified, RECORD } from "../../../src/trust/check.ts";
-import { localGit } from "../../../src/trust/git.ts";
+import { localGit, out as trustOut } from "../../../src/trust/git.ts";
+import { compareWorktree } from "../../../src/trust/worktree.ts";
 export { signatureKind } from "../../../src/trust/signers.ts";
 import { DEADLINES, gitEnv, ownConfig, publicGit } from "./git.mjs";
 import { ROOT, log } from "./util.mjs";
@@ -63,6 +66,65 @@ function fetchMain(repo, remote) {
 /** Direct pre-build verification, including fresh clones and manual pulls. */
 export function verifyHead({ repo = ROOT, now = Date.now() } = {}) {
   return verifyHeadTs({ repo, now });
+}
+
+/**
+ * Mandatory pre-build/pre-activation policy check (ADR 0006):
+ *   1. Verifies HEAD's first-parent history via verifyHead().
+ *   2. Compares the working tree byte-for-byte against HEAD (compareWorktree)
+ *      across all build and policy paths (`.allowed_signers`, `src/trust/`,
+ *      `pin.json`, `bin/`, `lib/`), catching modified, missing, untracked, and
+ *      even gitignored files in those directories.
+ *   3. Confirms HEAD did not move during verification.
+ */
+export function verifyBuildCheckout({ repo = ROOT, componentRoot = ROOT, now = Date.now() } = {}) {
+  const probe = localGit(repo);
+  const top = trustOut(probe, ["rev-parse", "--show-toplevel"]);
+  if (!top) return { result: "refused", head: null, message: "this clone has no git working tree" };
+  const realTop = fs.realpathSync(top);
+  const realComponent = fs.existsSync(componentRoot) ? fs.realpathSync(componentRoot) : realTop;
+  const relPrefix = path.relative(realTop, realComponent).split(path.sep).join("/");
+  const prefix = relPrefix && !relPrefix.startsWith("..") ? `${relPrefix}/` : "";
+
+  const verdict = verifyHeadTs({ repo: realTop, now });
+  if (verdict.result !== "verified") return { result: "refused", head: null, message: verdict.message };
+
+  const git = localGit(realTop);
+  const head = trustOut(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (!head) return { result: "refused", head: null, message: "this clone has no commit" };
+
+  let tree;
+  try {
+    tree = compareWorktree(git, head);
+  } catch (error) {
+    return { result: "refused", head, message: `working tree couldn't be verified: ${error.message}` };
+  }
+  if (tree.refused) return { result: "refused", head, message: tree.refused };
+
+  const isBuildOrPolicyPath = (name) => {
+    const clean = name.replace(/\/$/, "");
+    return (
+      clean === ".allowed_signers" ||
+      clean === "src/trust" ||
+      clean.startsWith("src/trust/") ||
+      clean === `${prefix}pin.json` ||
+      clean === `${prefix}bin` ||
+      clean.startsWith(`${prefix}bin/`) ||
+      clean === `${prefix}lib` ||
+      clean.startsWith(`${prefix}lib/`)
+    );
+  };
+  const tainted = [...tree.differs, ...tree.outside].filter(isBuildOrPolicyPath).sort();
+  if (tainted.length) {
+    return {
+      result: "refused",
+      head,
+      message: `build/policy files differ from verified HEAD (${head.slice(0, 10)}): ${tainted.slice(0, 5).join(", ")}${tainted.length > 5 ? ", …" : ""}`,
+    };
+  }
+  const headAfter = trustOut(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (headAfter !== head) return { result: "refused", head: null, message: `HEAD moved while ${head.slice(0, 10)} was checked` };
+  return { result: "verified", head, message: verdict.message };
 }
 
 /**

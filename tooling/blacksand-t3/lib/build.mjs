@@ -54,6 +54,8 @@ function updaterPaths() {
 }
 
 const HOST_SCAN_DIRS = ["apps/desktop", "apps/server", "apps/web", "packages"];
+const KNOWN_HOSTS = new URL("./known-hosts.txt", import.meta.url);
+const HOST_LINE = /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]+)$/;
 
 /** Hosts that can't be a phone-home: reserved TLDs (RFC 2606/6761) and loopback addresses. */
 export function isReservedHost(host) {
@@ -62,16 +64,91 @@ export function isReservedHost(host) {
   return ["invalid", "test", "localhost", "example"].includes(name.split(".").at(-1));
 }
 
-/** Non-blocking summary of hosts referenced in stripped source (for upgrade diagnostics). */
+/** Audited non-reserved source hosts from signed lib/known-hosts.txt. */
+export function knownHosts(text = fs.existsSync(KNOWN_HOSTS) ? fs.readFileSync(KNOWN_HOSTS, "utf8") : null) {
+  if (text === null) throw new Error("lib/known-hosts.txt is missing");
+  const known = new Set();
+  for (const line of text.split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean)) {
+    const lower = line.toLowerCase();
+    if (!net.isIP(lower) && !HOST_LINE.test(lower)) {
+      throw new Error(`lib/known-hosts.txt: ${JSON.stringify(line)} isn't a valid hostname or IP`);
+    }
+    known.add(lower);
+  }
+  return known;
+}
+
+/** Non-reserved hosts referenced in stripped source as `[host, where]` pairs. */
 export function sourceHosts(root = WORK) {
   return [...findHosts(root, HOST_SCAN_DIRS)].filter(([host]) => !isReservedHost(host));
 }
 
+/** Unfamiliar non-reserved hosts in `root` that are not listed in signed `known-hosts.txt`. */
+export function unknownSourceHosts(root = WORK, known = knownHosts()) {
+  return sourceHosts(root)
+    .filter(([host]) => !known.has(host.toLowerCase()))
+    .map(([host, where]) => ({ host, where }))
+    .sort((a, b) => a.host.localeCompare(b.host));
+}
+
+/** Stripped source references outbound hosts outside signed lib/known-hosts.txt (escalates to maintainer). */
+export class UnfamiliarHostsError extends Error {
+  constructor(hosts) {
+    super(
+      [
+        `stripped upstream source references ${hosts.length} unfamiliar outbound host(s) not in lib/known-hosts.txt. Nothing was installed.`,
+        ...hosts.slice(0, 20).map(({ host, where }) => `  - ${host} (${where})`),
+        ...(hosts.length > 20 ? [`  - ... (${hosts.length - 20} more)`] : []),
+        "This requires maintainer security review; never auto-allowlist unfamiliar hosts.",
+      ].join("\n"),
+    );
+    this.hosts = hosts;
+    this.needs = "maintainer";
+    this.reasonClass = "unfamiliar_host";
+  }
+}
+
+/** Blocks the build when stripped source references any host outside signed lib/known-hosts.txt. */
+export function checkSourceHosts(root = WORK, known = knownHosts()) {
+  const unfamiliar = unknownSourceHosts(root, known);
+  if (unfamiliar.length) throw new UnfamiliarHostsError(unfamiliar);
+  return sourceHosts(root).map(([host]) => host).sort();
+}
+
 /** A strict rule stopped the build; `drift` holds what upstream changed. */
 export class StrictDrift extends Error {
-  constructor(message, drift) {
+  constructor(message, drift, { ruleIds = [], pnpmProblem = null } = {}) {
     super(message);
     this.drift = drift;
+    this.ruleIds = ruleIds;
+    this.pnpmProblem = pnpmProblem;
+    this.needs = "fix";
+    this.reasonClass = ruleIds.length ? "strict_rule_drift" : "pnpm_pin_drift";
+  }
+}
+
+/** Strict stripped code failed TypeScript typecheck against upstream. */
+export class TypecheckDrift extends Error {
+  constructor(errors) {
+    super(
+      [
+        `the app doesn't typecheck against upstream (${errors.length} error(s)). Nothing was installed.`,
+        ...errors.slice(0, 15).map((error) => `  - ${error.file}(${error.line}): ${error.message}`),
+      ].join("\n"),
+    );
+    this.errors = errors;
+    this.needs = "fix";
+    this.reasonClass = "typecheck_drift";
+  }
+}
+
+/** Built artifact contains a forbidden endpoint (escalates to maintainer, never agent-fixable). */
+export class ForbiddenArtifactError extends Error {
+  constructor(hits) {
+    super(`forbidden endpoints found in the packaged app:\n${hits.map((h) => `  - ${h}`).join("\n")}`);
+    this.hits = hits;
+    this.needs = "maintainer";
+    this.reasonClass = "forbidden_endpoint";
   }
 }
 
@@ -105,7 +182,10 @@ export function strip({ sha, build = null, skipped = new Map(), baseline = null,
     const failures = applyRules(WORK, rules.filter((rule) => !skipped.has(featureOf.get(rule.id))), { target });
     const strict = leaveOutFailed(failures, featureOf, skipped);
     if (strict.length || pnpm) {
-      throw new StrictDrift(stopMessage({ strict, pnpm }), strict.length ? describe(strict) : null);
+      throw new StrictDrift(stopMessage({ strict, pnpm }), strict.length ? describe(strict) : null, {
+        ruleIds: strict.map((failure) => failure.id).sort(),
+        pnpmProblem: pnpm,
+      });
     }
     if (!failures.length) {
       if (skipped.size) log(`left out: ${[...skipped.keys()].join(", ")}`);
@@ -223,12 +303,7 @@ async function typecheckOrLeaveOut({ sha, build, stripped, opts }) {
     const owners = featureOwners(stripped);
     const blamed = errors.filter((error) => owners.has(error.file));
     if (!blamed.length || attempt > 3) {
-      throw new Error(
-        [
-          `the app doesn't typecheck against upstream (${errors.length} error(s)). Nothing was installed.`,
-          ...errors.slice(0, 15).map((error) => `  - ${error.file}(${error.line}): ${error.message}`),
-        ].join("\n"),
-      );
+      throw new TypecheckDrift(errors);
     }
     leaveOutUncompiled(blamed, owners, stripped.skipped);
     checkoutWork(sha);
@@ -347,7 +422,7 @@ export function scanArtifact(platform, artifact) {
   log("scanning the packaged app for forbidden endpoints");
   const roots = platform.scanRoots(typeof artifact === "string" ? artifact : artifact.dir);
   const hits = scanForbidden(roots, forbiddenInBuild);
-  if (hits.length) throw new Error(`forbidden endpoints found in the packaged app:\n${hits.map((h) => `  - ${h}`).join("\n")}`);
+  if (hits.length) throw new ForbiddenArtifactError(hits);
 }
 
 /** Export only OUT; Node can create mode-600 caches even under umask 022. */
@@ -365,17 +440,17 @@ export function prepareOutputForHandoff(root = OUT) {
   visit(root);
 }
 
-function collect(found) {
-  fs.rmSync(OUT, { recursive: true, force: true });
-  fs.mkdirSync(OUT, { recursive: true });
+function collect(found, outDir = OUT) {
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
   if (typeof found === "string") {
-    const app = path.join(OUT, path.basename(found));
+    const app = path.join(outDir, path.basename(found));
     copyTree(found, app);
     return app;
   }
-  const dir = path.join(OUT, "app");
+  const dir = path.join(outDir, "app");
   copyTree(found.dir, dir);
-  const icon = found.icon ? path.join(OUT, "icon.png") : null;
+  const icon = found.icon ? path.join(outDir, "icon.png") : null;
   if (icon) fs.copyFileSync(found.icon, icon);
   return { dir, icon };
 }
@@ -390,11 +465,14 @@ function pruneStore() {
 }
 
 /**
- * Builds `sha` into an unsigned app in OUT. Owner-side scanArtifact,
- * packaged networkCheck, signing, and activation run after handoff.
+ * Builds `sha` into an unsigned app in `outDir` (default OUT). Owner-side
+ * scanArtifact, packaged networkCheck, signing, and activation run after handoff.
  */
-export async function buildArtifact({ sha, version, platform, changes = null, baseline = null, baselines = {}, onDrift = () => {} }) {
-  if (IS_BUILDER && !verifySnapshot({ sha }).pinnedBy) log(`building ${sha.slice(0, 10)}, which pin.json doesn't pin`);
+export async function buildArtifact({ sha, version, platform, changes = null, baseline = null, baselines = {}, outDir = OUT, onDrift = () => {} }) {
+  if (IS_BUILDER) {
+    const snap = verifySnapshot({ sha });
+    if (!snap.pinnedBy && snap.policyMode !== "floating") log(`building ${sha.slice(0, 10)}, which pin.json doesn't pin or float`);
+  }
   const stages = platform.beginBuild();
   const build = { version, changes, baseline, baselines };
   let releaseTools = async () => {};
@@ -402,6 +480,7 @@ export async function buildArtifact({ sha, version, platform, changes = null, ba
     if (!stages.tmpdir) throw new Error("the platform gave the build no private TMPDIR (lib/util.mjs trackStageDirs)");
     checkoutWork(sha);
     let stripped = reportingDrift(onDrift, () => strip({ sha, build, onStep: progress }));
+    checkSourceHosts(WORK);
     progress("installing dependencies");
     releaseTools = await holdBuildTools({ report: log });
     const opts = { cwd: WORK, env: buildEnv() };
@@ -410,13 +489,14 @@ export async function buildArtifact({ sha, version, platform, changes = null, ba
     await installDependencies(opts, sha);
     progress("typechecking");
     stripped = await reportingDriftAsync(onDrift, () => typecheckOrLeaveOut({ sha, build, stripped, opts }));
+    checkSourceHosts(WORK);
     if (stripped.drift) onDrift(stripped.drift);
     progress("building the app");
     await packageApp(version, platform, opts, stages);
     checkVitePlusHome(VITE_PLUS_HOME);
-    const artifact = collect(stages.findArtifact());
+    const artifact = collect(stages.findArtifact(), outDir);
     pruneStore();
-    if (IS_BUILDER) prepareOutputForHandoff();
+    if (IS_BUILDER) prepareOutputForHandoff(outDir);
     return { artifact, skipped: [...stripped.skipped.keys()] };
   } finally {
     await releaseTools();
@@ -462,7 +542,7 @@ async function reportingDriftAsync(onDrift, step) {
   }
 }
 
-/** Dry run: checkout and strip only. Returns { ok, message, skipped, drift, hosts }. */
+/** Dry run: checkout, strip, and blocking host allowlist check. Returns { ok, sha, message, skipped, drift, hosts, needs, reasonClass, ruleIds, unfamiliarHosts }. */
 export function checkRules(ref, { baseline = null } = {}) {
   if (IS_BUILDER) verifySnapshot();
   log(`checking strip rules against ${ref}`);
@@ -470,12 +550,40 @@ export function checkRules(ref, { baseline = null } = {}) {
   const sha = mirrorOut(["rev-parse", "HEAD"], { dir: WORK });
   try {
     const { skipped, drift } = strip({ sha, baseline, version: /^v\d/.test(ref) ? ref.slice(1) : null });
-    const hosts = sourceHosts(WORK).map(([host]) => host).sort();
+    const hosts = checkSourceHosts(WORK);
     log(skipped.size ? `rules apply, leaving out: ${[...skipped.keys()].join(", ")}` : "all rules apply cleanly");
-    return { ok: true, sha, skipped: [...skipped.keys()], drift, hosts };
+    return { ok: true, sha, skipped: [...skipped.keys()], drift, hosts, needs: null, reasonClass: null, ruleIds: [], unfamiliarHosts: [] };
   } catch (error) {
-    if (!(error instanceof StrictDrift)) throw error;
-    log(error.message);
-    return { ok: false, sha, message: error.message, skipped: [], drift: error.drift, hosts: [] };
+    if (error instanceof StrictDrift) {
+      log(error.message);
+      return {
+        ok: false,
+        sha,
+        message: error.message,
+        skipped: [],
+        drift: error.drift,
+        hosts: [],
+        needs: error.needs,
+        reasonClass: error.reasonClass,
+        ruleIds: error.ruleIds,
+        unfamiliarHosts: [],
+      };
+    }
+    if (error instanceof UnfamiliarHostsError) {
+      log(error.message);
+      return {
+        ok: false,
+        sha,
+        message: error.message,
+        skipped: [],
+        drift: null,
+        hosts: [],
+        needs: error.needs,
+        reasonClass: error.reasonClass,
+        ruleIds: [],
+        unfamiliarHosts: error.hosts,
+      };
+    }
+    throw error;
   }
 }

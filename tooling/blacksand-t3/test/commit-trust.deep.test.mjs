@@ -12,9 +12,10 @@ import assert from "node:assert/strict";
 
 import { NIGHTLY, fixture, forgeSigned, mockFetch, pin, recorded, run } from "./trust-fixtures.mjs";
 
-const { readPin } = await import("../lib/pin.mjs");
+const { channelEntry, readPin } = await import("../lib/pin.mjs");
 const { unpinnedProblem } = await import("../lib/channels.mjs");
 const { registryTime } = await import("../lib/gates.mjs");
+const { verifyBuildCheckout } = await import("../lib/selfupdate.mjs");
 
 const T = Date.now();
 const verify = (f, repo, opts = {}) => f.verify(repo, { now: T, ...opts });
@@ -24,27 +25,34 @@ const list = (entries) => entries.map(([principal, key]) => `${principal} namesp
 const treeOf = (f, rev = "HEAD") => run(f.origin, ["rev-parse", `${rev}^{tree}`]);
 
 /** bin/t3's update(), run with build/install stubbed, a staged build of the pinned release waiting. */
-async function updateBody({ verdict, scheduled, role = "host" }) {
+async function updateBody({ verdict, scheduled, role = "host", unisolatedBuild = false, opts = {}, receiptOk = true, pinDoc = { version: 1, channels: { nightly: { ref: NIGHTLY(3917), sha: "a".repeat(40), evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } } } }) {
   const src = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
+  const authFn = src.slice(src.indexOf("function authorizePolicy("), src.indexOf("// --------------------------------------------------------------- commands"));
   const body = src.slice(src.indexOf("async function update(opts)"), src.indexOf("/**\n * Single owner command"));
   const chosen = { ref: NIGHTLY(3917), sha: "a".repeat(40) };
   const seen = { build: 0, install: 0, events: [], process: { exitCode: 0 } };
   const quiet = () => {};
   const context = vm.createContext({
-    fetchUpstream: async () => {}, progress: quiet, CURRENT: "", LAST_FAILURE: "", readJson: () => ({}),
-    chooseTarget: async () => ({ ...chosen, held: [] }), versionOf: () => "v", blacksandDigest: () => "b".repeat(40),
-    expectedBuild: () => null, isExpectedBuild: () => true, readPending: () => ({ ...chosen, blacksand: "b".repeat(40) }),
+    fetchUpstream: async () => {}, progress: quiet, CURRENT: "", LAST_FAILURE: "", RECEIPT: "", readJson: () => ({}),
+    chooseTarget: async () => ({ ...chosen, held: [], lockText: null, isFloorFallback: false }), versionOf: () => "v", blacksandDigest: () => "b".repeat(40),
+    policyDigest: () => "d".repeat(64),
+    expectedBuild: () => null, isExpectedBuild: () => true, readPending: () => ({ ...chosen, blacksand: "b".repeat(40), policyDigest: "d".repeat(64) }),
+    readActivationReceipt: () => ({ version: 2, sha: chosen.sha, blacksand: "b".repeat(40), policyDigest: "d".repeat(64), artifactDigest: "e".repeat(64) }),
+    verifyActivationReceipt: () => (receiptOk ? { ok: true } : { ok: false, message: "tampered artifact" }),
     platform: { isRunning: () => false, notify: quiet, pendingPath: "/scratch/pending", isScheduled: () => scheduled },
-    installConfig: role ? { role } : null, pinnedFor: () => chosen, appChannel: () => "nightly", verifyHead: () => verdict,
+    installConfig: role ? { role, unisolatedBuild } : null, readPin: () => pinDoc, channelEntry, cliChannel: (c) => c, appChannel: () => "nightly",
+    repoHeadCommit: () => "c".repeat(40), verifyBuildCheckout: () => ({ ...verdict, head: "c".repeat(40) }), verifyHead: () => verdict,
+    recordCapsuleAndNeeds: () => ({ driftId: null, shouldNotify: false }), clearNeedsState: quiet, publishHostStatus: quiet, emitOsc7501: quiet,
+    refreshProviders: async () => {}, classifyError: () => ({ needs: "owner", reasonClass: "build_error" }), recordVerdict: quiet,
     log: quiet, emit: (event) => seen.events.push(event), process: seen.process, recordFailure: quiet, clearFailure: quiet,
     buildStageVerifyAndActivate: async () => { seen.build++; throw new Error("scratch build boundary"); },
     install: () => seen.install++, fs: { rmSync: quiet },
   });
-  await vm.runInContext(`${body}\nupdate({})`, context);
+  await vm.runInContext(`${authFn}\n${body}\nupdate(${JSON.stringify(opts)})`, context);
   return { ...seen, message: seen.events.at(-1)?.message };
 }
 
-test("update builds and installs nothing until HEAD is verified here, and says how to recover", async () => {
+test("update builds and installs nothing until HEAD & working tree are verified here, and says how to recover", async () => {
   const refused = { result: "refused", message: "commit abc isn't signed" };
   for (const [scheduled, role, ending] of [
     [false, "host", "; rerun ./install.sh --role host to try again"],
@@ -53,12 +61,43 @@ test("update builds and installs nothing until HEAD is verified here, and says h
   ]) {
     const seen = await updateBody({ verdict: refused, scheduled, role });
     assert.deepEqual([seen.build, seen.install, seen.process.exitCode], [0, 0, 1], `scheduled ${scheduled}`);
-    assert.equal(seen.message, `not building ${NIGHTLY(3917)}: pin.json here can't be verified yet (${refused.message})${ending}`);
+    assert.equal(seen.message, `not building on nightly: policy here can't be verified (${refused.message})${ending}`);
   }
+  // Explicit --ref still enforces verifyBuildCheckout (Opus H1).
+  const refBlocked = await updateBody({ verdict: refused, scheduled: false, opts: { ref: NIGHTLY(3917) } });
+  assert.deepEqual([refBlocked.build, refBlocked.install, refBlocked.process.exitCode], [0, 0, 1]);
+  // Tampered pending receipt refuses pending reuse and forces a rebuild instead of installing (Opus M1).
+  const tamperedPending = await updateBody({ verdict: { result: "verified", message: "ok" }, scheduled: false, receiptOk: false });
+  assert.deepEqual([tamperedPending.install, tamperedPending.build], [0, 1]);
+
   assert.equal((await updateBody({ verdict: { result: "verified", message: "ok" }, scheduled: false })).install, 1);
+  // Floating channels also refuse unattended builds when --unisolated-build is active.
+  const floatingPin = { version: 2, channels: { nightly: { mode: "floating", floor: { ref: NIGHTLY(3917), sha: "a".repeat(40), evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } } } };
+  const unisolated = await updateBody({ verdict: { result: "verified", message: "ok" }, scheduled: "LaunchAgent", role: "ui", unisolatedBuild: true, pinDoc: floatingPin });
+  assert.deepEqual([unisolated.build, unisolated.install, unisolated.process.exitCode], [0, 0, 1]);
+  assert.match(unisolated.message, /unisolated-build/);
   const install = fs.readFileSync(new URL("../install.sh", import.meta.url), "utf8");
   assert.match(install, /^set -euo pipefail$/m);
   assert.ok(install.indexOf("\n  bin/t3 update\n") < install.indexOf("bin/t3 schedule --hour"));
+});
+
+test("verifyBuildCheckout refuses modified, untracked, or gitignored edits in build/policy paths (B3)", () => {
+  const f = fixture();
+  f.commit(f.owner, { "lib/rules.mjs": "// signed\n" }, "add signed rules");
+  const clone = f.fresh("clean");
+  const ok = verifyBuildCheckout({ repo: clone, componentRoot: clone, now: T });
+  assert.equal(ok.result, "verified");
+  // Edit a tracked rule file without committing: must be refused!
+  fs.writeFileSync(path.join(clone, "lib/rules.mjs"), "// tampered\n");
+  const dirty = verifyBuildCheckout({ repo: clone, componentRoot: clone, now: T });
+  assert.equal(dirty.result, "refused");
+  assert.match(dirty.message, /lib\/rules\.mjs/);
+  // Restore tracked file and drop an untracked file in lib/: must still be refused!
+  fs.writeFileSync(path.join(clone, "lib/rules.mjs"), "// signed\n");
+  fs.writeFileSync(path.join(clone, "lib/sneaky.mjs"), "// untracked\n");
+  const untracked = verifyBuildCheckout({ repo: clone, componentRoot: clone, now: T });
+  assert.equal(untracked.result, "refused");
+  assert.match(untracked.message, /lib\/sneaky\.mjs/);
 });
 
 test("a fresh clone verifies and records HEAD, and later owner commits advance the record", async () => {
@@ -95,36 +134,51 @@ test("git settings in the environment can't point the check at another repositor
 
 async function updateWithPin(file) {
   const src = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
-  const between = (from, to) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from) + from.length));
+  const between = (from, to) => {
+    const start = src.indexOf(from);
+    const end = src.indexOf(to, start + from.length);
+    assert.ok(start !== -1 && end !== -1, `bin/t3 slice missing: ${from} .. ${to}`);
+    return src.slice(start, end);
+  };
   const body = [
-    between("const pinnedFor = ", "function requirePinned"),
-    between("function requirePinned(", "async function chooseTarget"),
+    between("const policyFor = ", "function requirePinned"),
+    between("function requirePinned(", "/** Reads the SHA-keyed"),
     between("async function chooseTarget(", "const heldLine"),
-    between("function target(opts, current) {", "/** Downloads the pricing"),
+    between("const soakOf = ", "/** Downloads the pricing"),
+    between("function authorizePolicy(", "// --------------------------------------------------------------- commands"),
     between("async function update(opts) {", "/**\n * Single owner command"),
   ].join("\n");
   const NEWEST = NIGHTLY(3940);
   const seen = { verified: 0, built: [] };
   const quiet = () => {};
   const context = vm.createContext({
-    readPin: () => readPin(file), unpinnedProblem, SOAK_HOURS: 3, cliChannel: (channel) => channel, appChannel: () => "nightly",
-    soakOf: () => ({}), resolveRef: () => NEWEST, revParse: (ref) => (ref === NEWEST ? "b".repeat(40) : ref), channelOfRef: () => "nightly", commitTime: () => 0,
+    readPin: () => readPin(file), channelEntry, unpinnedProblem, SOAK_HOURS: 3, cliChannel: (channel) => channel, appChannel: () => "nightly",
+    resolveRef: () => NEWEST, revParse: (ref) => (ref === NEWEST ? "b".repeat(40) : ref), channelOfRef: () => "nightly", commitTime: () => 0,
     soakedTags: () => [NEWEST], MAX_FALLBACK: 5, verdictFor: async () => ({ ok: true }), heldLine: () => "",
+    readLedger: () => ({ version: 1, channels: {} }), checkLedgerCandidate: () => ({ ok: true }), recordObservedTag: quiet, LEDGER: "", RECEIPT: "",
+    baselineLockfileFor: async () => null, checkFloatingDependencies: async () => ({ ok: true, lockText: null, clockChecked: true }),
+    isReleaseTag: () => true, compareRefs: () => 0, repoHeadCommit: () => "c".repeat(40), installConfig: null,
     fetchUpstream: async () => {}, progress: quiet, CURRENT: "", LAST_FAILURE: "", readJson: () => ({}), versionOf: () => "v", blacksandDigest: () => "signed",
+    policyDigest: () => "d".repeat(64), saveSelection: quiet, readSelection: () => null, safeStem: (s) => s,
+    readActivationReceipt: () => null, verifyActivationReceipt: () => ({ ok: false, message: "no receipt" }),
     expectedBuild: () => null, isExpectedBuild: () => true, readPending: () => null, platform: { isRunning: () => false, notify: quiet },
-    verifyHead: () => (seen.verified++, { result: "verified", message: "ok" }), log: quiet, emit: quiet, process: { exitCode: 0 },
+    verifyBuildCheckout: () => (seen.verified++, { result: "verified", head: "c".repeat(40), message: "ok" }),
+    verifyHead: () => (seen.verified++, { result: "verified", message: "ok" }),
+    recordCapsuleAndNeeds: () => ({ driftId: null, shouldNotify: false }), clearNeedsState: quiet, publishHostStatus: quiet, emitOsc7501: quiet,
+    refreshProviders: async () => {}, classifyError: () => ({ needs: "owner", reasonClass: "build_error" }), recordVerdict: quiet,
+    log: quiet, emit: quiet, process: { exitCode: 0 },
     recordFailure: quiet, clearFailure: quiet,
     buildStageVerifyAndActivate: async (build) => {
       seen.built.push(build.sha);
       throw new Error("scratch build boundary");
     },
-    install: quiet, fs: { rmSync: quiet },
+    install: quiet, fs: { rmSync: quiet, existsSync: () => false }, DRIFT_DIR: "",
   });
   const stopped = await vm.runInContext(`${body}\nupdate({})`, context).then(() => null, (error) => error.message);
   return { ...seen, stopped };
 }
 
-test("an update given a pin.json that isn't a regular file stops before it picks a release or builds; only a missing pin is unpinned", async () => {
+test("an update given a pin.json that isn't a regular file stops before it picks a release or builds; missing pin still verifies checkout (Opus H1)", async () => {
   const f = fixture();
   const dir = path.join(f.dir, "pins");
   fs.mkdirSync(dir);
@@ -144,7 +198,7 @@ test("an update given a pin.json that isn't a regular file stops before it picks
     assert.match(seen.stopped, /pin\.json is invalid: .* isn't a regular file$/, file);
   }
   assert.throws(() => readPin(named), /isn't a regular file/);
-  assert.deepEqual(await updateWithPin(path.join(dir, "missing.json")), { verified: 0, built: ["b".repeat(40)], stopped: null });
+  assert.deepEqual(await updateWithPin(path.join(dir, "missing.json")), { verified: 1, built: ["b".repeat(40)], stopped: null });
 });
 
 test("replace refs and a grafts file don't change which history is checked", () => {

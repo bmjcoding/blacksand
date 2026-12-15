@@ -89,7 +89,8 @@ test("another commit, no commit to check against, or no checkout at all is refus
 });
 
 test("without a commit argument it checks against pin.json's nightly commit", () => {
-  const pin = JSON.parse(fs.readFileSync(new URL("../pin.json", import.meta.url), "utf8")).channels.nightly.sha;
+  const nightly = JSON.parse(fs.readFileSync(new URL("../pin.json", import.meta.url), "utf8")).channels.nightly;
+  const pin = nightly.sha ?? nightly.floor.sha;
   const { dir, commit } = fixtureCheckout();
   refuses(render(dir), new RegExp(`is at ${commit}, not ${pin}`));
   fs.rmSync(dir, { recursive: true, force: true });

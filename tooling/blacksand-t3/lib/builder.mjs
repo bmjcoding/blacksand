@@ -5,7 +5,8 @@
 // less-privileged account, never the reverse.
 //
 // The account can't read your clone. Each run gets the component and its TS
-// trust modules; an unsigned app comes back in OUT for local signing/install.
+// trust modules; an unsigned app comes back in OUT (or OUT_CHECK) for local
+// verification, signing and install.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -16,8 +17,9 @@ import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { parseEvent } from "./events.mjs";
-import { PIN_FILE, validatePin } from "./pin.mjs";
-import { BUILDER_HOME, BUILDER_USER, LAUNCHER, ROOT, STATE, builderPath, log, readJson, stableNodePath } from "./util.mjs";
+import { tryLock } from "./lock.mjs";
+import { PIN_FILE, channelEntry, pinReleaseOf, validatePin } from "./pin.mjs";
+import { BUILDER_HOME, BUILDER_LOCK, BUILDER_USER, LAUNCHER, ROOT, STATE, builderPath, log, readJson, stableNodePath } from "./util.mjs";
 
 // Every command as the build account starts in /: the folder this one runs in
 // (your clone, in your home) is one it can't open, and Node, pnpm and shells
@@ -56,36 +58,91 @@ function asBuilder(command, opts = {}) {
 export const SNAPSHOT_FILE = "snapshot.json";
 export const SNAPSHOT_COMPONENT = "tooling/blacksand-t3";
 
+const SHA40 = /^[0-9a-f]{40}$/;
 const digest = (text) => createHash("sha256").update(text).digest("hex");
+
+/** Extracts committed build/policy paths directly from git objects (eliminating TOCTOU between verify and copy). */
+function extractFromVerifiedGit(root, verifiedHead, dest) {
+  const top = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+  if (top.status !== 0) return false;
+  const repoTop = top.stdout.trim();
+  const relComponent = path.relative(fs.realpathSync(repoTop), fs.realpathSync(root)).split(path.sep).join("/");
+  const prefix = relComponent && !relComponent.startsWith("..") ? `${relComponent}/` : "";
+  const paths = [`${prefix}bin`, `${prefix}lib`, "src/trust"];
+  const hasPin = spawnSync("git", ["-C", repoTop, "cat-file", "-e", `${verifiedHead}:${prefix}${PIN_FILE}`]).status === 0;
+  if (hasPin) paths.push(`${prefix}${PIN_FILE}`);
+  const archive = spawnSync("git", ["-C", repoTop, "archive", "--format=tar", verifiedHead, "--", ...paths], { maxBuffer: 64 << 20 });
+  if (archive.status !== 0) return false;
+  const unpack = spawnSync("tar", ["-C", dest, "-xf", "-"], { input: archive.stdout, maxBuffer: 64 << 20 });
+  if (unpack.status !== 0) return false;
+  // Drop test files from src/trust so the builder receives runtime trust modules only.
+  const trustDir = path.join(dest, "src/trust");
+  if (fs.existsSync(trustDir)) {
+    for (const name of fs.readdirSync(trustDir)) {
+      if (name.endsWith(".test.ts")) fs.rmSync(path.join(trustDir, name), { force: true });
+    }
+  }
+  // If root was repo root (tests), relocate bin/lib/pin.json into SNAPSHOT_COMPONENT.
+  if (!prefix) {
+    const component = path.join(dest, SNAPSHOT_COMPONENT);
+    fs.mkdirSync(component, { recursive: true });
+    for (const part of ["bin", "lib", PIN_FILE]) {
+      const from = path.join(dest, part);
+      if (fs.existsSync(from)) fs.renameSync(from, path.join(component, part));
+    }
+  }
+  return true;
+}
 
 /**
  * What the build account unpacks: tooling/blacksand-t3/{bin,lib,pin.json}
- * and src/trust, preserving the runtime import paths. The build checks upstream's
- * device tools against the approvals in pin.json. That file is
- * read once and validated, and those bytes are what ship, named (sha-256) in
- * snapshot.json with `sha`, the upstream commit chosen for this build.
+ * and src/trust, preserving the runtime import paths. When `verifiedHead` is
+ * given (a verified 40-char commit SHA), files are read directly from git's
+ * immutable object store (`git archive <verifiedHead>`) so nothing edited on
+ * disk after verification can enter the builder snapshot.
  */
-export function snapshotArchive({ root = ROOT, sha = null } = {}) {
-  const pinFile = path.join(root, PIN_FILE);
-  const pin = fs.existsSync(pinFile) ? fs.readFileSync(pinFile, "utf8") : null;
-  const parsed = pin === null ? null : validatePin(JSON.parse(pin));
-  const pinnedBy = (sha && Object.entries(parsed?.channels ?? {}).find(([, entry]) => entry.sha === sha)?.[0]) || null;
+export function snapshotArchive({ root = ROOT, sha = null, verifiedHead = null } = {}) {
   const extra = fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-snapshot-"));
   try {
-    // Preserve repository-relative imports, including the one authoritative TS
-    // verifier. Never copy the owner clone's .git, state, dependencies or secrets.
     const component = path.join(extra, SNAPSHOT_COMPONENT);
-    fs.mkdirSync(component, { recursive: true });
-    for (const dir of ["bin", "lib"]) fs.cpSync(path.join(root, dir), path.join(component, dir), { recursive: true });
-    const trust = path.join(extra, "src/trust");
-    fs.mkdirSync(trust, { recursive: true });
-    const source = fileURLToPath(new URL("../../../src/trust/", import.meta.url));
-    for (const name of fs.readdirSync(source).filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))) {
-      fs.copyFileSync(path.join(source, name), path.join(trust, name));
+    const fromGit = SHA40.test(String(verifiedHead ?? "")) && extractFromVerifiedGit(root, verifiedHead, extra);
+    if (!fromGit) {
+      // Preserve repository-relative imports, including the one authoritative TS
+      // verifier. Never copy the owner clone's .git, state, dependencies or secrets.
+      fs.mkdirSync(component, { recursive: true });
+      for (const dir of ["bin", "lib"]) fs.cpSync(path.join(root, dir), path.join(component, dir), { recursive: true });
+      const trust = path.join(extra, "src/trust");
+      fs.mkdirSync(trust, { recursive: true });
+      const source = fileURLToPath(new URL("../../../src/trust/", import.meta.url));
+      for (const name of fs.readdirSync(source).filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))) {
+        fs.copyFileSync(path.join(source, name), path.join(trust, name));
+      }
+      const pinSource = path.join(root, PIN_FILE);
+      if (fs.existsSync(pinSource)) fs.copyFileSync(pinSource, path.join(component, PIN_FILE));
     }
+
+    const pinFile = path.join(component, PIN_FILE);
+    const pin = fs.existsSync(pinFile) ? fs.readFileSync(pinFile, "utf8") : null;
+    const parsed = pin === null ? null : validatePin(JSON.parse(pin));
+    const pinnedBy =
+      (sha &&
+        Object.keys(parsed?.channels ?? {}).find((ch) => {
+          const entry = channelEntry(parsed, ch);
+          return entry?.mode === "pinned" && entry.sha === sha;
+        })) ||
+      null;
+    const floatingBy =
+      (sha &&
+        !pinnedBy &&
+        Object.keys(parsed?.channels ?? {}).find((ch) => {
+          const entry = channelEntry(parsed, ch);
+          return entry?.mode === "floating" && Boolean(pinReleaseOf(entry));
+        })) ||
+      null;
+    const policyMode = pinnedBy ? "pinned" : floatingBy ? "floating" : null;
+
     fs.writeFileSync(path.join(extra, "package.json"), '{"type":"module"}\n');
-    if (pin !== null) fs.writeFileSync(path.join(component, PIN_FILE), pin);
-    fs.writeFileSync(path.join(component, SNAPSHOT_FILE), `${JSON.stringify({ sha, pin: pin === null ? null : digest(pin), pinnedBy })}\n`);
+    fs.writeFileSync(path.join(component, SNAPSHOT_FILE), `${JSON.stringify({ sha, pin: pin === null ? null : digest(pin), pinnedBy, policyMode })}\n`);
     const tar = spawnSync("tar", ["-C", extra, "-cf", "-", "."], { maxBuffer: 64 << 20 });
     if (tar.status !== 0) throw new Error(`couldn't package bin/, lib/ and pin.json: ${tar.stderr}`);
     return tar.stdout;
@@ -109,8 +166,8 @@ export function verifySnapshot({ root = ROOT, sha = null } = {}) {
   return snapshot;
 }
 
-function syncCode(sha) {
-  const archive = snapshotArchive({ sha });
+function syncCode(sha, verifiedHead = null) {
+  const archive = snapshotArchive({ sha, verifiedHead });
   const install = 'rm -rf "$1/code.new" && mkdir -p "$1/code.new" "$1/tmp" && tar -C "$1/code.new" -xf - && rm -rf "$1/code" && mv "$1/code.new" "$1/code"';
   const result = asBuilder(["/bin/sh", "-c", install, "sh", BUILDER_HOME], { input: archive });
   if (result.status !== 0) throw new Error(`couldn't copy the code to ${BUILDER_USER}: ${result.stderr}`);
@@ -123,45 +180,63 @@ const appUpdaterEnv = () => ({
   BLACKSAND_T3_APP_PATH: process.env.PATH ?? "/usr/bin:/bin",
 });
 
+let builderLockDepth = 0;
+
 /**
  * Runs `blacksand <args> --json` as the build account; resolves when it exits
- * cleanly. A `--ref` that is a full commit id (build-artifact) is what the copied
- * code is bound to.
+ * cleanly. Serializes on BUILDER_LOCK across distinct BLACKSAND_T3_HOME
+ * installations so no two processes can clobber `_blacksand-build`'s `code/`,
+ * `work/`, or `out/` concurrently.
  */
-export function runAsBuilder(args, { onEvent = () => {} } = {}) {
-  const ref = args.includes("--ref") ? args[args.indexOf("--ref") + 1] : null;
-  syncCode(/^[0-9a-f]{40}$/.test(ref ?? "") ? ref : null);
-  const env = {
-    PATH: builderPath(),
-    HOME: BUILDER_HOME,
-    TMPDIR: path.join(BUILDER_HOME, "tmp"),
-    LANG: process.env.LANG ?? "en_US.UTF-8",
-    BLACKSAND_T3_ROLE: "builder",
-    ...appUpdaterEnv(),
-  };
-  const command = [
-    "sudo", "-n", "-u", BUILDER_USER, "-H",
-    "/usr/bin/env", ...Object.entries(env).map(([key, value]) => `${key}=${value}`),
-    builderNode(), path.join(BUILDER_HOME, "code", SNAPSHOT_COMPONENT, "bin", "t3"), ...args, "--json",
-  ];
-  const logFile = path.join(STATE, "blacksand-t3.log");
-  return new Promise((resolve, reject) => {
-    const child = spawn(command[0], command.slice(1), { stdio: ["ignore", "pipe", "inherit"], cwd: AS_BUILDER_CWD });
-    let failure = null;
-    readline.createInterface({ input: child.stdout }).on("line", (line) => {
-      const event = parseEvent(line);
-      if (!event) {
-        console.log(line);
-        if (line.startsWith("[blacksand-t3 ")) fs.appendFileSync(logFile, line.replace("[blacksand-t3 ", "[blacksand-t3 build ") + "\n");
-        return;
-      }
-      if (event.type === "error") failure = event.message;
-      onEvent(event);
+export async function runAsBuilder(args, { onEvent = () => {}, verifiedHead = null } = {}) {
+  let releaseBuilderLock = null;
+  if (builderLockDepth === 0) {
+    const lockDir = path.dirname(BUILDER_LOCK);
+    fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    releaseBuilderLock = await tryLock(BUILDER_LOCK);
+    if (!releaseBuilderLock) {
+      throw new Error(`another process is using the build account ${BUILDER_USER} (${BUILDER_LOCK})`);
+    }
+  }
+  builderLockDepth++;
+  try {
+    const ref = args.includes("--ref") ? args[args.indexOf("--ref") + 1] : null;
+    syncCode(/^[0-9a-f]{40}$/.test(ref ?? "") ? ref : null, verifiedHead);
+    const env = {
+      PATH: builderPath(),
+      HOME: BUILDER_HOME,
+      TMPDIR: path.join(BUILDER_HOME, "tmp"),
+      LANG: process.env.LANG ?? "en_US.UTF-8",
+      BLACKSAND_T3_ROLE: "builder",
+      ...appUpdaterEnv(),
+    };
+    const command = [
+      "sudo", "-n", "-u", BUILDER_USER, "-H",
+      "/usr/bin/env", ...Object.entries(env).map(([key, value]) => `${key}=${value}`),
+      builderNode(), path.join(BUILDER_HOME, "code", SNAPSHOT_COMPONENT, "bin", "t3"), ...args, "--json",
+    ];
+    const logFile = path.join(STATE, "blacksand-t3.log");
+    await new Promise((resolve, reject) => {
+      const child = spawn(command[0], command.slice(1), { stdio: ["ignore", "pipe", "inherit"], cwd: AS_BUILDER_CWD });
+      let failure = null;
+      readline.createInterface({ input: child.stdout }).on("line", (line) => {
+        const event = parseEvent(line);
+        if (!event) {
+          console.log(line);
+          if (line.startsWith("[blacksand-t3 ")) fs.appendFileSync(logFile, line.replace("[blacksand-t3 ", "[blacksand-t3 build ") + "\n");
+          return;
+        }
+        if (event.type === "error") failure = event.message;
+        onEvent(event);
+      });
+      child.once("error", reject);
+      child.once("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(failure ?? `the build account's ${args[0]} exited with ${code}`));
+      });
     });
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(failure ?? `the build account's ${args[0]} exited with ${code}`));
-    });
-  });
+  } finally {
+    builderLockDepth--;
+    if (releaseBuilderLock) await releaseBuilderLock();
+  }
 }

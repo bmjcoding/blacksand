@@ -17,6 +17,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFs from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 
 import * as Electron from "electron";
@@ -52,6 +53,23 @@ interface AvailableUpdate {
   readonly releaseNotes: ReadonlyArray<{ readonly version: string; readonly note: string }>;
 }
 
+/** Strictly validated L0 host-only evaluation projection (zero untrusted guest strings). */
+export interface BlacksandEvaluation {
+  readonly driftId: string | null;
+  readonly tool: "blacksand-t3";
+  readonly channel: "nightly" | "preview" | "stable";
+  readonly needs: "fix" | "owner" | "maintainer";
+  readonly reasonClass: string;
+  readonly fromRef: string | null;
+  readonly toRef: string | null;
+  readonly toVersion: string | null;
+  readonly brokenRuleIds: ReadonlyArray<string>;
+  readonly fallbackVersion: string | null;
+  readonly repoRoot: string | null;
+  readonly verifiedBranch: string;
+  readonly updatedAt: string;
+}
+
 /** The build this app announced as downloaded: what "restart to update" may install. */
 interface StagedBuild {
   readonly sha: string;
@@ -60,6 +78,53 @@ interface StagedBuild {
 }
 
 const SHA = /^[0-9a-f]{40}$/;
+const DRIFT_ID = /^dr_[a-z2-7]{26}$/;
+const REASON_CLASS = /^[a-z0-9_]{1,48}$/;
+const RULE_ID = /^[a-z0-9][a-z0-9/_-]{0,127}$/;
+const CANONICAL_REF = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:nightly|preview)\.\d{8}\.(?:0|[1-9]\d*))?$/;
+const CANONICAL_VER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:nightly|preview)\.\d{8}\.(?:0|[1-9]\d*))?$/;
+const EVAL_CHANNELS = new Set(["nightly", "preview", "stable"]);
+const EVAL_NEEDS = new Set(["fix", "owner", "maintainer"]);
+
+/** Validates a host-only L0 evaluation block from `blacksand t3 poll --json`. */
+export function parseBlacksandEvaluation(raw: unknown): BlacksandEvaluation | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.tool !== "blacksand-t3") return null;
+  if (typeof obj.channel !== "string" || !EVAL_CHANNELS.has(obj.channel)) return null;
+  if (typeof obj.needs !== "string" || !EVAL_NEEDS.has(obj.needs)) return null;
+  if (typeof obj.reasonClass !== "string" || !REASON_CLASS.test(obj.reasonClass)) return null;
+  const driftId = obj.driftId === null || obj.driftId === undefined ? null : typeof obj.driftId === "string" && DRIFT_ID.test(obj.driftId) ? obj.driftId : null;
+  if (obj.driftId !== null && obj.driftId !== undefined && driftId === null) return null;
+  const fromRef = typeof obj.fromRef === "string" && CANONICAL_REF.test(obj.fromRef) ? obj.fromRef : null;
+  const toRef = typeof obj.toRef === "string" && CANONICAL_REF.test(obj.toRef) ? obj.toRef : null;
+  const toVersion = typeof obj.toVersion === "string" && CANONICAL_VER.test(obj.toVersion) ? obj.toVersion : null;
+  const fallbackVersion = typeof obj.fallbackVersion === "string" && CANONICAL_VER.test(obj.fallbackVersion) ? obj.fallbackVersion : null;
+  const brokenRuleIds = Array.isArray(obj.brokenRuleIds)
+    ? obj.brokenRuleIds.filter((id): id is string => typeof id === "string" && RULE_ID.test(id)).slice(0, 20)
+    : [];
+  const repoRoot =
+    typeof obj.repoRoot === "string" && NodePath.isAbsolute(obj.repoRoot) && !/[\x00-\x1f\x7f]/.test(obj.repoRoot)
+      ? obj.repoRoot
+      : null;
+  const verifiedBranch = obj.verifiedBranch === "main" ? "main" : "main";
+  const updatedAt = typeof obj.updatedAt === "string" && !Number.isNaN(Date.parse(obj.updatedAt)) ? obj.updatedAt : new Date().toISOString();
+  return {
+    driftId,
+    tool: "blacksand-t3",
+    channel: obj.channel as BlacksandEvaluation["channel"],
+    needs: obj.needs as BlacksandEvaluation["needs"],
+    reasonClass: obj.reasonClass,
+    fromRef,
+    toRef,
+    toVersion,
+    brokenRuleIds,
+    fallbackVersion,
+    repoRoot,
+    verifiedBranch,
+    updatedAt,
+  };
+}
 
 // The steps `blacksand t3 update` names in its progress events, written in from
 // blacksand-t3's lib/events.mjs STEPS. Any other text is no step: the app then
@@ -146,7 +211,10 @@ const check = (offline: boolean) =>
     return Effect.tryPromise({
       try: async () => {
         emitter.emit("checking-for-update");
-        const result: { update: AvailableUpdate | null } = { update: null };
+        const result: { update: AvailableUpdate | null; evaluation: BlacksandEvaluation | null } = {
+          update: null,
+          evaluation: null,
+        };
         await runCli(
           [
             "poll",
@@ -156,12 +224,16 @@ const check = (offline: boolean) =>
             ...(allowDowngrade ? ["--allow-downgrade"] : []),
           ],
           (event) => {
-            if (event.type === "poll") result.update = (event.update as AvailableUpdate | null) ?? null;
+            if (event.type === "poll") {
+              result.update = (event.update as AvailableUpdate | null) ?? null;
+              result.evaluation = parseBlacksandEvaluation(event.evaluation);
+            }
           },
         );
         const update = result.update;
         if (update && !SHA.test(String(update.sha))) throw new Error("blacksand t3 poll named no commit for the update");
         announced = update;
+        emitter.emit("blacksand-evaluation", result.evaluation);
         if (!update) {
           downloaded = null;
           emitter.emit("update-not-available");

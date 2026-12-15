@@ -7,7 +7,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { progress } from "../events.mjs";
 import { ensureRequestDir, publishShared } from "../shared-dir.mjs";
 import {
   LAUNCHER,
@@ -471,10 +470,14 @@ export default {
     const copied = run("ditto", [appPath, APP_STAGED], { encoding: "utf8", stdio: ["ignore", 2, "pipe"] });
     if (copied.stderr?.trim()) throw new Error(`ditto reported an incomplete app copy: ${copied.stderr.trim().split("\n")[0]}`);
     // Our own artifact; make sure Gatekeeper doesn't treat it as downloaded.
+    // Signing runs separately via platform.sign(staged) ONLY after scanArtifact
+    // and packaged networkCheck pass (ADR 0006).
     childProcess.spawnSync("xattr", ["-dr", "com.apple.quarantine", APP_STAGED]);
-    progress("signing");
-    sign(APP_STAGED);
     return APP_STAGED;
+  },
+
+  sign(stagedPath = APP_STAGED) {
+    sign(stagedPath);
   },
 
   scanRoots: (staged) => [path.join(staged, "Contents", "Resources")],
