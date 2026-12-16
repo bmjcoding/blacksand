@@ -58,10 +58,31 @@ function builderMetadataGit(command, args, opts) {
   });
 }
 
-/** Only the metadata forms used by upstream.mjs; no blobs, output files or mutations. */
-function isMirrorMetadata(args) {
+/** Why `file` can't name a tracked upstream file, or null: relative, no empty, `.` or `..` segments, no control characters. */
+export function sourcePathProblem(file) {
+  if (typeof file !== "string" || !file || file.length > 1024) return "expected a path of 1 to 1024 characters";
+  if (/[\x00-\x1f\x7f-\x9f]/.test(file)) return "control characters aren't allowed";
+  if (file.split("/").some((part) => !part || part === "." || part === "..")) return "expected a relative path without empty, . or .. segments";
+  return null;
+}
+
+/** `ls-tree -z` of a commit's tree, or of one of its folders (`<sha>:<dir>`), as lib/drift.mjs upstreamSource lists it. */
+function isSourceListing(target) {
+  const colon = target.indexOf(":");
+  const sha = colon < 0 ? target : target.slice(0, colon);
+  return /^[0-9a-f]{40}$/.test(sha) && (colon < 0 || !sourcePathProblem(target.slice(colon + 1)));
+}
+
+/**
+ * Only the metadata forms used by upstream.mjs, and the reads lib/drift.mjs
+ * upstreamSource makes to return one file's bytes as data (a tree listing, then
+ * one blob by object id): no output files, filters, mutations or lazy fetches.
+ */
+export function isMirrorMetadata(args) {
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) return false;
   if (args.join("\0") === "rev-parse\0--is-inside-work-tree") return true;
+  if (args.length === 3 && args[0] === "ls-tree" && args[1] === "-z") return isSourceListing(args[2]);
+  if (args.length === 3 && args[0] === "cat-file" && (args[1] === "-s" || args[1] === "blob")) return /^[0-9a-f]{40}$/.test(args[2]);
   const ref = args.at(-1);
   if (!ref || ref.startsWith("-")) return false;
   const form = args.slice(0, -1).join("\0");

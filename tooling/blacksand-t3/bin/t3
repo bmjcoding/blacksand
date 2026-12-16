@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // blacksand: build upstream T3 Code with every phone-home stripped.
 //
-//   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--skip-age-gate] [--no-install] [--stage-only] [--force]
+//   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--skip-age-gate] [--no-install] [--stage-only] [--force] [--allow-downgrade]
 //                                      owner: verify age/integrity, build, scan, tripwire, install, and update pin.json (or floating floor)
 //   blacksand t3 update [--ref <tag|branch|sha>] [--channel nightly|preview|stable] [--allow-downgrade] [--force] [--stage-only] [--unpinned]
 //                                      build and install the approved release (pinned or floating policy)
-//   blacksand t3 check  [--ref ...] [--build] [--json]
-//                                      apply strip rules + host allowlist (--build: build to isolated out-check, scan, packaged tripwire)
-//   blacksand t3 drift [show [id] [--level L0|L1] | rule <id> <rule_id> | file <id> <path> [--offset N] [--length M]] [--json]
-//                                      inspect drift capsules (or open latest.html when called bare)
+//   blacksand t3 check  [--ref ...] [--build] [--json] | check --floor [--channel ...] [--json]
+//                                      apply strip rules + host allowlist (--build: build to isolated out-check, scan, packaged tripwire;
+//                                      --floor: at every signed floor in pin.json, exit 3 if one fails)
+//   blacksand t3 drift [show [id] [--level L0|L1] | rule <id> <rule_id> | file <id> <path> [--source] [--offset N] [--length M]] [--json]
+//                                      inspect drift capsules (or open latest.html when called bare);
+//                                      file --source reads any upstream file at the capsule's toSha from the local mirror
 //   blacksand t3 review [--installed]    gather the staged build's report and upstream commits
 //   blacksand t3 poll [--offline] [--json]
 //                                      is a newer upstream release or evaluation state available?
@@ -66,11 +68,11 @@ import {
   writeVerifiedLock,
 } from "../lib/ledger.mjs";
 import { emitOsc7501 } from "../lib/osc7501.mjs";
-import { channelEntry, compareRefs, emptyPin, isReleaseTag, pinReleaseOf, readPin, unreleasedPin, upstreamTagCommit, writePin } from "../lib/pin.mjs";
+import { channelEntry, compareRefs, emptyPin, isReleaseTag, pinReleaseOf, readPin, unreleasedPin, upgradeProblem, upgradedEntry, upstreamTagCommit, writePin } from "../lib/pin.mjs";
 import { PROVIDER_MIN_AGE_HOURS, PROVIDER_VERSIONS_FILE, refreshProviderVersions, writeProviderVersions } from "../lib/providers.mjs";
 import { builderHomeProblem, builderReachable, runAsBuilder } from "../lib/builder.mjs";
-import { channelPolicy, unpinnedProblem } from "../lib/channels.mjs";
-import { emptyDrift, renderDriftReport } from "../lib/drift.mjs";
+import { channelPolicy, checkFloors, floorLine, unpinnedProblem } from "../lib/channels.mjs";
+import { emptyDrift, renderDriftReport, upstreamSource } from "../lib/drift.mjs";
 import { emit, enableEvents, progress, relayProgress } from "../lib/events.mjs";
 import { buildStateLine, expectedBuild, trustLine, isExpectedBuild, pollOffer, staleRulesProblem, unexpectedBuildMessage } from "../lib/expect.mjs";
 import { featureByName, features } from "../lib/features.mjs";
@@ -1556,6 +1558,8 @@ async function cmdUpgrade(opts) {
     if (!ref || !isReleaseTag(ref, channel)) {
       throw new Error(`no canonical ${channel} release tag found${opts.ref ? ` for ${opts.ref}` : ""}`);
     }
+    const problem = upgradeProblem(channel, prevEntry, ref, { named: opts.channel !== undefined, allowDowngrade: Boolean(opts["allow-downgrade"]) });
+    if (problem) throw new Error(problem);
     const sha = revParse(ref);
     const upstreamSha = upstreamTagCommit(ref);
     if (upstreamSha !== sha) {
@@ -1609,11 +1613,7 @@ async function cmdUpgrade(opts) {
     const releaseRecord = { ref, sha, evaluatedAt: new Date().toISOString(), leftOut: [...skipped].sort() };
     let nextPin;
     if (pin.version === 2) {
-      const nextEntry =
-        prevEntry?.mode === "floating"
-          ? { mode: "floating", floor: releaseRecord, ...(prevEntry.soakHours !== undefined ? { soakHours: prevEntry.soakHours } : {}) }
-          : { mode: "pinned", ...releaseRecord };
-      nextPin = { version: 2, channels: { ...pin.channels, [channel]: nextEntry } };
+      nextPin = { version: 2, channels: { ...pin.channels, [channel]: upgradedEntry(prevEntry, releaseRecord) } };
     } else {
       nextPin = { version: 1, channels: { ...pin.channels, [channel]: releaseRecord } };
     }
@@ -1800,11 +1800,31 @@ async function cmdLaunch() {
   platform.launch();
 }
 
+/** `check --floor`: the rules at every signed floor (lib/channels.mjs checkFloors); a rule change that strands one raises it in the same PR. */
+async function cmdCheckFloors(opts, current) {
+  const { reports, exitCode } = await checkFloors(readPin(), {
+    channel: opts.channel ? cliChannel(opts.channel) : null,
+    check: (sha) => runCheck(sha, current),
+  });
+  if (!reports.length) log("pin.json has no signed floor to check");
+  for (const report of reports) {
+    const { channel, entry, result, error } = report;
+    if (opts.json) {
+      emit({ type: "check", floor: true, channel, mode: entry.mode, ref: entry.floor.ref, sha: entry.floor.sha, ok: Boolean(result?.ok), needs: result?.needs ?? null, reasonClass: result?.reasonClass ?? null, ruleIds: result?.ruleIds ?? [], error: error ? String(error.message).split("\n")[0] : null });
+    } else {
+      console.log(floorLine(report));
+    }
+  }
+  process.exitCode = exitCode;
+}
+
 async function cmdCheck(opts) {
+  if (opts.floor && (opts.ref || opts.build)) throw new Error("check --floor takes only --channel and --json");
   const release = await acquireLock();
   try {
     await fetchUpstream();
     const current = readJson(CURRENT, {});
+    if (opts.floor) return await cmdCheckFloors(opts, current);
     const ref = opts.ref ?? target(opts, current).sha;
     if (opts.build) {
       const sha = revParse(ref);
@@ -1878,6 +1898,8 @@ function cmdDrift(opts, args = []) {
       const h = view.host;
       console.log(`${h.driftId} [${h.needs}/${h.reasonClass}]${h.superseded ? " (SUPERSEDED)" : ""} ${h.fromRef ?? "?"} -> ${h.toRef ?? h.toSha.slice(0, 10)}`);
       if (h.brokenRuleIds.length) console.log(`rules: ${h.brokenRuleIds.join(", ")}`);
+      if (h.typecheck === "not_run") console.log(`typecheck: not run (the final stripped configuration wasn't typechecked); run check --ref ${h.toSha} --build`);
+      else if (h.typecheck === "failed") console.log("typecheck: failed; --json lists the errors");
       if (view.guest?.summary) console.log(view.guest.summary);
     }
     return;
@@ -1893,12 +1915,13 @@ function cmdDrift(opts, args = []) {
   }
   if (sub === "file") {
     const [id, filePath] = [args[1], args[2]];
-    if (!id || !filePath) throw new Error("usage: blacksand t3 drift file <drift_id> <path> [--offset N] [--length M] [--json]");
+    if (!id || !filePath) throw new Error("usage: blacksand t3 drift file <drift_id> <path> [--source] [--offset N] [--length M] [--json]");
     const capsule = readDriftCapsule(id);
     if (!capsule) throw new Error(`drift capsule ${id} not found`);
     const view = projectCapsule(capsule, {
       level: "L3",
       filePath,
+      source: opts.source ? upstreamSource(capsule.host.toSha, filePath) : null,
       offset: opts.offset !== undefined ? Number(opts.offset) : 0,
       length: opts.length !== undefined ? Number(opts.length) : 65536,
       currentDigest: digest,
@@ -2162,6 +2185,8 @@ const { positionals, values } = parseArgs({
     vault: { type: "string" },
     installed: { type: "boolean", default: false },
     build: { type: "boolean", default: false },
+    floor: { type: "boolean", default: false },
+    source: { type: "boolean", default: false },
     unpinned: { type: "boolean", default: false },
   },
 });

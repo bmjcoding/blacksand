@@ -6,7 +6,7 @@
 import * as path from "node:path";
 
 import { featureByName } from "./features.mjs";
-import { mirrorGit } from "./util.mjs";
+import { mirrorGit, sourcePathProblem } from "./util.mjs";
 
 const MAX_COMMITS = 30;
 /** Lines kept either side of where a rule's anchor was. */
@@ -283,6 +283,49 @@ export function collectDrift({ skipped, strict = [], rulesById, target, baseline
     features,
     strict: strictRules.length ? { from: strictFrom, rules: strictRules, files: changesFor(strictFrom, strictRules) } : null,
   };
+}
+
+// ------------------------------------------------------------- source --
+
+/** Largest upstream file `blacksand t3 drift file --source` reads. */
+export const MAX_SOURCE_BYTES = 4 << 20;
+const SOURCE_KINDS = { "040000": "folder", "160000": "submodule", "120000": "symlink" };
+const ran = (result) => !result.error && !result.signal && result.status === 0;
+
+/**
+ * Upstream's text of tracked regular file `file` at commit `sha`, read from the
+ * mirror's objects only: no checkout, no lazy fetch, nothing of upstream's run.
+ * Lists the parent folder (a literal `sha:dir`, no pathspec) to refuse anything
+ * but a regular blob (missing paths, folders, submodules, symlinks), then reads
+ * that one blob's size and bytes. As the owner, mirrorGit reads it as the build
+ * account, through the same read-only transport as the mirror's metadata.
+ */
+export function upstreamSource(sha, file, { run = mirrorGit } = {}) {
+  if (!/^[0-9a-f]{40}$/.test(String(sha ?? ""))) throw new Error(`invalid upstream commit ${JSON.stringify(sha)}`);
+  const problem = sourcePathProblem(file);
+  if (problem) throw new Error(`invalid upstream path ${JSON.stringify(file)}: ${problem}`);
+  const dir = path.posix.dirname(file);
+  const name = path.posix.basename(file);
+  const listing = run(["ls-tree", "-z", dir === "." ? sha : `${sha}:${dir}`]);
+  const entry = ran(listing)
+    ? (listing.stdout ?? "")
+        .split("\0")
+        .map((line) => /^(\d{6}) ([a-z]+) ([0-9a-f]{40})\t(.*)$/s.exec(line))
+        .find((match) => match?.[4] === name)
+    : null;
+  if (!entry) throw new Error(`${file} isn't a file in upstream ${sha.slice(0, 10)}`);
+  const [, mode, type, oid] = entry;
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755")) {
+    throw new Error(`${file} is a ${SOURCE_KINDS[mode] ?? type} in upstream ${sha.slice(0, 10)}, not a regular file`);
+  }
+  const notHere = `couldn't read ${file} from the local upstream mirror (it may not be fetched here)`;
+  const sized = run(["cat-file", "-s", oid]);
+  const size = ran(sized) && /^\d+\n?$/.test(sized.stdout ?? "") ? Number(sized.stdout) : NaN;
+  if (!Number.isSafeInteger(size)) throw new Error(notHere);
+  if (size > MAX_SOURCE_BYTES) throw new Error(`${file} is ${size} bytes; --source reads files up to ${MAX_SOURCE_BYTES}`);
+  const blob = run(["cat-file", "blob", oid], { maxBuffer: MAX_SOURCE_BYTES + 1 });
+  if (!ran(blob)) throw new Error(notHere);
+  return blob.stdout ?? "";
 }
 
 /** What the version stamp lists, without the diffs. */

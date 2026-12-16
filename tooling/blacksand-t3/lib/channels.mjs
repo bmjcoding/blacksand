@@ -59,3 +59,41 @@ export function channelPolicy(pin, channel, { soakHours, minAgeDays }) {
   }
   return `${channel}: disabled by signed policy${entry.reason ? ` (${entry.reason})` : ""}`;
 }
+
+/** `check --floor`'s exit code when a signed floor fails the rules; 1 means one couldn't be checked (.githooks/pre-push). */
+export const FLOOR_FAILS = 3;
+
+/**
+ * Runs `check(sha)` (bin/t3 runCheck: the rules, no build) at every signed
+ * floor in `pin` (floating and held channels), or `channel`'s. A channel that
+ * can't be checked doesn't stop the rest. Returns { reports, exitCode }:
+ * FLOOR_FAILS when any floor fails, else 1 when one couldn't be checked, else 0.
+ */
+export async function checkFloors(pin, { channel = null, check }) {
+  const reports = [];
+  for (const name of channel ? [channel] : Object.keys(pin?.channels ?? {})) {
+    const entry = channelEntry(pin, name);
+    if ((entry?.mode !== "floating" && entry?.mode !== "held") || !entry.floor) continue;
+    try {
+      reports.push({ channel: name, entry, result: await check(entry.floor.sha) });
+    } catch (error) {
+      reports.push({ channel: name, entry, error });
+    }
+  }
+  const exitCode = reports.some(({ result }) => result && !result.ok) ? FLOOR_FAILS : reports.some(({ error }) => error) ? 1 : 0;
+  return { reports, exitCode };
+}
+
+/**
+ * One floor check's line. Only a floating floor whose rules need a fix is the
+ * fixer's to raise; a held channel and a security failure are a maintainer's.
+ */
+export function floorLine({ channel, entry, result, error }) {
+  const at = `${channel} floor ${entry.floor.ref}`;
+  if (error) return `${at}: couldn't be checked (${String(error.message).split("\n")[0]})`;
+  if (result.ok) return `${at}: passes the rules`;
+  const why = `${result.reasonClass ?? "drift"}${result.ruleIds?.length ? `: ${result.ruleIds.join(", ")}` : ""}`;
+  if (entry.mode === "held") return `${at}: fails (${why}); the channel is held (${entry.reason}), so a maintainer decides what happens to it`;
+  if (result.needs !== "fix") return `${at}: fails (${why}); this needs a maintainer: don't change the rules, allowlists or floor for it`;
+  return `${at}: fails (${why}); raise it in the same PR: ./tooling/blacksand-t3/bin/t3 upgrade --channel ${channel} --ref <verified tag> --no-install`;
+}
