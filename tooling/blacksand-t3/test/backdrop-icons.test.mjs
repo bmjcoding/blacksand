@@ -1,13 +1,15 @@
 // node --test test/: scripts/backdrop-icons.mjs renders only from an unmodified checkout at the
 // pin. Every case here fails before Chrome starts, so it writes nothing and needs no browser
 // (backdrop-icons.deep.test.mjs renders).
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { checkoutProblem } from "../scripts/backdrop-icons.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/backdrop-icons.mjs", import.meta.url));
 const INPUTS = ["assets/prod/black-macos-1024.png", "assets/prod/black-universal-1024.png", "assets/prod/t3-black-web-apple-touch-180.png"];
@@ -47,51 +49,75 @@ const refuses = ({ status, stderr, written }, reason) => {
   assert.match(stderr, /nothing written/);
 };
 
+let fixture;
+before(() => {
+  fixture = fixtureCheckout();
+});
+after(() => {
+  fs.rmSync(fixture.dir, { recursive: true, force: true });
+});
+
 test("a changed tracked input is refused, before anything is written", () => {
-  const { dir, commit } = fixtureCheckout();
-  fs.appendFileSync(path.join(dir, INPUTS[0]), "x");
-  refuses(render(dir, commit), /isn't unmodified \(1 change, first: {2}M assets\/prod\/black-macos-1024\.png\)/);
-  fs.rmSync(dir, { recursive: true, force: true });
+  const { dir, commit, git } = fixture;
+  const target = path.join(dir, INPUTS[0]);
+  const original = fs.readFileSync(target);
+  try {
+    fs.appendFileSync(target, "x");
+    assert.match(checkoutProblem(dir, commit) ?? "", /isn't unmodified \(1 change, first: {2}M assets\/prod\/black-macos-1024\.png\)/);
+  } finally {
+    fs.writeFileSync(target, original);
+    git("checkout", "--", INPUTS[0]);
+  }
 });
 
 test("staged changes and untracked files are refused; untracked node_modules is not a change", () => {
-  const { dir, commit, git } = fixtureCheckout();
-  fs.writeFileSync(path.join(dir, "extra.txt"), "x");
-  refuses(render(dir, commit), /\?\? extra\.txt/);
-  git("add", "extra.txt");
-  refuses(render(dir, commit), /A {2}extra\.txt/);
-  git("rm", "-q", "--cached", "extra.txt");
-  fs.rmSync(path.join(dir, "extra.txt"));
-  // an untracked folder holding node_modules could hold anything else too
-  fs.mkdirSync(path.join(dir, "vendor/node_modules/pkg"), { recursive: true });
-  fs.writeFileSync(path.join(dir, "vendor/node_modules/pkg/index.js"), "");
-  refuses(render(dir, commit), /\?\? vendor\//);
-  fs.rmSync(path.join(dir, "vendor"), { recursive: true });
-  // only untracked installed dependencies, as in a checkout pnpm installed: the guard passes,
-  // and the run stops at the missing browser
-  for (const where of ["node_modules/pkg", "assets/node_modules/pkg"]) {
-    fs.mkdirSync(path.join(dir, where), { recursive: true });
-    fs.writeFileSync(path.join(dir, where, "index.js"), "");
+  const { dir, commit, git } = fixture;
+  try {
+    fs.writeFileSync(path.join(dir, "extra.txt"), "x");
+    assert.match(checkoutProblem(dir, commit) ?? "", /\?\? extra\.txt/);
+    git("add", "extra.txt");
+    assert.match(checkoutProblem(dir, commit) ?? "", /A {2}extra\.txt/);
+    git("rm", "-q", "--cached", "extra.txt");
+    fs.rmSync(path.join(dir, "extra.txt"));
+    // an untracked folder holding node_modules could hold anything else too
+    fs.mkdirSync(path.join(dir, "vendor/node_modules/pkg"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "vendor/node_modules/pkg/index.js"), "");
+    assert.match(checkoutProblem(dir, commit) ?? "", /\?\? vendor\//);
+    fs.rmSync(path.join(dir, "vendor"), { recursive: true });
+    // only untracked installed dependencies, as in a checkout pnpm installed: the guard passes,
+    // and the run stops at the missing browser
+    for (const where of ["node_modules/pkg", "assets/node_modules/pkg"]) {
+      fs.mkdirSync(path.join(dir, where), { recursive: true });
+      fs.writeFileSync(path.join(dir, where, "index.js"), "");
+    }
+    assert.equal(checkoutProblem(dir, commit), null);
+    const passed = render(dir, commit);
+    assert.doesNotMatch(passed.stderr, /nothing written/, "the guard let it through");
+    assert.deepEqual(passed.written, []);
+  } finally {
+    git("rm", "-q", "--cached", "--ignore-unmatch", "extra.txt");
+    fs.rmSync(path.join(dir, "extra.txt"), { force: true });
+    fs.rmSync(path.join(dir, "vendor"), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "node_modules"), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "assets/node_modules"), { recursive: true, force: true });
   }
-  const passed = render(dir, commit);
-  assert.doesNotMatch(passed.stderr, /nothing written/, "the guard let it through");
-  assert.deepEqual(passed.written, []);
-  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("another commit, no commit to check against, or no checkout at all is refused", () => {
-  const { dir, commit } = fixtureCheckout();
-  refuses(render(dir, "0".repeat(40)), new RegExp(`is at ${commit}, not 0{40}`));
-  refuses(render(dir, "not-a-commit"), /no commit to check the checkout against/);
+  const { dir, commit } = fixture;
+  assert.match(checkoutProblem(dir, "0".repeat(40)) ?? "", new RegExp(`is at ${commit}, not 0{40}`));
+  assert.match(checkoutProblem(dir, "not-a-commit") ?? "", /no commit to check the checkout against/);
   const plain = fs.mkdtempSync(path.join(os.tmpdir(), "t3b-backdrop-plain-"));
-  refuses(render(plain, commit), /isn't a git checkout/);
-  for (const d of [dir, plain]) fs.rmSync(d, { recursive: true, force: true });
+  try {
+    assert.match(checkoutProblem(plain, commit) ?? "", /isn't a git checkout/);
+  } finally {
+    fs.rmSync(plain, { recursive: true, force: true });
+  }
 });
 
 test("without a commit argument it checks against pin.json's nightly commit", () => {
   const nightly = JSON.parse(fs.readFileSync(new URL("../pin.json", import.meta.url), "utf8")).channels.nightly;
   const pin = nightly.sha ?? nightly.floor.sha;
-  const { dir, commit } = fixtureCheckout();
+  const { dir, commit } = fixture;
   refuses(render(dir), new RegExp(`is at ${commit}, not ${pin}`));
-  fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -14,7 +14,7 @@ import type { FsOps } from "../src/atomic.ts";
 import type { GatewayConfig } from "../src/config.ts";
 import type { Ed25519Authority, RunGrants } from "../src/ed25519-jwt.ts";
 import { startGateway, type GatewayServer } from "../src/server.ts";
-import { IMAGE, LOAD, runFor, signer, stateDir, testPolicy, unflushedFs, type RawPolicy } from "./fixture.ts";
+import { IMAGE, LOAD, runFor, signer, stateDir, testPolicy, noAclSystem, unflushedFs, type RawPolicy } from "./fixture.ts";
 
 const tls = (name: string): Buffer => fs.readFileSync(fileURLToPath(new URL(`./tls/${name}`, import.meta.url)));
 export const TEST_CA = tls("ca.pem");
@@ -184,7 +184,7 @@ async function build(v: Vendor, o: StackOptions): Promise<Stack> {
   };
   const loopback = { internalCidrs: [], protectedCidrs: [], allowLoopback: true as const };
   const gateway = await startGateway({
-    config, policy, policySha256: "f".repeat(64), ...(o.now ? { now: o.now } : {}), resolve: async () => ["127.0.0.1"], fs: o.fs ?? unflushedFs,
+    config, policy, policySha256: "f".repeat(64), ...(o.now ? { now: o.now } : {}), resolve: async () => ["127.0.0.1"], fs: o.fs ?? unflushedFs, system: noAclSystem,
     rules: { public: { private: false, ...loopback }, internal: { private: true, ...loopback } }, upstreamCa: TEST_CA,
   });
   const json = async (port: number | string, bearer: string, method: string, path: string, body?: unknown) => {

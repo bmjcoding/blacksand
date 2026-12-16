@@ -4,6 +4,7 @@
 // counters stay zero; requests plus tunnels pass the per-run connection cap; low space goes unreported.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -13,6 +14,7 @@ import { SHARED_LEAF, testRoot } from "./test-root.ts";
 import { afterEach, test } from "node:test";
 
 import { protectedAddresses } from "../src/connect.ts";
+import { realSystem } from "../src/listen.ts";
 import { RecordsUnavailable } from "../src/records.ts";
 import { openState } from "../src/state.ts";
 import { ERASURE, OPENAI_CLIENT, OPENAI_ISSUER, codexAuthJson } from "./stub-vendor.ts";
@@ -279,12 +281,13 @@ test("owner check: total bound on the body, observations reserved with the accep
       const json = JSON.stringify({ rate_limit: { primary_window: { used_percent: 1, limit_window_seconds: 60, reset_after_seconds: 5 }, secondary_window: { used_percent: 2, limit_window_seconds: 600, reset_after_seconds: 50 } } });
       if (!slow) return void res.writeHead(200, { "content-type": "application/json" }).end(json);
       res.writeHead(200, { "content-type": "application/json" });
-      const t = setInterval(() => res.write(" "), 30);
-      setTimeout(() => (clearInterval(t), res.end(json)), 600);
+      const t = setInterval(() => res.write(" "), 25);
+      const done = setTimeout(() => (clearInterval(t), res.end(json)), 400);
+      res.once("close", () => (clearInterval(t), clearTimeout(done)));
     },
     mutate: (p, port) => {
       codexOwner(p, port);
-      Object.assign(p.capacity, { totalMs: 250, headersMs: 200, idleMs: 1000 });
+      Object.assign(p.capacity, { totalMs: 200, headersMs: 200, idleMs: 1000 });
     },
     logins: 1,
   });
@@ -403,5 +406,33 @@ test("RUN-F1 gateway: two starts at the same moment leave exactly one running, o
     assert.equal((await again.call("cli-gw", "GET", "/healthz")).status, 200, "the chain verifies on the next start");
   } finally {
     await again.close();
+  }
+});
+
+test("startGateway passes StartOptions.system to bindHeld and refuses a real macOS ACL on a leaf directory", { skip: process.platform !== "darwin" && "macOS ACLs" }, async () => {
+  const first = await startPaths();
+  const { dir, stateDir, signers } = first;
+  await first.close();
+  const adminLeaf = path.join(dir, "admin");
+  const add = spawnSync("/bin/chmod", ["+a", "everyone allow read", adminLeaf], { encoding: "utf8" });
+  assert.equal(add.status, 0, add.stderr);
+  let unexpected: Paths | null = null;
+  try {
+    await assert.rejects(
+      async () => {
+        unexpected = await startPaths({ dir, stateDir, signers, system: realSystem });
+      },
+      isBindUnsafe,
+      "realSystem refuses a leaf directory with an ACL",
+    );
+  } finally {
+    await (unexpected as Paths | null)?.close();
+    spawnSync("/bin/chmod", ["-N", adminLeaf]);
+  }
+  const clean = await startPaths({ dir, stateDir, signers, system: realSystem });
+  try {
+    assert.equal((await clean.call("cli-gw", "GET", "/healthz")).status, 200, "clean leaf passes realSystem");
+  } finally {
+    await clean.close();
   }
 });

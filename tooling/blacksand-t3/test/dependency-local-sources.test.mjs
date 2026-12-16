@@ -25,7 +25,7 @@ after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 const INTEGRITY = "sha512-chlxkgJp4PZIiff6kUe/MWLp5+soELWNYA2IsOTus1YwKj8d9JZS6QsU7Ryqwhb1f4i0nQ5SsoUj6d5kGgq0KQ==";
 const OLD = { versions: { "1.0.0": { dist: { integrity: INTEGRITY } } }, time: { "1.0.0": "2015-01-01T00:00:00.000Z" } };
-globalThis.fetch = async (url) => (String(url) === "https://registry.npmjs.org/is-number" ? Response.json(OLD) : new Response("not found", { status: 404 }));
+const mockRegistryFetch = async (url) => (String(url) === "https://registry.npmjs.org/is-number" ? Response.json(OLD) : new Response("not found", { status: 404 }));
 
 /**
  * A pnpm 12 lockfile: the root depends on is-number and `deps` ([name, version]
@@ -118,7 +118,12 @@ test("what the lockfile installs from the checkout: workspace projects, links, f
   }
 });
 
-test("a link or file: name outside the tree, or in node_modules, fails in the lockfile itself, for both dependency gates", async () => {
+test("a link or file: name outside the tree, or in node_modules, fails in the lockfile itself, for both dependency gates", async (t) => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = mockRegistryFetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
   const base = lock();
   assert.equal(inTree("packages/lib"), true);
   for (const where of ["node_modules/unchecked", "packages/lib/node_modules/x", "../outside", "/tmp/x"]) assert.equal(inTree(where), false, where);

@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { realFs, type FsOps } from "../src/atomic.ts";
+import { realSystem, type BindSystem } from "../src/listen.ts";
 import { createEd25519Authority, newRunId, newRunKey, runKeySha256, type Ed25519Authority, type RunGrants } from "../src/ed25519-jwt.ts";
 import type { Journal } from "../src/journal.ts";
 import { validatePolicy, type GatewayPolicy, type LoadContext } from "../src/policy.ts";
@@ -28,6 +29,12 @@ export const LOAD: LoadContext = { imageDigest: IMAGE, hookTokenEnv: new Set(["B
  * load.deep.test.ts syncs to the disk under load.
  */
 export const unflushedFs: FsOps = { ...realFs, fsync: (fd) => void fs.fstatSync(fd) };
+
+/**
+ * realSystem with an ACL check that skips spawning `/bin/ls -lde` on every socket bind in tests. Real ACL detection
+ * (including a real macOS ACL via `/bin/chmod +a`) stays covered in listen.test.ts and in the spawned role-process tests.
+ */
+export const noAclSystem: BindSystem = { ...realSystem, acl: () => false };
 
 export type RawPolicy = Record<string, any>;
 export const examplePolicy = (): RawPolicy => JSON.parse(fs.readFileSync(EXAMPLE_POLICY, "utf8"));

@@ -119,7 +119,7 @@ test("a reply that spells a login is never released, in the headers or across ch
       if (i === 1) return void res.writeHead(200, { "content-type": "application/json", "request-id": SETUP_A }).end("{}");
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`data: {"echo":"${SETUP_A.slice(0, half)}`);
-      setTimeout(() => res.end(`${SETUP_A.slice(half)}"}\n\n`), 20);
+      setTimeout(() => res.end(`${SETUP_A.slice(half)}"}\n\n`), 5);
       void q;
     },
     mutate: (p) => (p.providers.anthropic.routes.messages.return = [...p.providers.anthropic.routes.messages.return]),
@@ -219,8 +219,8 @@ test("streams: frames go out promptly; the terminal frame waits for the end line
       res.write(`event: message_start\ndata: {"type":"message_start","message":{"model":"demo-model","usage":{"input_tokens":1,"output_tokens":1}}}\n\n`);
       void started.then(() => {
         res.write(`event: message_stop\ndata: {"type":"message_stop"}\n\n`);
-        setTimeout(() => res.write(": keepalive\n\n"), 20);
-        setTimeout(() => res.end(), 60);
+        setTimeout(() => res.write(": keepalive\n\n"), 5);
+        setTimeout(() => res.end(), 15);
       });
     },
     logins: 1,
@@ -286,9 +286,12 @@ test("credit attempt: the credit route's own pass list; a changed generation kee
   // A held login's generation moves between its limit and the credit decision: B's limit stands.
   const u = await start({
     handler: (q, res, i) => {
-      if (i === 2) void u.admin("POST", "/admin/v1/providers/anthropic/credentials/ultra-a/suspend", {});
+      if (i === 2) {
+        void u.admin("POST", "/admin/v1/providers/anthropic/credentials/ultra-a/suspend", {}).then(() => planLimit(res, "five_hour", Date.now()));
+        return;
+      }
       if (q.path === "/v1/messages") return messagesStream(res);
-      setTimeout(() => planLimit(res, "five_hour", Date.now()), i === 2 ? 50 : 0);
+      planLimit(res, "five_hour", Date.now());
     },
     credit: { enabled: true },
   });
@@ -324,10 +327,11 @@ test("timeouts: a slow buffered body hits the total bound; a kill during it reco
     handler: (_q, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.write("{");
-      const t = setInterval(() => res.write(" "), 40);
-      setTimeout(() => (clearInterval(t), res.end("}")), 600);
+      const t = setInterval(() => res.write(" "), 25);
+      const done = setTimeout(() => (clearInterval(t), res.end("}")), 500);
+      res.once("close", () => (clearInterval(t), clearTimeout(done)));
     },
-    mutate: (p) => Object.assign(p.capacity, { totalMs: 300, headersMs: 200, idleMs: 1000 }),
+    mutate: (p) => Object.assign(p.capacity, { totalMs: 200, headersMs: 150, idleMs: 1000 }),
     logins: 1,
   });
   const run = await s.admit();
@@ -343,8 +347,8 @@ test("timeouts: a slow buffered body hits the total bound; a kill during it reco
   });
   const run2 = await v.admit();
   const open = v.messages(run2.runKey);
-  while (v.vendor.requests.length === 0) await new Promise((x) => setTimeout(x, 5));
-  await new Promise((x) => setTimeout(x, 30));
+  while (v.vendor.requests.length === 0) await new Promise((x) => setTimeout(x, 1));
+  await new Promise((x) => setTimeout(x, 10));
   await v.control("POST", `/control/v1/runs/${run2.runId}/kill`);
   await open;
   assert.equal(callEnds(v)[0]!.result, "killed");
@@ -360,9 +364,9 @@ test("terminal frames: multi-line stop held, nested type ignored, premature EOF 
     handler: (_q, res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`data: {"type":"message_start","message":{"model":"demo-model","usage":{"input_tokens":1,"output_tokens":1}}}\n\n`);
-      setTimeout(() => res.write('data: {"type":\ndata: "message_stop"}\n\n'), 30);
-      setTimeout(() => res.write(": ping\n\n"), 80);
-      setTimeout(() => res.end(), 170);
+      setTimeout(() => res.write('data: {"type":\ndata: "message_stop"}\n\n'), 5);
+      setTimeout(() => res.write(": ping\n\n"), 15);
+      setTimeout(() => res.end(), 35);
     },
     logins: 1,
   });
@@ -470,12 +474,13 @@ test("A3-R5 second-attempt matrix: every stop condition at either login, B's rep
     { name: "coded reply", answer: (res, id) => json(res, 200, id, "x", { "content-encoding": "gzip" }), status: 502, result: "error", replyId: false },
     { name: "unusable login", answer: "unusable", status: 0, result: null, replyId: false },
   ];
-  for (const c of cases) {
-    for (const position of [1, 2] as const) {
+  const pairs = cases.flatMap((c) => ([1, 2] as const).map((position) => ({ c, position })));
+  for (let i = 0; i < pairs.length; i += 4) {
+    await Promise.all(pairs.slice(i, i + 4).map(async ({ c, position }) => {
       const s = await start({
-        handler: (_q, res, i) => {
-          const id = i === 1 ? "req_A" : "req_B";
-          if (position === 2 && i === 1) return limitWith(res, "five_hour", id);
+        handler: (_q, res, idx) => {
+          const id = idx === 1 ? "req_A" : "req_B";
+          if (position === 2 && idx === 1) return limitWith(res, "five_hour", id);
           if (c.answer !== "unusable") c.answer(res, id);
         },
         ...(c.mutate ? { mutate: c.mutate } : {}),
@@ -490,13 +495,13 @@ test("A3-R5 second-attempt matrix: every stop condition at either login, B's rep
         assert.equal(s.vendor.requests.length, position - 1, `${at}: attempts`);
         assert.deepEqual(callEnds(s).map((e) => `${e.label}:${e.result}`), position === 1 ? [] : ["ultra-a:limit"], `${at}: ends`);
         if (position === 2) assert.equal(r.headers["request-id"], "req_A", `${at}: A's reply`);
-        continue;
+        return;
       }
       assert.equal(r.status, c.status, at);
       assert.equal(s.vendor.requests.length, position, `${at}: attempts`);
       assert.deepEqual(callEnds(s).map((e) => `${e.label}:${e.result}`), position === 1 ? [`ultra-a:${c.result}`] : ["ultra-a:limit", `ultra-b:${c.result}`], `${at}: ends`);
       if (c.replyId) assert.equal(r.headers["request-id"], position === 1 ? "req_A" : "req_B", `${at}: whose reply`);
-    }
+    }));
   }
 });
 
@@ -506,7 +511,7 @@ test("A3-R5 second-attempt matrix: every stop condition at either login, B's rep
 // `﻿data: {"type":"message_stop"}\n\n`, a comment at 50 ms, EOF at 170 ms. On first receipt of message_stop exactly one call
 // end exists, usage is ok, and the caller gets the vendor's bytes unchanged. Also with the BOM split across two chunks.
 test("A3-R1 an initial BOM: the stop is held until its end commits, usage ok, bytes unchanged, also split", async () => {
-  for (const split of [false, true]) {
+  await Promise.all([false, true].map(async (split) => {
     const sent: Buffer[] = [];
     const s = await start({
       handler: (_q, res) => {
@@ -515,10 +520,10 @@ test("A3-R1 an initial BOM: the stop is held until its end commits, usage ok, by
         const frame = Buffer.from('﻿data: {"type":"message_stop"}\n\n', "utf8");
         if (split) {
           write(frame.subarray(0, 1));
-          setTimeout(() => write(frame.subarray(1)), 10);
+          setTimeout(() => write(frame.subarray(1)), 5);
         } else write(frame);
-        setTimeout(() => write(Buffer.from(": comment\n\n")), 50);
-        setTimeout(() => res.end(), 170);
+        setTimeout(() => write(Buffer.from(": comment\n\n")), 15);
+        setTimeout(() => res.end(), 35);
       },
       logins: 1,
     });
@@ -530,7 +535,7 @@ test("A3-R1 an initial BOM: the stop is held until its end commits, usage ok, by
     assert.equal(endsAtStop, 1, `split ${split}: one call end at first receipt of message_stop`);
     assert.equal(callEnds(s)[0]!.result, "ok", `split ${split}: usage ok`);
     assert.equal(received, Buffer.concat(sent).toString("utf8"), `split ${split}: bytes unchanged`);
-  }
+  }));
 });
 
 // A3-R2 (Astra round 3, R2): a required end that cannot commit (the clock stepped back 60 s inside the vendor handler, after

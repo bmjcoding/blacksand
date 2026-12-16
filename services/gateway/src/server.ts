@@ -34,7 +34,7 @@ import { handleGit } from "./git.ts";
 import { gitCustody } from "./git-wiring.ts";
 import type { MintPost } from "./git-custody.ts";
 import { NativeRelay, toRefusal } from "./native.ts";
-import { bindHeld, type BindSpec, type Held } from "./listen.ts";
+import { bindHeld, type BindSpec, type BindSystem, type Held } from "./listen.ts";
 import { Issuers, snapshotOf, type IssuerPublisher, type IssuerSnapshot } from "./issuers.ts";
 import { Fatal } from "./lifecycle.ts";
 import type { Bind, GatewayPolicy, Plane, Principal, Route, Standing } from "./policy.ts";
@@ -66,6 +66,8 @@ export interface StartOptions {
   gitPost?: MintPost;
   /** Tests pass storage calls that skip the drive flush (test/fixture.ts unflushedFs); the service uses node:fs. */
   fs?: FsOps;
+  /** Tests pass a bind system that skips `/bin/ls` ACL checks (test/fixture.ts noAclSystem); the service uses realSystem. */
+  system?: BindSystem;
 }
 
 /**
@@ -209,7 +211,7 @@ function frontServers(policy: GatewayPolicy, config: GatewayConfig): Front {
 export async function startGateway(o: StartOptions): Promise<GatewayServer> {
   const front = frontServers(o.policy, o.config);
   // The gateway is its sockets' fenced sole binder: an owned stale socket is removed only after a refused connection.
-  const held = await bindHeld(front.specs, { soleBinder: true });
+  const held = await bindHeld(front.specs, { soleBinder: true, ...(o.system ? { system: o.system } : {}) });
   let gateway: GatewayServer;
   try {
     gateway = await serveGateway(o, front, held);

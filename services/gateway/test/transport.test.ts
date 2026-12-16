@@ -248,7 +248,7 @@ test("the resolver needs both families: answers or explicit no-data; NXDOMAIN, S
     return { rcode: 3, addresses: [] };
   });
   try {
-    const resolve = resolverFor([dns.address], { timeoutMs: 200 });
+    const resolve = resolverFor([dns.address], { timeoutMs: 80 });
     assert.deepEqual((await resolve("both.example")).sort(), ["192.0.2.7", "2001:db8::7"]);
     assert.deepEqual(await resolve("v4only.example"), ["192.0.2.7"], "AAAA no-data is an answer");
     await assert.rejects(resolve("servfail6.example"), ResolveFailed);

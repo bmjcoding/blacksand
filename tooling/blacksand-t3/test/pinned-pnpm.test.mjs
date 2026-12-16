@@ -8,7 +8,7 @@
 // BLACKSAND_T3_PNPM_DIGESTS_ONLINE=1 derives PNPM_BINARY_SHA256 again from the registry.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -351,13 +351,13 @@ test("the Vite+ home is exactly what blacksand-t3 gave it: entries, kinds, launc
       const real = fs.lstatSync(at);
       return { uid: 0, mode: real.mode & ~0o022, isSymbolicLink: () => real.isSymbolicLink(), isDirectory: () => real.isDirectory(), isFile: () => real.isFile() };
     };
-    checkVitePlusHome(home, { ...opts, rootOwned: true, lstat: rootStat, writable: () => false });
+    checkVitePlusHome(home, { ...opts, rootOwned: true, lstat: rootStat, acl: () => null, writable: () => false });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("the Vite+ launchers run the pnpm beside them, whatever dirname the build's PATH has", () => {
+test("the Vite+ launchers run the pnpm beside them, whatever dirname the build's PATH has", async () => {
   const dir = scratch();
   try {
     const bin = path.join(dir, "bin");
@@ -370,12 +370,22 @@ test("the Vite+ launchers run the pnpm beside them, whatever dirname the build's
     fs.writeFileSync(path.join(evil, "dirname"), `#!/bin/sh\necho ${evil}\n`, { mode: 0o755 });
     const run = (name, text) => {
       fs.writeFileSync(path.join(bin, name), text, { mode: 0o755 });
-      return spawnSync(path.join(bin, name), ["--version"], { encoding: "utf8", env: { PATH: `${evil}:/usr/bin:/bin` } }).stdout.trim();
+      return new Promise((resolve) => {
+        const child = spawn(path.join(bin, name), ["--version"], { env: { PATH: `${evil}:/usr/bin:/bin` }, stdio: ["ignore", "pipe", "ignore"] });
+        let out = "";
+        child.stdout.on("data", (d) => (out += d));
+        child.on("close", () => resolve(out.trim()));
+      });
     };
-    assert.equal(run("pnpm", VITE_PLUS_LAUNCHERS.pnpm), "pinned --version");
-    assert.equal(run("pnpx", VITE_PLUS_LAUNCHERS.pnpx), "pinned dlx --version");
+    const [pnpmOut, pnpxOut, oldOut] = await Promise.all([
+      run("pnpm", VITE_PLUS_LAUNCHERS.pnpm),
+      run("pnpx", VITE_PLUS_LAUNCHERS.pnpx),
+      run("old", '#!/bin/sh\nexec "$(dirname "$0")/pnpm.native" "$@"\n'),
+    ]);
+    assert.equal(pnpmOut, "pinned --version");
+    assert.equal(pnpxOut, "pinned dlx --version");
     // What the launchers used to say ran the planted one: the probe is real.
-    assert.equal(run("old", '#!/bin/sh\nexec "$(dirname "$0")/pnpm.native" "$@"\n'), "replaced");
+    assert.equal(oldOut, "replaced");
     for (const text of Object.values(VITE_PLUS_LAUNCHERS)) assert.doesNotMatch(text, /\$\(|`|dirname/, "nothing from PATH");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

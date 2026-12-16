@@ -57,7 +57,7 @@ const clock = () => {
   return c;
 };
 const fast = (raw: Record<string, any>): void => {
-  if (raw.standing) Object.assign(raw.standing, { heartbeatMs: 50, ackMs: 150, leaseMs: 400 });
+  if (raw.standing) Object.assign(raw.standing, { heartbeatMs: 25, ackMs: 75, leaseMs: 200 });
   raw.capacity.runs = 64;
 };
 

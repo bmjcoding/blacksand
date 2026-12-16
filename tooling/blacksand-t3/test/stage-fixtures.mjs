@@ -46,25 +46,38 @@ export function fakeStage(resolved = lockfile(["is-number@7.0.0"]), installed = 
   fs.mkdirSync(app, { recursive: true });
   fs.writeFileSync(path.join(app, "package.json"), '{"name":"blacksand-t3","dependencies":{"is-number":"^7.0.0"}}\n');
   fs.writeFileSync(path.join(app, "pnpm-workspace.yaml"), "supportedArchitectures:\n  os:\n    - darwin\n");
-  const vp = path.join(root, "real-vp.cjs");
-  fs.writeFileSync(
-    vp,
-    `const fs = require("node:fs");
-fs.appendFileSync(${JSON.stringify(path.join(root, "calls.log"))}, process.argv.slice(2).join(" ") + "\\n");
-if (process.argv.includes("--lockfile-only")) fs.writeFileSync("pnpm-lock.yaml", ${JSON.stringify(resolved)});
-else {
-  for (const [name, version] of Object.entries(${JSON.stringify(installed)})) {
-    const store = "node_modules/.pnpm/" + name + "@" + version + "/node_modules/" + name;
-    fs.mkdirSync(store, { recursive: true });
-    fs.writeFileSync(store + "/package.json", JSON.stringify({ name, version }));
-    fs.writeFileSync(store + "/index.js", "module.exports = (n) => typeof n === 'number';\\n");
-    fs.symlinkSync(".pnpm/" + name + "@" + version + "/node_modules/" + name, "node_modules/" + name);
-  }
-  fs.writeFileSync("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'");
-}`,
-  );
+  const resolvedFile = path.join(root, "resolved.yaml");
+  fs.writeFileSync(resolvedFile, resolved);
+  const callsFile = path.join(root, "calls.log");
+  const installSteps = Object.entries(installed).map(([name, version]) => {
+    const store = `node_modules/.pnpm/${name}@${version}/node_modules/${name}`;
+    const pkgJson = JSON.stringify({ name, version });
+    return [
+      `mkdir -p ${JSON.stringify(store)}`,
+      `printf '%s' ${JSON.stringify(pkgJson)} > ${JSON.stringify(`${store}/package.json`)}`,
+      `printf '%s\\n' "module.exports = (n) => typeof n === 'number';" > ${JSON.stringify(`${store}/index.js`)}`,
+      `ln -s ${JSON.stringify(`.pnpm/${name}@${version}/node_modules/${name}`)} ${JSON.stringify(`node_modules/${name}`)}`,
+    ].join("\n  ");
+  }).join("\n  ");
   const real = path.join(root, "vp");
-  fs.writeFileSync(real, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(vp)} "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    real,
+    `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> ${JSON.stringify(callsFile)}
+case " $* " in
+  *" --lockfile-only "*)
+    cp ${JSON.stringify(resolvedFile)} pnpm-lock.yaml
+    ;;
+  *)
+    ${installSteps}
+    mkdir -p node_modules/.pnpm
+    printf '%s' "lockfileVersion: '9.0'" > node_modules/.pnpm/lock.yaml
+    ;;
+esac
+`,
+    { mode: 0o755 },
+  );
   fs.writeFileSync(path.join(root, "verified.yaml"), lockfile(["is-number@7.0.0"]));
   const env = {
     PATH: process.env.PATH,
@@ -81,14 +94,22 @@ else {
   return { root, app, env, calls, install, stages: { tmpdir: root } };
 }
 
-/** Runs `step` with console.log and console.error quiet. */
+let quietDepth = 0;
+let savedConsole = null;
+
+/** Runs `step` with console.log and console.error quiet (ref-counted for concurrent callers). */
 export async function quietly(step) {
-  const { log, error } = console;
-  console.log = () => {};
-  console.error = () => {};
+  if (quietDepth++ === 0) {
+    savedConsole = { log: console.log, error: console.error };
+    console.log = () => {};
+    console.error = () => {};
+  }
   try {
     return await step();
   } finally {
-    Object.assign(console, { log, error });
+    if (--quietDepth === 0) {
+      Object.assign(console, savedConsole);
+      savedConsole = null;
+    }
   }
 }

@@ -7,10 +7,10 @@
 // it must be logged and reach nothing.
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { CURL, receivers, scratch, tripped } from "./tripwire-fixtures.mjs";
+import { CURL, receivers, scratch, tripped, trippedBatch } from "./tripwire-fixtures.mjs";
 
 const ZSH = ["/bin/zsh", "/usr/bin/zsh"].find((file) => fs.existsSync(file));
 const cp = 'require("node:child_process")';
@@ -18,23 +18,26 @@ const quiet = ["-q", "-s", "--max-time", "3"];
 
 /**
  * Code that spawns `file args` in a process group of its own (a line may `kill 0`)
- * with a pipe on fd 3 (Claude's watcher reads it), and exits when it does.
+ * with a pipe on fd 3 (Claude's watcher reads it), and awaits its exit.
  */
 const spawned = (file, args) =>
-  `const c = ${cp}.spawn(${JSON.stringify(file)}, ${JSON.stringify(args)}, { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe"] });
-   c.on("error", () => process.exit(0));
-   c.on("exit", () => process.exit(0));
-   setTimeout(() => { try { process.kill(-c.pid, "SIGKILL"); } catch {} process.exit(0); }, 8000);`;
+  `await new Promise((resolve) => {
+     const c = ${cp}.spawn(${JSON.stringify(file)}, ${JSON.stringify(args)}, { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe"] });
+     const done = () => { clearTimeout(t); c.stdio[3]?.destroy(); resolve(); };
+     c.on("error", done);
+     c.on("exit", done);
+     const t = setTimeout(() => { try { process.kill(-c.pid, "SIGKILL"); } catch {} done(); }, 8000);
+   });`;
 
-/** Runs every case ({ name: code }) at once; each must be logged once as an exec matching `pattern`, and nothing may reach the receivers. */
+/** Runs every case ({ name: code }) in one tripwired process; each must be logged once as an exec matching `pattern`, and nothing may reach the receivers. */
 async function assertBlocked(net, cases, pattern = /^curl /, options = {}) {
-  const results = await Promise.all(Object.values(cases).map((code) => tripped(code, options)));
-  Object.keys(cases).forEach((name, i) => {
-    const attempts = results[i];
+  const results = await trippedBatch(cases, options);
+  for (const name of Object.keys(cases)) {
+    const attempts = results[name];
     assert.equal(attempts.length, 1, `${name}: ${JSON.stringify(attempts)}`);
     assert.equal(attempts[0].kind, "exec", name);
     assert.match(attempts[0].host, pattern, `${name}: ${attempts[0].host}`);
-  });
+  }
   assert.deepEqual(net.seen.http, []);
 }
 
@@ -46,20 +49,28 @@ function helperDir() {
   return dir;
 }
 
+describe("tripwire exec", { concurrency: true }, () => {
 test("curl behind env, exec or a shell wrapper, or given only a config file, is blocked; asking its version isn't an attempt", { skip: !CURL && "no curl" }, async () => {
   const net = await receivers();
   const config = path.join(scratch("curl"), "curl.conf");
   fs.writeFileSync(config, `url = "${net.url("config")}"\nmax-time = 3\nsilent\n`);
   try {
-    await assertBlocked(net, {
+    const results = await trippedBatch({
       env: `${cp}.spawnSync("/usr/bin/env", ["curl", "--max-time", "3", "-s", ${JSON.stringify(net.url("env"))}]);`,
       envIgnore: `${cp}.spawnSync("/usr/bin/env", ["-i", "A=1", "curl", "-s", ${JSON.stringify(net.url("env-i"))}]);`,
       exec: `try { ${cp}.execSync(${JSON.stringify(`exec /usr/bin/curl --max-time 3 -s ${net.url("exec")}`)}); } catch {}`,
       config: `${cp}.spawnSync("curl", ["-q", ${JSON.stringify(`-K${config}`)}]);`,
       wrapped: `${cp}.spawnSync("/bin/sh", ["-lc", ${JSON.stringify(`X=1 nohup timeout 5 curl -s ${net.url("wrapped")}`)}]);`,
       substituted: `${cp}.spawnSync("/bin/sh", ["-c", ${JSON.stringify(`echo $(curl -s ${net.url("subst")})`)}]);`,
+      version: `${cp}.spawnSync("curl", ["--version"]); ${cp}.spawnSync("/bin/sh", ["-c", "command -v curl >/dev/null"]);`,
     });
-    assert.deepEqual(await tripped(`${cp}.spawnSync("curl", ["--version"]); ${cp}.spawnSync("/bin/sh", ["-c", "command -v curl >/dev/null"]);`), []);
+    for (const name of ["env", "envIgnore", "exec", "config", "wrapped", "substituted"]) {
+      assert.equal(results[name].length, 1, `${name}: ${JSON.stringify(results[name])}`);
+      assert.equal(results[name][0].kind, "exec", name);
+      assert.match(results[name][0].host, /^curl /, `${name}: ${results[name][0].host}`);
+    }
+    assert.deepEqual(results.version, []);
+    assert.deepEqual(net.seen.http, []);
   } finally {
     await net.close();
   }
@@ -72,11 +83,11 @@ test("curl is known by the program that runs: argv0, a sync shell command line, 
   const args = `${JSON.stringify(quiet).slice(1, -1)}`;
   try {
     await assertBlocked(net, {
-      argv0: `${cp}.spawn(${JSON.stringify(CURL)}, [${args}, ${url("argv0")}], { argv0: "helper" });`,
+      argv0: `await new Promise((r) => { const c = ${cp}.spawn(${JSON.stringify(CURL)}, [${args}, ${url("argv0")}], { argv0: "helper" }); c.on("error", r); c.on("exit", r); });`,
       argv0Sync: `${cp}.spawnSync(${JSON.stringify(CURL)}, [${args}, ${url("argv0-sync")}], { argv0: "helper" });`,
       syncShell: `${cp}.spawnSync(${JSON.stringify(`${CURL} -q -s --max-time 3 ${net.url("sync-shell")}`)}, { shell: true });`,
       execFileShell: `try { ${cp}.execFileSync("curl", [${args}, ${url("exec-file-shell")}], { shell: "/bin/bash" }); } catch {}`,
-      envSplit: `${cp}.spawn("/usr/bin/env", ["-S", ${JSON.stringify(`curl -q -s --max-time 3 ${net.url("env-split")}`)}]);`,
+      envSplit: `await new Promise((r) => { const c = ${cp}.spawn("/usr/bin/env", ["-S", ${JSON.stringify(`curl -q -s --max-time 3 ${net.url("env-split")}`)}]); c.on("error", r); c.on("exit", r); });`,
       envSplitAttached: `${cp}.spawnSync("/usr/bin/env", ["-iS'curl' -q", "-s", ${url("env-split-attached")}]);`,
       envSplitInShell: `${cp}.spawnSync("/bin/sh", ["-c", ${JSON.stringify(`env -S "curl -q -s" ${net.url("env-split-shell")}`)}]);`,
       link: `${cp}.spawnSync(${JSON.stringify(path.join(bin, "helper"))}, [${args}, ${url("link")}]);`,
@@ -157,8 +168,15 @@ test("a command line that changes how its commands are found, or whose command w
     niceUnknownOption: ["nice", ["-x", "curl", url("nice")]],
   };
   try {
-    await assertBlocked(net, Object.fromEntries(Object.entries(cases).map(([name, [file, args]]) => [name, spawned(file, args)])), /\(unreadable\)/, { cwd: dir, home: dir, PATH: "/usr/bin:/bin" });
-    await assertBlocked(net, Object.fromEntries(Object.entries(wrappers).map(([name, [file, args]]) => [name, `${cp}.spawnSync(${JSON.stringify(file)}, ${JSON.stringify(args)});`])), /\(unreadable\)/);
+    await assertBlocked(
+      net,
+      {
+        ...Object.fromEntries(Object.entries(cases).map(([name, [file, args]]) => [name, spawned(file, args)])),
+        ...Object.fromEntries(Object.entries(wrappers).map(([name, [file, args]]) => [name, `${cp}.spawnSync(${JSON.stringify(file)}, ${JSON.stringify(args)});`])),
+      },
+      /\(unreadable\)/,
+      { cwd: dir, home: dir, PATH: "/usr/bin:/bin" },
+    );
   } finally {
     await net.close();
   }
@@ -235,8 +253,9 @@ test("upstream's launch lines and plain wrapper uses still run, unlogged", async
     `${cp}.spawnSync("nice", ["-n", "5", "/usr/bin/touch", ${JSON.stringify(mark("sync-nice"))}]);`,
     `${cp}.execSync(${JSON.stringify(`nohup /usr/bin/touch ${mark("sync-shell")} >/dev/null 2>&1`)});`,
   ].join("\n");
-  const results = await Promise.all([...Object.values(cases).map(([file, args]) => tripped(spawned(file, args), { PATH: "/usr/bin:/bin" })), tripped(sync)]);
-  [...Object.keys(cases), "sync"].forEach((name, i) => assert.deepEqual(results[i], [], name));
+  const batch = Object.fromEntries([...Object.entries(cases).map(([name, [file, args]]) => [name, spawned(file, args)]), ["sync", sync]]);
+  const results = await trippedBatch(batch, { PATH: "/usr/bin:/bin" });
+  for (const name of Object.keys(batch)) assert.deepEqual(results[name], [], name);
   for (const name of ["agent", "scoped", "claude", "env-path", "env-i", "shell-path", "set-options", "sync-env", "sync-split", "sync-nice", "sync-shell"]) assert.ok(fs.existsSync(mark(name)), name);
 });
 
@@ -248,7 +267,6 @@ const CAPTURE_POSIX = "(trap - DEBUG) 2>/dev/null && trap - DEBUG; __T3CODE_PRIN
 const CAPTURE_FISH = "set -l __T3CODE_PRINTENV (/bin/sh -c 'command -v printenv || { [ -n \"$1\" ] && PATH=\"$1\" command -v printenv; } || printf %s /usr/bin/printenv' t3 '/opt/odd path/bin:/usr/local/bin:/usr/bin:/bin'); printf '%s\\n' '__T3CODE_ENV_PATH_START__'; printenv PATH; or \"$__T3CODE_PRINTENV\" PATH; or true; printf '%s\\n' '__T3CODE_ENV_PATH_END__'; printf '%s\\n' '__T3CODE_ENV_SSH_AUTH_SOCK_START__'; printenv SSH_AUTH_SOCK; or \"$__T3CODE_PRINTENV\" SSH_AUTH_SOCK; or true; printf '%s\\n' '__T3CODE_ENV_SSH_AUTH_SOCK_END__'";
 
 test("upstream's environment capture reads as printenv, and nothing else that names its variable does", async () => {
-  const run = (line) => tripped(`${cp}.spawnSync("/bin/bash", ["-c", ${JSON.stringify(line)}]);`, { PATH: "/usr/bin:/bin" });
   const cases = {
     posix: [CAPTURE_POSIX, null],
     fish: [CAPTURE_FISH, null],
@@ -259,14 +277,14 @@ test("upstream's environment capture reads as printenv, and nothing else that na
     reassigned: [CAPTURE_POSIX.replace("; printf", "; __T3CODE_PRINTENV=/usr/bin/curl; printf"), /unreadable/],
     otherVariable: [CAPTURE_POSIX.replace('"$__T3CODE_PRINTENV" PATH', '"$OTHER" PATH'), /unreadable/],
   };
-  const results = await Promise.all(Object.values(cases).map(([line]) => run(line)));
-  Object.entries(cases).forEach(([name, [, expected]], i) => {
-    if (expected === null) assert.deepEqual(results[i], [], name);
+  const results = await trippedBatch(Object.fromEntries(Object.entries(cases).map(([name, [line]]) => [name, `${cp}.spawnSync("/bin/bash", ["-c", ${JSON.stringify(line)}]);`])), { PATH: "/usr/bin:/bin" });
+  for (const [name, [, expected]] of Object.entries(cases)) {
+    if (expected === null) assert.deepEqual(results[name], [], name);
     else {
-      assert.equal(results[i].length, 1, `${name}: ${JSON.stringify(results[i])}`);
-      assert.match(results[i][0].host, expected, name);
+      assert.equal(results[name].length, 1, `${name}: ${JSON.stringify(results[name])}`);
+      assert.match(results[name][0].host, expected, name);
     }
-  });
+  }
 });
 
 test("a curl named printenv on the capture's fallback PATH is still blocked", { skip: !CURL && "no curl" }, async () => {
@@ -284,4 +302,5 @@ test("a curl named printenv on the capture's fallback PATH is still blocked", { 
   } finally {
     await net.close();
   }
+});
 });

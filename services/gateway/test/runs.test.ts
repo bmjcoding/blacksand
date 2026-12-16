@@ -13,7 +13,7 @@ import { RecordsUnavailable } from "../src/records.ts";
 import { AtomicError } from "../src/atomic.ts";
 import { resolveRestore } from "../src/runs.ts";
 import { openState } from "../src/state.ts";
-import { GRANTS, IMAGE, POLICY_SHA, openRegistry, runFor, signer, stateDir, testPolicy } from "./fixture.ts";
+import { GRANTS, IMAGE, POLICY_SHA, openRegistry, runFor, signer, stateDir, testPolicy, unflushedFs } from "./fixture.ts";
 
 const T0 = 1_800_000_000;
 const refusal = (code: string) => (e: unknown) => e instanceof Refusal && e.code === code;
@@ -439,7 +439,7 @@ test("uncertain restore stays unpaired; resolve-restore pairs only the outstandi
   g.close();
   await assert.rejects(openRegistry(dir, policy, () => now), /resolve-restore/);
 
-  const state = openState(dir, { ...policy.records, now: () => now });
+  const state = openState(dir, { ...policy.records, now: () => now, fs: unflushedFs });
   const start = { kind: "start" as const, event: "offline", volume: state.volumeId, image: IMAGE, policy: POLICY_SHA, torn: state.records.torn ?? null };
   assert.throws(() => resolveRestore(state.records, state.journal, "lab", "lab-typo", start), /no unfinished restore/);
   assert.equal(resolveRestore(state.records, state.journal, "lab", r.sessionId, start), "restore", "the journal no longer holds the kill");

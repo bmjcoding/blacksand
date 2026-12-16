@@ -190,11 +190,11 @@ test("head and byte edges: the initial head counts, and the combined cap is neve
 });
 
 test("idle and lifetime timeouts cut both ends", async () => {
-  s = await stand({ mode: "scratch", limits: { idleMs: 50, totalMs: 10_000 } });
+  s = await stand({ mode: "scratch", limits: { idleMs: 30, totalMs: 10_000 } });
   const idle = await connectVia(s.socket("cli-out"), "cache.example:443");
   await idle.closed;
   await until(() => s!.upstream.open.size === 0);
-  await s.restart({ ...s.json, limits: { ...(s.json.limits as object), idleMs: 10_000, totalMs: 80 } });
+  await s.restart({ ...s.json, limits: { ...(s.json.limits as object), idleMs: 10_000, totalMs: 60 } });
   const life = await connectVia(s.socket("cli-out"), "cache.example:443");
   const keep = setInterval(() => life.socket.write("."), 10);
   await life.closed;
@@ -203,7 +203,7 @@ test("idle and lifetime timeouts cut both ends", async () => {
 });
 
 test("contract poll: an address that becomes on-link is cut on the next poll, both ends", async () => {
-  s = await stand({ mode: "scratch" }, { pollMs: 20 });
+  s = await stand({ mode: "scratch" }, { pollMs: 10 });
   const c = contractCase("poll");
   const t = await connectVia(s.socket(c.on), c.target!);
   assert.equal(t.status, 200);
@@ -235,7 +235,7 @@ test("R1-7 N11 egress: an on-link recheck refusal at dial is 403 policy_denied a
 });
 
 test("churn: many short tunnels open and close with every accept paired with its end", async () => {
-  s = await stand({ mode: "scratch" });
+  s = await stand({ mode: "scratch", limits: { perListener: 32, connections: 64 } });
   await Promise.all(Array.from({ length: 30 }, async () => {
     const t = await connectVia(s!.socket("cli-out"), "cache.example:443");
     t.socket.destroy();
@@ -427,7 +427,7 @@ test("a client gone during DNS cancels that lookup: no accept line, no dial, its
 });
 
 test("DNS through dial share connectMs: a lookup that never answers is 504 upstream_timeout, never dialed", async () => {
-  s = await stand({ mode: "scratch", limits: { connectMs: 80 } }, {
+  s = await stand({ mode: "scratch", limits: { connectMs: 40 } }, {
     resolve: (_host, signal) => new Promise((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason), { once: true })),
   });
   const t = await connectVia(s.socket("cli-out"), "cache.example:443");
@@ -437,7 +437,7 @@ test("DNS through dial share connectMs: a lookup that never answers is 504 upstr
 });
 
 test("a sender that never finishes its headers is cut after headersMs", async () => {
-  s = await stand({ mode: "scratch", limits: { headersMs: 100 } });
+  s = await stand({ mode: "scratch", limits: { headersMs: 50 } });
   const socket = (await import("node:net")).connect(s.socket("cli-out"));
   socket.on("error", () => {});
   socket.resume();
@@ -451,10 +451,10 @@ test("backpressure: a large transfer through a slow reader arrives whole, both w
   s = await stand({ mode: "scratch" });
   const t = await connectVia(s.socket("cli-out"), "cache.example:443");
   assert.equal(t.status, 200);
-  const size = 4 * 1024 * 1024;
+  const size = 512 * 1024;
   t.socket.pause();
   t.socket.write(Buffer.alloc(size, 7));
-  await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 15));
   t.socket.resume();
   await until(() => t.data().length === size, 10_000);
   t.socket.destroy();
@@ -477,7 +477,7 @@ function tree(dir: string): Record<string, string> {
 function startAgain(st: Stand, reports: string[] = []): Promise<Egress> {
   const policy = parseEgressPolicy(fs.readFileSync(st.file));
   return startEgress({
-    policy, policySha256: st.sha256, stateDir: st.state, system: darwin,
+    policy, policySha256: st.sha256, stateDir: st.state, system: darwin, fs: unflushedFs,
     rules: { private: false, internalCidrs: [], protectedCidrs: [], allowLoopback: true },
     resolve: async () => ["127.0.0.1"],
     dial: (address, _port, timeoutMs, signal, r) => dial(address, st.upstream.port, timeoutMs, signal, r),

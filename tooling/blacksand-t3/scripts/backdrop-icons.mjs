@@ -41,69 +41,71 @@ import { BACKDROP_FLAT, GLOW_SOURCE } from "../lib/icon-backdrop.mjs";
 import { findChrome, launchChrome, openOfflineTarget } from "../lib/looks.mjs";
 import { channelEntry, pinReleaseOf, readPin } from "../lib/pin.mjs";
 
-const [checkout, outDir, commit = pinReleaseOf(channelEntry(readPin(), "nightly"))?.sha] = process.argv.slice(2);
-if (!checkout || !outDir) {
-  console.error("usage: node scripts/backdrop-icons.mjs <upstream checkout> <out dir> [commit]");
-  process.exit(2);
-}
-const problem = checkoutProblem(checkout, commit);
-if (problem) {
-  console.error(`backdrop-icons: ${problem}; nothing written`);
-  process.exit(1);
-}
-const ICONS = [
-  { from: "assets/prod/black-macos-1024.png", to: "backdrop-macos-1024.png", inset: 100 / 1024 },
-  { from: "assets/prod/black-universal-1024.png", to: "backdrop-universal-1024.png", inset: 0 },
-  { from: "assets/prod/t3-black-web-apple-touch-180.png", to: "backdrop-180.png", inset: 0 },
-];
-const svgUrl = (svg) => `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
-const pngUrl = (file) => `data:image/png;base64,${fs.readFileSync(file).toString("base64")}`;
-
-const binary = process.env.CHROME ?? findChrome();
-if (!binary) throw new Error("no Chrome or Chromium found; set CHROME=<path>");
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), "t3b-backdrop-"));
-const chrome = await launchChrome(binary, profile);
-try {
-  const sessionId = await openOfflineTarget(chrome);
-  const evaluate = async (expression) => {
-    const { result, exceptionDetails } = await chrome.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
-    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    return result.value;
-  };
-  const save = (name, dataUrl) => {
-    fs.writeFileSync(path.join(outDir, name), Buffer.from(dataUrl.split(",")[1], "base64"));
-    console.log(name);
-  };
-
-  // 1. the glow layer
-  save("icon-glow.png", await evaluate(`(${rasterize})(${JSON.stringify(svgUrl(GLOW_SOURCE))})`));
-
-  // 2. the flat icons
-  const backdrop = BACKDROP_FLAT.map(svgUrl);
-  for (const icon of ICONS) {
-    const base = pngUrl(path.join(checkout, icon.from));
-    save(icon.to, await evaluate(`(${compose})(${JSON.stringify(base)}, ${JSON.stringify(backdrop)}, ${icon.inset})`));
+if (import.meta.main) {
+  const [checkout, outDir, commit = pinReleaseOf(channelEntry(readPin(), "nightly"))?.sha] = process.argv.slice(2);
+  if (!checkout || !outDir) {
+    console.error("usage: node scripts/backdrop-icons.mjs <upstream checkout> <out dir> [commit]");
+    process.exit(2);
   }
+  const problem = checkoutProblem(checkout, commit);
+  if (problem) {
+    console.error(`backdrop-icons: ${problem}; nothing written`);
+    process.exit(1);
+  }
+  const ICONS = [
+    { from: "assets/prod/black-macos-1024.png", to: "backdrop-macos-1024.png", inset: 100 / 1024 },
+    { from: "assets/prod/black-universal-1024.png", to: "backdrop-universal-1024.png", inset: 0 },
+    { from: "assets/prod/t3-black-web-apple-touch-180.png", to: "backdrop-180.png", inset: 0 },
+  ];
+  const svgUrl = (svg) => `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+  const pngUrl = (file) => `data:image/png;base64,${fs.readFileSync(file).toString("base64")}`;
 
-  // 3. favicons, from the full-bleed icon
-  const full = pngUrl(path.join(outDir, "backdrop-universal-1024.png"));
-  const sizes = [16, 24, 32, 48, 64, 128, 256];
-  const scaled = await evaluate(`(${downscale})(${JSON.stringify(full)}, ${JSON.stringify(sizes)})`);
-  const png = (size) => Buffer.from(scaled[size].split(",")[1], "base64");
-  save("backdrop-favicon-16.png", scaled[16]);
-  save("backdrop-favicon-32.png", scaled[32]);
-  fs.writeFileSync(path.join(outDir, "backdrop-favicon.ico"), ico(sizes.map((size) => [size, png(size)])));
-  console.log("backdrop-favicon.ico");
-} finally {
-  await chrome.close();
-  fs.rmSync(profile, { recursive: true, force: true });
+  const binary = process.env.CHROME ?? findChrome();
+  if (!binary) throw new Error("no Chrome or Chromium found; set CHROME=<path>");
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "t3b-backdrop-"));
+  const chrome = await launchChrome(binary, profile);
+  try {
+    const sessionId = await openOfflineTarget(chrome);
+    const evaluate = async (expression) => {
+      const { result, exceptionDetails } = await chrome.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
+      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      return result.value;
+    };
+    const save = (name, dataUrl) => {
+      fs.writeFileSync(path.join(outDir, name), Buffer.from(dataUrl.split(",")[1], "base64"));
+      console.log(name);
+    };
+
+    // 1. the glow layer
+    save("icon-glow.png", await evaluate(`(${rasterize})(${JSON.stringify(svgUrl(GLOW_SOURCE))})`));
+
+    // 2. the flat icons
+    const backdrop = BACKDROP_FLAT.map(svgUrl);
+    for (const icon of ICONS) {
+      const base = pngUrl(path.join(checkout, icon.from));
+      save(icon.to, await evaluate(`(${compose})(${JSON.stringify(base)}, ${JSON.stringify(backdrop)}, ${icon.inset})`));
+    }
+
+    // 3. favicons, from the full-bleed icon
+    const full = pngUrl(path.join(outDir, "backdrop-universal-1024.png"));
+    const sizes = [16, 24, 32, 48, 64, 128, 256];
+    const scaled = await evaluate(`(${downscale})(${JSON.stringify(full)}, ${JSON.stringify(sizes)})`);
+    const png = (size) => Buffer.from(scaled[size].split(",")[1], "base64");
+    save("backdrop-favicon-16.png", scaled[16]);
+    save("backdrop-favicon-32.png", scaled[32]);
+    fs.writeFileSync(path.join(outDir, "backdrop-favicon.ico"), ico(sizes.map((size) => [size, png(size)])));
+    console.log("backdrop-favicon.ico");
+  } finally {
+    await chrome.close();
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
 }
 
 /**
  * Why `dir` isn't upstream's checkout at `commit`, untouched, or null if it is. git runs with
  * the repo's own isolation (lib/git.mjs): no hooks, fsmonitor or global config.
  */
-function checkoutProblem(dir, commit) {
+export function checkoutProblem(dir, commit) {
   if (!/^[0-9a-f]{40}$/.test(commit ?? "")) return "no commit to check the checkout against (pin.json's nightly sha, or pass one)";
   const git = (...args) => spawnSync("git", [...gitConfigArgs("file"), "-C", dir, ...args], { env: gitEnv(process.env, "file"), encoding: "utf8", timeout: 60_000 });
   const head = git("rev-parse", "--verify", "HEAD^{commit}");

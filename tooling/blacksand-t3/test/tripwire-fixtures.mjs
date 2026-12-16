@@ -50,11 +50,85 @@ export async function tripped(code, { cli = false, cwd = scratch("run"), home = 
     stdio: "ignore",
   });
   const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
-  await new Promise((resolve) => child.on("close", resolve));
-  clearTimeout(timer);
+  try {
+    await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   const attempts = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
   fs.rmSync(logDir, { recursive: true, force: true });
   return attempts;
+}
+
+/**
+ * Runs a map of `{ name: asyncBodyCode }` sequentially in one node process under the tripwire,
+ * returning `{ name: attempts[] }` sliced from the shared log per case. Each case runs for real
+ * against the same preloaded tripwire without paying a Node startup per case.
+ */
+export async function trippedBatch(cases, { cli = false, cwd = scratch("run"), home = cwd, PATH = process.env.PATH } = {}) {
+  const entries = Object.entries(cases);
+  const logDir = scratch("log");
+  const log = path.join(logDir, "tripwire.jsonl");
+  const rangesFile = path.join(logDir, "ranges.json");
+  const runner = [
+    `const __fs = require("node:fs");`,
+    `const __log = ${JSON.stringify(log)};`,
+    `const __rangesFile = ${JSON.stringify(rangesFile)};`,
+    `const __count = () => (__fs.existsSync(__log) ? __fs.readFileSync(__log, "utf8").trim().split("\\n").filter(Boolean).length : 0);`,
+    `const __cases = [${entries.map(([name, code]) => `[${JSON.stringify(name)}, async () => {\n${code}\n}]`).join(",\n")}];`,
+    `(async () => {`,
+    `  const __ranges = [];`,
+    `  for (const [__name, __fn] of __cases) {`,
+    `    const __start = __count();`,
+    `    await __fn();`,
+    `    __ranges.push([__name, __start, __count()]);`,
+    `  }`,
+    `  __fs.writeFileSync(__rangesFile, JSON.stringify(__ranges));`,
+    `  process.exit(0);`,
+    `})().catch((e) => { console.error(e); process.exit(1); });`,
+  ].join("\n");
+  try {
+    const child = spawn(process.execPath, [...(cli ? ["--require", TRIPWIRE] : []), "-e", runner], {
+      cwd,
+      env: { PATH, HOME: home, ...(cli ? {} : { NODE_OPTIONS: `--require ${JSON.stringify(TRIPWIRE)}` }), BLACKSAND_T3_TRIPWIRE_LOG: log },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    let code;
+    try {
+      code = await new Promise((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    const attempts = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+    if (code !== 0 || !fs.existsSync(rangesFile)) throw new Error(`trippedBatch failed (exit ${code}): ${stderr}`);
+    const ranges = JSON.parse(fs.readFileSync(rangesFile, "utf8"));
+    if (!Array.isArray(ranges) || ranges.length !== entries.length) {
+      throw new Error(`trippedBatch range count mismatch: expected ${entries.length}, got ${ranges?.length}`);
+    }
+    let expectedStart = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const [name, start, end] = ranges[i];
+      if (name !== entries[i][0] || start !== expectedStart || end < start) {
+        throw new Error(`trippedBatch non-contiguous range for ${name}: expected start ${expectedStart}, got [${start}, ${end}]`);
+      }
+      expectedStart = end;
+    }
+    if (expectedStart !== attempts.length) {
+      throw new Error(`trippedBatch coverage mismatch: ranges ended at ${expectedStart}, log has ${attempts.length} entries`);
+    }
+    return Object.fromEntries(ranges.map(([name, start, end]) => [name, attempts.slice(start, end)]));
+  } finally {
+    fs.rmSync(logDir, { recursive: true, force: true });
+  }
 }
 
 /** A preload that asks the local DNS server for `name` as soon as it's loaded. */

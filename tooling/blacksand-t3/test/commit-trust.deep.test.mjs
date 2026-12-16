@@ -343,12 +343,12 @@ test("a shallow clone or missing object is refused with how to make a full clone
   assert.equal(verify(f, repo).result, "refused");
 });
 
-test("the registry's clock is its HTTPS Date header, whatever the status; missing Date rejects", async () => {
+test("the registry's clock is its HTTPS Date header, whatever the status; missing Date rejects", async (t) => {
   const at = Date.UTC(2026, 9, 31, 16, 58, 22);
   for (const status of [200, 404]) {
-    mockFetch({ "https://registry.npmjs.org/": () => new Response(null, { status, headers: { date: new Date(at).toUTCString() } }) });
+    mockFetch(t, { "https://registry.npmjs.org/": () => new Response(null, { status, headers: { date: new Date(at).toUTCString() } }) });
     assert.equal(await registryTime(), at, `status ${status}`);
   }
-  mockFetch({ "https://registry.npmjs.org/": () => new Response(null, { status: 200 }) });
+  mockFetch(t, { "https://registry.npmjs.org/": () => new Response(null, { status: 200 }) });
   await assert.rejects(registryTime(), /no Date header/);
 });

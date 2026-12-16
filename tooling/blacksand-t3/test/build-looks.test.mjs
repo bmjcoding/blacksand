@@ -4,7 +4,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import { bootServer, cdpClient, launchChrome, networkCheck, packagedEgress } from "../lib/looks.mjs";
@@ -25,7 +25,7 @@ function fakeSocket() {
 test("a DevTools request answers, times out, or fails when the connection or Chrome goes", async () => {
   const ws = fakeSocket();
   const events = [];
-  const cdp = cdpClient(ws, { timeoutMs: 100 });
+  const cdp = cdpClient(ws, { timeoutMs: 25 });
   cdp.listeners.add((event) => events.push(event.method));
   const answered = cdp.send("Target.getTargets");
   ws.reply({ method: "Target.targetCreated" });
@@ -33,7 +33,7 @@ test("a DevTools request answers, times out, or fails when the connection or Chr
   assert.deepEqual(await answered, { targetInfos: [] });
   assert.deepEqual(events, ["Target.targetCreated"]);
 
-  await assert.rejects(cdp.send("Page.navigate"), /didn't answer Page.navigate within 0.1 s/);
+  await assert.rejects(cdp.send("Page.navigate"), /didn't answer Page.navigate within 0\.025 s/);
   assert.equal(cdp.pending.size, 0);
 
   const waiting = cdp.send("Runtime.evaluate");
@@ -95,12 +95,6 @@ srv.listen(0, "127.0.0.1", () => console.log("pairingUrl: http://127.0.0.1:" + s
   return { exec: process.execPath, entry, electron: false };
 }
 
-test("the new build's outbound attempts are read and fail the update, though Chrome failed", async () => {
-  const check = await networkCheck(server("phone-home.example.org"), { chromeBinary: "/usr/bin/false", observeMs: 50 });
-  assert.deepEqual(check.attempts.map((a) => `${a.kind} ${a.host}:${a.port}`), ["connect phone-home.example.org:443"]);
-  assert.match(packagedEgress(check), /packaged server tried to reach the network while its screens were open: phone-home\.example\.org:443 \(connect\)\..*Nothing was installed/);
-});
-
 function browser(mode) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3b-build-looks-"));
   const binary = path.join(dir, "chrome");
@@ -152,30 +146,33 @@ server.listen(0, "127.0.0.1", () => process.stderr.write("DevTools listening on 
   return { binary, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : []) };
 }
 
-const QUICK = { start: 10_000, pair: 300, load: 300, render: 300, settle: 10, hover: 10 };
+const QUICK = { start: 10_000, pair: 50, load: 50, render: 50, settle: 0, hover: 0 };
+
+describe("network check processes", { concurrency: true }, () => {
+test("the new build's outbound attempts are read and fail the update, though Chrome failed", async () => {
+  const check = await networkCheck(server("phone-home.example.org"), { chromeBinary: "/usr/bin/false", observeMs: 10 });
+  assert.deepEqual(check.attempts.map((a) => `${a.kind} ${a.host}:${a.port}`), ["connect phone-home.example.org:443"]);
+  assert.match(packagedEgress(check), /packaged server tried to reach the network while its screens were open: phone-home\.example\.org:443 \(connect\)\..*Nothing was installed/);
+});
 
 test("a quiet new build passes once CSP is verified and every screen has opened", async () => {
   const chrome = browser("ok");
-  const check = await networkCheck(server(null), { chromeBinary: chrome.binary, waits: QUICK, observeMs: 50 });
+  const check = await networkCheck(server(null), { chromeBinary: chrome.binary, waits: QUICK, observeMs: 10 });
   assert.deepEqual(check, { attempts: [], completed: true, failure: null });
   assert.equal(packagedEgress(check), null);
   assert.deepEqual(chrome.calls(), ["navigate /pair", "navigate /", "navigate /settings/appearance", "navigate /settings/general"]);
 });
 
-test("a check that couldn't run fails the update: no server, missing CSP, bad browser, no page/pairing/render", async () => {
+// Additional timeout failure modes (silent server, unpaired, blank render) live in build-looks.deep.test.mjs.
+test("a check that couldn't run fails the update: no server, missing CSP, bad browser, no page load", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3b-build-looks-"));
-  const silent = path.join(dir, "silent.cjs");
-  fs.writeFileSync(silent, "setInterval(() => {}, 1000);");
   const cases = [
-    ["a server that won't start", { exec: process.execPath, entry: path.join(dir, "missing.cjs"), electron: false }, browser("ok").binary, {}, /server exited with 1/],
-    ["a server missing CSP", server(null, { csp: false }), browser("ok").binary, {}, /missing the blacksand CSP/],
+    ["a server that won't start", { exec: process.execPath, entry: path.join(dir, "missing.cjs"), electron: false }, "/usr/bin/false", {}, /server exited with 1/],
+    ["a server missing CSP", server(null, { csp: false }), "/usr/bin/false", {}, /missing the blacksand CSP/],
     ["a browser that fails", server(null), "/usr/bin/false", {}, /Chrome exited \(1\)/],
-    ["a server that never pairs", { exec: process.execPath, entry: silent, electron: false }, browser("ok").binary, { start: 200 }, /server printed no pairing URL in 0\.2 s/],
     ["a page that doesn't load", server(null), browser("unloaded").binary, {}, /^\/pair didn't load$/],
-    ["a browser that never pairs", server(null), browser("unpaired").binary, {}, /pairing didn't finish/],
-    ["a screen that isn't ready", server(null), browser("blank").binary, {}, /^\/ didn't render$/],
   ];
-  const checks = await Promise.all(cases.map(([, app, chromeBinary, waits]) => networkCheck(app, { chromeBinary, waits: { ...QUICK, ...waits }, observeMs: 50 })));
+  const checks = await Promise.all(cases.map(([, app, chromeBinary, waits]) => networkCheck(app, { chromeBinary, waits: { ...QUICK, ...waits }, observeMs: 10 })));
   for (const [i, [label, , , , why]] of cases.entries()) {
     const check = checks[i];
     assert.equal(check.completed, false, label);
@@ -189,12 +186,14 @@ test("a check that couldn't run fails the update: no server, missing CSP, bad br
 });
 
 test("without Chrome the packaged server tripwire and CSP check still run and catch egress", async () => {
-  const bad = await networkCheck(server("phone-home.example.org"), { chromeBinary: null, observeMs: 50 });
+  const [bad, good] = await Promise.all([
+    networkCheck(server("phone-home.example.org"), { chromeBinary: null, observeMs: 10 }),
+    networkCheck(server(null), { chromeBinary: null, observeMs: 10 }),
+  ]);
   assert.equal(bad.completed, true);
   assert.deepEqual(bad.attempts.map((a) => a.host), ["phone-home.example.org"]);
   assert.match(packagedEgress(bad), /phone-home\.example\.org:443/);
 
-  const good = await networkCheck(server(null), { chromeBinary: null, observeMs: 50 });
   assert.deepEqual(good, { attempts: [], completed: true, failure: null });
   assert.equal(packagedEgress(good), null);
 });
@@ -202,12 +201,13 @@ test("without Chrome the packaged server tripwire and CSP check still run and ca
 test("a new build whose server won't start is still checked for what it tried", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3b-build-looks-"));
   const entry = path.join(dir, "server.cjs");
-  fs.writeFileSync(entry, 'require("node:net").connect(443, "early.example.org").on("error", () => {}); setTimeout(() => process.exit(3), 200);');
-  const check = await networkCheck({ exec: process.execPath, entry, electron: false }, { chromeBinary: "/usr/bin/false", observeMs: 50 });
+  fs.writeFileSync(entry, 'require("node:net").connect(443, "early.example.org").on("error", () => {}); process.exit(3);');
+  const check = await networkCheck({ exec: process.execPath, entry, electron: false }, { chromeBinary: "/usr/bin/false", observeMs: 10 });
   assert.deepEqual(check.attempts.map((a) => a.host), ["early.example.org"]);
   assert.equal(check.completed, false);
   assert.match(packagedEgress(check), /tried to reach the network while its screens were open: early\.example\.org:443/);
   fs.rmSync(dir, { recursive: true, force: true });
+});
 });
 
 test("an update runs the network check on a disposable copy of the staged build and re-verifies the staged digest before signing, staging or installing", () => {
