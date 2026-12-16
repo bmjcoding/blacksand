@@ -46,6 +46,12 @@ PNPM_CHECK="$SCRIPT_DIR/lib/pnpm-cli.mjs"
 # Output and the legacy install refusal (shared with the setup scripts).
 # shellcheck source=scripts/host-common.sh
 source "$SCRIPT_DIR/scripts/host-common.sh"
+# A step's temporary file or folder $1 goes however the run ends (a die, a command
+# failing under set -e), not only when the step removes it and then clears the trap
+# (`trap - EXIT`, on its own line: a failed removal stops the run and keeps the
+# trap). Steps run one at a time; install.sh sets no other EXIT trap.
+# shellcheck disable=SC2064 # $1 as it is now
+remove_on_exit() { trap "rm -rf $(printf %q "$1")" EXIT; }
 # Builds as root would run upstream's dependency and build scripts as root, and
 # leave root-owned files your own runs can't update.
 ((EUID != 0)) || die "run ./install.sh as yourself, not as root or with sudo; it asks for sudo when it needs it"
@@ -198,12 +204,14 @@ install_pnpm() {
   local prefix="$1" tmp bin
   say "Installing the pinned pnpm into $prefix"
   tmp="$(mktemp -d)"
+  remove_on_exit "$tmp"
   pnpm_fetch "$tmp" || die "couldn't get the pinned pnpm"
   mkdir -p "$prefix/lib/node_modules" "$prefix/bin"
   rm -rf "$prefix/lib/node_modules/pnpm"
   cp -R "$tmp/pnpm/lib/node_modules/pnpm" "$prefix/lib/node_modules/pnpm"
   for bin in pnpm pn pnpx pnx; do ln -sfn "../lib/node_modules/pnpm/$bin" "$prefix/bin/$bin"; done
   rm -rf "$tmp"
+  trap - EXIT
   pnpm_installed "$prefix" || die "the pnpm installed into $prefix isn't the pinned binary"
 }
 
@@ -383,9 +391,11 @@ install_build_pnpm() {
   stage="$("$root" mktemp -d "$BUILD_TOOLS.new.XXXXXX")"
   old="$BUILD_TOOLS.old.${stage##*.new.}"
   tmp="$(mktemp -d)"
+  remove_on_exit "$tmp"
   pnpm_fetch "$tmp" || { "$root" rm -rf "$stage"; die "couldn't get the pinned pnpm"; }
   "$root" cp -R "$tmp/pnpm" "$tmp/vite-plus" "$stage/"
   rm -rf "$tmp"
+  trap - EXIT
   "$root" chown -R "root:$group" "$stage"
   if [[ "$(uname -s)" == Darwin ]]; then "$root" chmod -R -N "$stage"; elif have setfacl; then "$root" setfacl -R -b "$stage"; fi
   "$root" find "$stage" -type d -exec chmod 755 {} +
@@ -424,11 +434,13 @@ install_rust() {
   esac
   say "Installing Rust $RUST_TOOLCHAIN (rustup $RUSTUP_VERSION, minimal profile)"
   tmp="$(mktemp -d)"
+  remove_on_exit "$tmp"
   fetch_pinned "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$triple/rustup-init" "$(rustup_sha256 "$triple")" "$tmp/rustup-init" 256
   # shellcheck disable=SC2016 # expanded by the inner sh
   "$@" /bin/sh -c 'set -e; f="$(mktemp)"; trap "rm -f \"$f\"" EXIT; cat >"$f"; chmod 700 "$f"
     "$f" -y --profile minimal --no-modify-path --default-toolchain "$1" >/dev/null' sh "$RUST_TOOLCHAIN" <"$tmp/rustup-init"
   rm -rf "$tmp"
+  trap - EXIT
 }
 
 # --- macOS ----------------------------------------------------------------------
@@ -515,12 +527,14 @@ install_node() {
   esac
   local file="node-$NODE_LINUX_VERSION-linux-$arch.tar.xz" tmp
   tmp="$(mktemp -d)"
+  remove_on_exit "$tmp"
   say "Installing $file into $NODE_HOME"
   curl -fsSL "https://nodejs.org/dist/$NODE_LINUX_VERSION/$file" -o "$tmp/$file"
   echo "$want  $tmp/$file" | sha256sum -c - >/dev/null || die "Node download failed its checksum"
   rm -rf "$NODE_HOME" && mkdir -p "$NODE_HOME"
   tar -xJf "$tmp/$file" -C "$NODE_HOME" --strip-components=1
   rm -rf "$tmp"
+  trap - EXIT
 }
 
 # Select a Node 26 on PATH, or install the pinned one and select that, even when
@@ -708,10 +722,12 @@ setup_builder() {
   # Only in that direction: the build account gets no sudo at all.
   local rule
   rule="$(mktemp)"
+  remove_on_exit "$rule"
   printf '%s ALL=(%s) NOPASSWD: ALL\n' "$(id -un)" "$BUILDER" >"$rule"
   sudo visudo -cf "$rule" >/dev/null || die "the sudo rule for $BUILDER didn't validate"
   sudo install -m 440 -o root -g "$(id -gn root)" "$rule" /etc/sudoers.d/blacksand
   rm -f "$rule"
+  trap - EXIT
   as_builder true 2>/dev/null ||
     die "sudo can't switch to $BUILDER; make sure /etc/sudoers includes /etc/sudoers.d"
 
@@ -719,7 +735,7 @@ setup_builder() {
   # macOS it shares Homebrew's Node and Rust, which mac_setup checked.
   if [[ "$(uname -s)" == Linux ]]; then
     if ! as_builder node -e "$NODE_CHECK" "$NODE_FLOOR" 2>/dev/null; then
-      as_builder bash -c "set -euo pipefail; $(declare -f say die install_node); NODE_LINUX_VERSION=$NODE_LINUX_VERSION NODE_LINUX_SHA256_X64=$NODE_LINUX_SHA256_X64 NODE_LINUX_SHA256_ARM64=$NODE_LINUX_SHA256_ARM64 NODE_HOME=$BUILDER_HOME/node install_node"
+      as_builder bash -c "set -euo pipefail; $(declare -f say die remove_on_exit install_node); NODE_LINUX_VERSION=$NODE_LINUX_VERSION NODE_LINUX_SHA256_X64=$NODE_LINUX_SHA256_X64 NODE_LINUX_SHA256_ARM64=$NODE_LINUX_SHA256_ARM64 NODE_HOME=$BUILDER_HOME/node install_node"
     fi
     [[ -x "$BUILDER_HOME/.cargo/bin/cargo" ]] || install_rust as_builder
   fi

@@ -160,7 +160,11 @@ test("an ACL on the leaf refuses (injected everywhere, real on Darwin)", async (
   await assert.rejects(bindAll(spec, { soleBinder: true, system: { ...realSystem, acl: (f) => f === dir } }), unsafe(/ACL/));
   if (process.platform === "darwin") {
     execFileSync("/bin/chmod", ["+a", "everyone deny delete", dir]);
-    await assert.rejects(bindAll(spec, { soleBinder: true, system: realSystem }), unsafe(/ACL/));
+    try {
+      await assert.rejects(bindAll(spec, { soleBinder: true, system: realSystem }), unsafe(/ACL/));
+    } finally {
+      execFileSync("/bin/chmod", ["-N", dir]); // the deny entry would keep the folder from being removed
+    }
   }
 });
 

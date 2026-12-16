@@ -17,7 +17,7 @@ import { parseEgressPolicy } from "../src/egress-policy.ts";
 import { dial } from "../src/transport.ts";
 import { contractCase, type ContractCase } from "./contract.ts";
 import { channel, connectVia, darwin, rawRequest, refusal, stand, TooFewGroups, until, VOLUME, type Stand, test } from "./egress-stand.ts";
-import { stateDir } from "./fixture.ts";
+import { stateDir, unflushedFs } from "./fixture.ts";
 import { startPaths } from "./paths.ts";
 
 let s: Stand | null = null;
@@ -308,7 +308,7 @@ test("contract closed-at-boot: production refuses every CONNECT until a snapshot
 // every CONNECT is still 503 records_unavailable.
 test("R1-5 A5 N9 egress never reports ready while its log sink has failed", async () => {
   let broken = false;
-  const fsOps = { ...realFs, fsync: (fd: number) => (broken ? (() => { throw new Error("EIO"); })() : realFs.fsync(fd)) };
+  const fsOps = { ...unflushedFs, fsync: (fd: number) => (broken ? (() => { throw new Error("EIO"); })() : unflushedFs.fsync(fd)) };
   s = await stand({ mode: "production" }, { fs: fsOps });
   const first = await publish(s, 1, []);
   assert.deepEqual(s.reports, ["suspend_unavailable", "ready"]);

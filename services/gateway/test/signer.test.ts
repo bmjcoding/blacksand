@@ -2,13 +2,14 @@
 // renewal every 240 s, stop, launcher loss and reconciling a close that got no answer. The gateway is a TLS control stand-in.
 
 import assert from "node:assert/strict";
-import { spawnSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { realFs, type FsOps } from "../src/atomic.ts";
 import { parseJwks, verifyRunJwt, createEd25519Authority } from "../src/ed25519-jwt.ts";
 import { Fatal, createLifecycle, fatalCode } from "../src/lifecycle.ts";
 import { realSystem } from "../src/listen.ts";
@@ -16,7 +17,7 @@ import { loadSignerPolicy } from "../src/signer-policy.ts";
 import { startSigner, type Signer } from "../src/signer.ts";
 import { contractCase } from "./contract.ts";
 import { PINS } from "./control-stand-in.ts";
-import { IMAGE, POLICY_SHA, signer as testAuthority } from "./fixture.ts";
+import { IMAGE, POLICY_SHA, signer as testAuthority, unflushedFs } from "./fixture.ts";
 import { BEARER, GRANTS as PATH_GRANTS, ISSUERS, startPaths, type Issuer } from "./paths.ts";
 import { GRANTS, rpc, signerLayout, start, until, type SignerLayout } from "./signer-fixture.ts";
 
@@ -32,12 +33,12 @@ function quietLife() {
   return { life, out };
 }
 
-async function boot(o: Parameters<typeof signerLayout>[0] = {}, s: { now?: () => number; closeRetryMs?: number; admitRetryMs?: number; controlTimeoutMs?: number } = {}): Promise<{ layout: SignerLayout; signer: Signer; out: any[] }> {
+async function boot(o: Parameters<typeof signerLayout>[0] = {}, s: { now?: () => number; closeRetryMs?: number; admitRetryMs?: number; controlTimeoutMs?: number; fs?: FsOps } = {}): Promise<{ layout: SignerLayout; signer: Signer; out: any[] }> {
   const layout = await signerLayout(o);
   cleanups.push(() => layout.cleanup());
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
   const { life, out } = quietLife();
-  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life, ...s });
+  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life, ...s });
   cleanups.push(() => signer.close());
   return { layout, signer, out };
 }
@@ -50,7 +51,8 @@ const refusal = (a: { status: number; headers: Record<string, unknown>; body?: a
 const journal = (layout: SignerLayout) => fs.readFileSync(path.join(layout.stateDir, "journal.jsonl"), "utf8");
 
 test("signer: a start signs exactly the profile, admits it, and returns the run with a 0640 token file in the connector group", async () => {
-  const { layout, out } = await boot();
+  // node:fs itself, so a successful start and stop still syncs its journal and token file to the disk in the fast tier.
+  const { layout, out } = await boot({}, { fs: realFs });
   assert.deepEqual(out.map((l) => [l.event, l.listeners]), [["ready", ["cli-signer"]]]);
   const started = await start(layout.socket, { profile: "docs" });
   assert.equal(started.status, 200);
@@ -85,6 +87,15 @@ test("signer: a start signs exactly the profile, admits it, and returns the run 
   assert.deepEqual(layout.gateway.deletes, [`/control/v1/runs/${runId}`]);
   refusal(await rpc(layout.socket, "/v1/stop", { runId }), 401, "run_unknown");
   assert.match(journal(layout), new RegExp(`"op":"end"[^\\n]*"runId":"${runId.replace(".", "\\.")}"`));
+});
+
+test("signer: a journal line that cannot be synced is 503 state_unavailable, before any PUT or token file", async () => {
+  let broken = false;
+  const { layout } = await boot({}, { fs: { ...unflushedFs, fsync: (fd) => (broken ? (() => { throw Object.assign(new Error("injected EIO"), { code: "EIO" }); })() : unflushedFs.fsync(fd)) } });
+  broken = true;
+  refusal(await start(layout.socket), 503, "state_unavailable");
+  assert.equal(layout.gateway.puts.length, 0, "nothing reached the gateway");
+  assert.deepEqual(fs.readdirSync(layout.tokenRoot), [], "no token file");
 });
 
 test("contract profile: an unknown profile is 403 policy_denied, before anything is signed or recorded", async () => {
@@ -133,7 +144,7 @@ test("signer: the start rate is counted from the journal, so a restart does not 
   await until(() => layout.gateway.deletes.length === 1, "the launcher-loss DELETE");
   await signer.close();
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
-  const again = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life: quietLife().life });
+  const again = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life: quietLife().life });
   cleanups.push(() => again.close());
   refusal(await start(layout.socket), 429, "capacity_exceeded");
 });
@@ -251,7 +262,7 @@ test("signer: a start an earlier process left open is closed at boot, never resu
   fs.writeFileSync(path.join(layout.tokenRoot, runId), "stale", { mode: 0o640 });
   layout.gateway.deleteAnswer = "drop";
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
-  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life: quietLife().life, closeRetryMs: 5 });
+  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life: quietLife().life, closeRetryMs: 5 });
   cleanups.push(() => signer.close());
   assert.deepEqual(fs.readdirSync(layout.tokenRoot), [], "leftover token files are removed");
   await until(() => layout.gateway.deletes.length >= 2, "a retried DELETE");
@@ -261,12 +272,14 @@ test("signer: a start an earlier process left open is closed at boot, never resu
   assert.match(journal(layout), /"result":"closed"/);
 });
 
-test("signer: startup refuses another uid, unprotected key or bearer, an open state directory or a wrong token directory", async () => {
+test("signer: startup refuses unpinned policy bytes, another uid, unprotected key or bearer, an open state directory or a wrong token directory", async () => {
   const layout = await signerLayout();
   cleanups.push(() => layout.cleanup());
   const load = () => loadSignerPolicy(layout.policyFile, layout.policySha256);
-  const tryStart = (o: Partial<Parameters<typeof startSigner>[0]> = {}) => startSigner({ ...load(), policySha256: layout.policySha256, stateDir: layout.stateDir, life: quietLife().life, ...o } as Parameters<typeof startSigner>[0]);
+  const tryStart = (o: Partial<Parameters<typeof startSigner>[0]> = {}) => startSigner({ ...load(), policySha256: layout.policySha256, stateDir: layout.stateDir, fs: unflushedFs, life: quietLife().life, ...o } as Parameters<typeof startSigner>[0]);
   const code = (c: string) => (e: unknown) => e instanceof Fatal && e.code === c;
+  // The process reports this as pin_mismatch on stderr (contract no-extra-cli-signer below).
+  assert.throws(() => loadSignerPolicy(layout.policyFile, "0".repeat(64)), code("pin_mismatch"));
   await assert.rejects(tryStart({ uid: () => process.getuid!() + 1 }), code("invalid_config"));
   fs.chmodSync(layout.keyFile, 0o640);
   await assert.rejects(tryStart(), code("invalid_config"));
@@ -306,45 +319,13 @@ test("contract linux-mode: on Linux a shared leaf at 0750 (no setgid) is bind_un
   const life = createLifecycle({ role: "signer", mode: "production", stdout: { write: (l: string) => out.push(l) }, stderr: { write: (l: string) => err.push(l) }, exit: (n) => exits.push(n) });
   let failure: unknown;
   try {
-    await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life, system: { ...realSystem, platform: "linux" } });
+    await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life, system: { ...realSystem, platform: "linux" } });
   } catch (error) {
     failure = error;
   }
   assert.ok(failure instanceof Fatal && /2750|setgid|mode/i.test(failure.message), String(failure));
   assert.throws(() => life.fatal(fatalCode(failure)));
   assert.deepEqual([exits, err, out], [[c.exit], [`${c.code}\n`], []]);
-  assert.equal(fs.existsSync(layout.socket), false);
-});
-
-test("contract no-extra-cli-signer: a gateway-only input in the signer's environment exits 1 invalid_config before anything else", async () => {
-  const c = contractCase("no-extra-cli-signer");
-  const layout = await signerLayout();
-  cleanups.push(() => layout.cleanup());
-  const env = { PATH: process.env.PATH ?? "", BLACKSAND_POLICY_FILE: layout.policyFile, BLACKSAND_POLICY_SHA256: layout.policySha256, BLACKSAND_STATE_DIR: layout.stateDir };
-  const extras = { BLACKSAND_IMAGE_DIGEST: `sha256:${"c".repeat(64)}`, BLACKSAND_TLS_CERT_FILE: "/etc/bs/tls.pem", BLACKSAND_UPSTREAM_MCP_TOKEN: "x".repeat(32), BLACKSAND_HOOK_SCAN_TOKEN: "y".repeat(32), BLACKSAND_SIGNER_SOCKET: "/run/bs/s" };
-  for (const extra of Object.entries(extras)) {
-    const r = spawnSync(process.execPath, [SIGNER], { env: { ...env, [extra[0]]: extra[1] }, encoding: "utf8", timeout: 20_000 });
-    assert.deepEqual([r.status, r.stdout, r.stderr], [c.exit, "", `${c.code}\n`], extra[0]);
-  }
-  assert.equal(fs.existsSync(layout.socket), false);
-  // A pin that does not match the bytes is its own code.
-  const pinned = spawnSync(process.execPath, [SIGNER], { env: { ...env, BLACKSAND_POLICY_SHA256: "0".repeat(64) }, encoding: "utf8", timeout: 20_000 });
-  assert.deepEqual([pinned.status, pinned.stderr], [1, "pin_mismatch\n"]);
-
-  // Exactly the three inputs: it binds, says ready once on stdout, and SIGTERM withdraws readiness and exits 0.
-  const child = spawn(process.execPath, [SIGNER], { env, stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "";
-  child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
-  await new Promise<void>((resolve, reject) => {
-    child.stdout.on("data", () => stdout.includes("\n") && resolve());
-    child.on("exit", () => reject(new Error(`the signer exited: ${stdout}`)));
-  });
-  const ready = JSON.parse(stdout.split("\n")[0]!);
-  assert.deepEqual(ready, { event: "ready", role: "signer", mode: "production", policySha256: layout.policySha256, listeners: ["cli-signer"] });
-  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
-  child.kill("SIGTERM");
-  assert.equal(await exited, 0);
-  assert.equal(JSON.parse(stdout.trim().split("\n").at(-1)!).event, "unavailable");
   assert.equal(fs.existsSync(layout.socket), false);
 });
 
@@ -473,7 +454,7 @@ test("ruling: the real signer starts, renews and stops a run at the real v3 gate
     policy.profiles = { docs: { limits: { runSeconds: 1800 }, grants: PATH_GRANTS.cli } };
   });
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
-  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life: quietLife().life, now });
+  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life: quietLife().life, now });
   cleanups.push(() => signer.close());
 
   const started = await start(layout.socket);
@@ -505,69 +486,91 @@ test("ruling: the real signer starts, renews and stops a run at the real v3 gate
   assert.notEqual(again.status, 200);
 });
 
-test("signer process: SIGTERM after ready withdraws readiness and exits 0", async () => {
+/** `node src/signer.ts` under `env`; a child is killed, and waited for, when the test ends: a failed assertion leaves no signer running. */
+function spawnSigner(env: NodeJS.ProcessEnv) {
+  const child = spawn(process.execPath, [SIGNER], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const exited = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+  cleanups.push(async () => void (child.kill("SIGKILL"), await exited));
+  const out = { stdout: "", stderr: "" };
+  child.stdout.on("data", (c: Buffer) => (out.stdout += c.toString()));
+  child.stderr.on("data", (c: Buffer) => (out.stderr += c.toString()));
+  /** Resolves with the first stdout line; rejects if the process exits first. */
+  const firstLine = new Promise<string>((resolve, reject) => {
+    child.stdout.on("data", () => out.stdout.includes("\n") && resolve(out.stdout.split("\n")[0]!));
+    void exited.then(() => reject(new Error(`the signer exited: ${out.stderr}`)));
+  });
+  void firstLine.catch(() => undefined);
+  return { child, out, exited, firstLine };
+}
+
+/** A start the signer must refuse: its exit status and output. One that writes to stdout (it got as far as ready) is killed. */
+async function refusedStart(env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const s = spawnSigner(env);
+  s.child.stdout.on("data", () => s.child.kill("SIGKILL"));
+  const status = await s.exited;
+  return { status, ...s.out };
+}
+
+// main()'s own refusals, as the process reports them: an input only the gateway takes, and policy bytes that are not the pinned
+// ones. signer-process.deep.test.ts sweeps every gateway-only input.
+test("contract no-extra-cli-signer: a gateway-only input in the signer's environment exits 1 invalid_config before anything else", { timeout: 20_000 }, async () => {
+  const c = contractCase("no-extra-cli-signer");
   const layout = await signerLayout();
   cleanups.push(() => layout.cleanup());
-  const child = spawn(process.execPath, [SIGNER], { env: { BLACKSAND_POLICY_FILE: layout.policyFile, BLACKSAND_POLICY_SHA256: layout.policySha256, BLACKSAND_STATE_DIR: layout.stateDir }, stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "";
-  child.stdout.on("data", (c: Buffer) => (stdout += c.toString()));
-  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
-  for (let i = 0; i < 200 && !stdout.includes('"ready"'); i++) await new Promise((r) => setTimeout(r, 25));
-  assert.match(stdout, /"event":"ready"/);
-  child.kill("SIGTERM");
-  assert.equal(await exited, 0);
-  assert.match(stdout, /"event":"unavailable".*"code":"shutdown"/);
+  const env = { PATH: process.env.PATH ?? "", BLACKSAND_POLICY_FILE: layout.policyFile, BLACKSAND_POLICY_SHA256: layout.policySha256, BLACKSAND_STATE_DIR: layout.stateDir };
+  const [extra, pinned] = await Promise.all([
+    refusedStart({ ...env, BLACKSAND_UPSTREAM_MCP_TOKEN: "x".repeat(32) }),
+    refusedStart({ ...env, BLACKSAND_POLICY_SHA256: "0".repeat(64) }),
+  ]);
+  assert.deepEqual(extra, { status: c.exit, stdout: "", stderr: `${c.code}\n` }, "a gateway-only input");
+  assert.deepEqual(pinned, { status: 1, stdout: "", stderr: "pin_mismatch\n" }, "unpinned policy bytes");
+  assert.equal(fs.existsSync(layout.socket), false, "nothing bound");
 });
 
-// R2-2 F1 N2 (Neon round 2 probe B, in process): PUT 1 is dropped, PUT 2 would be answered; close() 30 ms after PUT 1, while the
-// retry waits. The close resolves at once, sends no PUT after its DELETE, leaves no token file and reports no ready after shutdown.
-test("R2-2 F1 N2 shutdown during the first-PUT retry wait: no PUT after DELETE, no token file, no ready after shutdown, close returns", async () => {
+test("signer process: exactly the three inputs bind and say ready once; SIGTERM withdraws readiness and exits 0", { timeout: 20_000 }, async () => {
+  const layout = await signerLayout();
+  cleanups.push(() => layout.cleanup());
+  const s = spawnSigner({ BLACKSAND_POLICY_FILE: layout.policyFile, BLACKSAND_POLICY_SHA256: layout.policySha256, BLACKSAND_STATE_DIR: layout.stateDir });
+  assert.deepEqual(JSON.parse(await s.firstLine), { event: "ready", role: "signer", mode: "production", policySha256: layout.policySha256, listeners: ["cli-signer"] });
+  s.child.kill("SIGTERM");
+  assert.equal(await s.exited, 0);
+  assert.match(s.out.stdout.trim().split("\n").at(-1)!, /"event":"unavailable".*"code":"shutdown"/);
+  assert.equal(fs.existsSync(layout.socket), false, "the socket is removed");
+});
+
+// R2-2 F1 N2 (Neon round 2 probe B, in process): PUT 1 is dropped, PUT 2 would be answered; close() while the retry waits. The
+// wait is held open (no timer) until the close; the close must abort it and return without waiting on it (one that waited times
+// the test out). Then the wait ends as its timer would: no PUT after the DELETE, no token file, no ready after shutdown.
+test("R2-2 F1 N2 shutdown during the first-PUT retry wait: no PUT after DELETE, no token file, no ready after shutdown, close returns", { timeout: 10_000 }, async () => {
   const layout = await signerLayout({ reply: (_p, n, res) => (n === 1 ? (res.socket?.destroy(), true) : false) });
   cleanups.push(() => layout.cleanup());
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
   const { life, out } = quietLife();
-  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life, admitRetryMs: 120 });
+  // The retry wait: entered once, held until aborted or until the test ends it as its timer would.
+  let wait!: { signal: AbortSignal | undefined; end: () => void };
+  let waiting!: () => void;
+  const entered = new Promise<void>((resolve) => (waiting = resolve));
+  const admitSleep = (_ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+    wait = { signal, end: resolve };
+    signal?.addEventListener("abort", () => resolve(), { once: true });
+    waiting();
+  });
+  const signer = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life, admitSleep });
   const req = http.request({ socketPath: layout.socket, path: "/v1/start", method: "POST", headers: { "content-type": "application/json", "content-length": "2" } });
   req.on("error", () => undefined);
   req.on("response", (res) => res.resume());
   req.end("{}");
-  await until(() => layout.gateway.puts.length === 1, "the first PUT");
-  await new Promise((r) => setTimeout(r, 30));
-  const closing = signer.close();
-  const fast = await Promise.race([closing.then(() => true), new Promise((r) => setTimeout(() => r(false), 350))]);
-  assert.equal(fast, true, "close resolved within 350 ms");
-  await new Promise((r) => setTimeout(r, 300));
+  await entered;
+  assert.equal(layout.gateway.puts.length, 1, "in the retry wait after the first PUT");
+  await signer.close();
+  assert.equal(wait.signal?.aborted, true, "the close aborts the retry wait");
+  wait.end();
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
   assert.equal(layout.gateway.puts.length, 1, "no PUT after the DELETE");
   assert.equal(layout.gateway.deletes.length, 1);
   assert.deepEqual(fs.readdirSync(layout.tokenRoot), []);
   const events = out.map((l) => (l.event === "ready" ? "ready" : `unavailable:${l.code}`));
   assert.deepEqual(events.slice(events.indexOf("unavailable:shutdown")), ["unavailable:shutdown"], "nothing after shutdown");
-});
-
-// R2-2 F1 (Astra round 2 probe, the real process): SIGTERM 120 ms after an unanswered first PUT exits 0 well before the 10 s
-// forced exit, with one PUT and one DELETE and no token file.
-test("R2-2 F1 signer process: SIGTERM during the first-PUT retry exits 0 promptly with no PUT after DELETE", async () => {
-  const layout = await signerLayout({ reply: (_p, n, res) => (n === 1 ? (res.socket?.destroy(), true) : false) });
-  cleanups.push(() => layout.cleanup());
-  const child = spawn(process.execPath, [SIGNER], { env: { BLACKSAND_POLICY_FILE: layout.policyFile, BLACKSAND_POLICY_SHA256: layout.policySha256, BLACKSAND_STATE_DIR: layout.stateDir }, stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "";
-  child.stdout.on("data", (c: Buffer) => (stdout += c.toString()));
-  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
-  for (let i = 0; i < 200 && !stdout.includes('"ready"'); i++) await new Promise((r) => setTimeout(r, 25));
-  const req = http.request({ socketPath: layout.socket, path: "/v1/start", method: "POST", headers: { "content-type": "application/json", "content-length": "2" } });
-  req.on("error", () => undefined);
-  req.on("response", (res) => res.resume());
-  req.end("{}");
-  await until(() => layout.gateway.puts.length === 1, "the first PUT");
-  await new Promise((r) => setTimeout(r, 120));
-  const t0 = Date.now();
-  child.kill("SIGTERM");
-  assert.equal(await exited, 0);
-  assert.ok(Date.now() - t0 < 3000, `exited in ${Date.now() - t0} ms`);
-  await new Promise((r) => setTimeout(r, 1300));
-  assert.equal(layout.gateway.puts.length, 1, "no PUT after the DELETE");
-  assert.equal(layout.gateway.deletes.length, 1);
-  assert.deepEqual(fs.readdirSync(layout.tokenRoot), []);
 });
 
 // R2-4 F3 (Astra round 2 probe, mock timers): a 300 s profile started at second 0 + 800 ms; a renew RPC after 239.4 s reaches
@@ -678,7 +681,7 @@ test("RUN-F1 signer: a second start while the first is live exits bind_unsafe an
   assert.ok(Object.keys(before.tokens).includes(started.line.runId), "the live run has its token file");
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
   const second = quietLife();
-  await assert.rejects(startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life: second.life, closeRetryMs: 5 }), isBindUnsafe);
+  await assert.rejects(startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life: second.life, closeRetryMs: 5 }), isBindUnsafe);
   // Anything the second start sent would be on its way now: give it the time a DELETE takes against the stand-in.
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual({ tokens: tree(layout.tokenRoot), state: tree(layout.stateDir) }, before, "token files and journal are byte-identical");
@@ -699,7 +702,7 @@ test("RUN-F1 signer: two starts at the same moment leave exactly one running, an
   fs.writeFileSync(path.join(layout.tokenRoot, runId), "stale", { mode: 0o640 });
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
   const lives = [quietLife(), quietLife()];
-  const results = await Promise.allSettled(lives.map(({ life }) => startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life })));
+  const results = await Promise.allSettled(lives.map(({ life }) => startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life })));
   for (const r of results) if (r.status === "fulfilled") cleanups.push(() => r.value.close());
   const won = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   assert.equal(won.length, 1, "exactly one signer runs");

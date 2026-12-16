@@ -9,6 +9,7 @@ import { afterEach, test } from "node:test";
 
 import { type FsOps, realFs } from "../src/atomic.ts";
 import { type RecordsOptions, Records, RecordsCorrupt, RecordsUnavailable, ZERO_HASH, formatLine, segmentName, sha256 } from "../src/records.ts";
+import { unflushedFs } from "./fixture.ts";
 
 const dirs: string[] = [];
 const open: Records[] = [];
@@ -27,7 +28,7 @@ function recordsDir(): string {
   return dir;
 }
 
-/** realFs with armed one-shot faults. Directory syncs are told apart by the "r" open they use. */
+/** unflushedFs (fixture.ts) with armed one-shot faults. Directory syncs are told apart by the "r" open they use. */
 function faultyFs() {
   const dirFds = new Set<number>();
   const plan = { write: null as null | "throw" | "zero" | "partial" | "short", fsyncFile: false, fsyncDir: false };
@@ -35,7 +36,7 @@ function faultyFs() {
     throw new Error("injected I/O failure");
   };
   const ops: FsOps = {
-    ...realFs,
+    ...unflushedFs,
     open: (file, flags, mode) => {
       const fd = realFs.open(file, flags, mode);
       if (flags === "r") dirFds.add(fd);
@@ -67,7 +68,7 @@ function faultyFs() {
         plan.fsyncDir = plan.fsyncFile = false;
         fail();
       }
-      realFs.fsync(fd);
+      unflushedFs.fsync(fd);
     },
   };
   return { fs: ops, plan };

@@ -18,7 +18,7 @@ import { setImmediate as turn } from "node:timers/promises";
 import type { GatewayConfig } from "../src/config.ts";
 import { MAX_JWT_BYTES, runKeySha256 } from "../src/ed25519-jwt.ts";
 import { startGateway } from "../src/server.ts";
-import { IMAGE, LOAD, runFor, signer, stateDir, testPolicy } from "./fixture.ts";
+import { IMAGE, LOAD, runFor, signer, stateDir, testPolicy, unflushedFs } from "./fixture.ts";
 import { ADMIN, CONTROL, SETUP_A, type Stack, UA, type VendorHandler, call as rawCall, messagesStream, startStack } from "./stack.ts";
 import { META, call as tool, harness, journalFaults, json, mcp } from "./stub-tools.ts";
 import { ERASURE, OPENAI_CLIENT, OPENAI_ISSUER, QUALIFIED_UA, codexAuthJson } from "./stub-vendor.ts";
@@ -151,7 +151,7 @@ async function bare(o: { serveSocket?: string; runs?: number } = {}): Promise<Ba
     policyFile: "/unused", policySha256: "f".repeat(64), stateDir: stateDir(), imageDigest: IMAGE, tls: null, mcpToken: "mcp-upstream-token-for-tests-0001",
     hookTokens: new Map([["BLACKSAND_HOOK_CONTENT_SCAN_TOKEN", "hook-token-for-tests-00000000001"]]),
   };
-  const gateway = await startGateway({ config, policy, policySha256: "f".repeat(64), resolve: async () => ["127.0.0.1"] });
+  const gateway = await startGateway({ config, policy, policySha256: "f".repeat(64), resolve: async () => ["127.0.0.1"], fs: unflushedFs });
   return {
     lab, ports: { data, connect },
     control: (method, p, body) => rawCall(ctl, method, p, { authorization: `Bearer ${CONTROL}` }, body === undefined ? undefined : JSON.stringify(body)),

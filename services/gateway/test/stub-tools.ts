@@ -27,6 +27,7 @@ import { Issuers } from "../src/issuers.ts";
 import { type Run, RunRegistry } from "../src/runs.ts";
 import { initState, openState } from "../src/state.ts";
 import { TokenVerifier } from "../src/tokens.ts";
+import { unflushedFs } from "./fixture.ts";
 
 const TLS_DIR = fileURLToPath(new URL("./tls/", import.meta.url));
 const TLS = { cert: fs.readFileSync(path.join(TLS_DIR, "server.pem")), key: fs.readFileSync(path.join(TLS_DIR, "server.key")) };
@@ -217,7 +218,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-e-"));
   const clock = { t: Date.now() };
   const now = (): number => clock.t;
-  initState(dir, { now });
+  initState(dir, { now, fs: unflushedFs });
   const names = new Set(policy.network.destinations.map((d) => d.host));
   const resolve = async (host: string): Promise<string[]> => (names.has(host) ? ["127.0.0.1"] : []);
   const rules = {
@@ -227,7 +228,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
 
   let gw!: Gateway;
   const open = (): void => {
-    const state = openState(dir, { ...policy.records, now, fs: o.fs ?? realFs, freeBytes: () => 1e12 });
+    const state = openState(dir, { ...policy.records, now, fs: o.fs ?? unflushedFs, freeBytes: () => 1e12 });
     const verifier = new TokenVerifier(policy.principals, { now, fetch: () => Promise.reject(new Error("no JWKS fetch in tests")) });
     const runs = new RunRegistry({ policy, policySha256, imageDigest: IMAGE, records: state.records, journal: state.journal, verifier, now, usableOperation: () => false });
     runs.rebuild();
@@ -336,8 +337,8 @@ export const call = (name: string, id: string | number = "c1", args: Record<stri
 
 /** Fails FsOps.open for journal temp files while `on()` is true (a journal write that cannot complete). */
 export function journalFaults(): { fs: FsOps; on: boolean } {
-  const control = { on: false, fs: realFs };
-  control.fs = { ...realFs, open: (file, flags, mode) => {
+  const control = { on: false, fs: unflushedFs };
+  control.fs = { ...unflushedFs, open: (file, flags, mode) => {
     if (control.on && path.basename(file).startsWith("journal.jsonl.")) throw Object.assign(new Error("injected journal failure"), { code: "EIO" });
     return realFs.open(file, flags, mode);
   } };

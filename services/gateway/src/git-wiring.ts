@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import type { FsOps } from "./atomic.ts";
 import type { Gateway } from "./context.ts";
 import { AppMintCustody, type GitApp, type GitCustody, type MintPost } from "./git-custody.ts";
 import type { GitConfig } from "./policy.ts";
@@ -21,7 +22,7 @@ function storeDir(stateDir: string): string {
   return dir;
 }
 
-export function gitCustody(gw: Gateway, git: GitConfig, stateDir: string, post?: MintPost): GitCustody {
+export function gitCustody(gw: Gateway, git: GitConfig, stateDir: string, post?: MintPost, fsOps?: FsOps): GitCustody {
   const apps = new Map<string, GitApp>([...git.apps].map(([label, a]) => [label, { appId: a.appId, installationId: a.installationId, apiOrigin: a.apiOrigin, refreshLeadSeconds: a.refreshLeadSeconds }]));
   const checkedPost: MintPost = async (url, headers, body, signal) => {
     const bytes = Buffer.from(body);
@@ -33,7 +34,7 @@ export function gitCustody(gw: Gateway, git: GitConfig, stateDir: string, post?:
     return { status: response.statusCode ?? 502, body: reply ?? Buffer.alloc(MINT_REPLY_BYTES + 1) };
   };
   return new AppMintCustody({
-    dir: storeDir(stateDir), apps, post: post ?? checkedPost, now: gw.now,
+    dir: storeDir(stateDir), apps, post: post ?? checkedPost, now: gw.now, ...(fsOps ? { fs: fsOps } : {}),
     // Import, deletion and every mint are audited; never a key or a token.
     audit: (e) => gw.runs.write({ kind: "credential", event: `git-${e.event}`, label: e.label, generation: e.generation, result: e.result, ...(e.repo ? { repo: e.repo } : {}), ...(e.permission ? { permission: e.permission } : {}), ...(e.status === undefined ? {} : { status: e.status }) }, false),
   });

@@ -807,6 +807,27 @@ test("install_pnpm copies the fetched pnpm into your prefix with npm -g's links,
   assert.match(offline.stderr, /couldn't get the pinned pnpm/);
 });
 
+// Protects: a step's temporary folder goes on every exit path. Breaks if a failed removal doesn't stop the install (`rm … &&
+// trap - EXIT` exempts it from set -e), or no EXIT trap is left to remove the folder when the run stops (that removal, or a die).
+test("install_pnpm's temporary folder: a failed removal stops the install, and the EXIT trap removes the folder either way", () => {
+  const base = tmp();
+  const made = path.join(base, "made");
+  const step = `mktemp() { local d; d="$(command mktemp -d ${JSON.stringify(base)}/step.XXXXXX)"; echo "$d" >${JSON.stringify(made)}; echo "$d"; }
+pnpm_installed() { echo LATER_STEP; }
+`;
+  const failOnce = `failed=0
+rm() { if [[ $failed == 0 && $1 == -rf && $2 == ${JSON.stringify(base)}/step.* ]]; then failed=1; echo "rm failed" >&2; return 1; fi; command rm "$@"; }
+`;
+  const stopped = bash(`${fetchStub()}${step}${failOnce}install_pnpm ${JSON.stringify(path.join(base, "prefix"))}\necho REACHED`);
+  assert.notEqual(stopped.status, 0, "a failed removal stops the install");
+  assert.match(stopped.stderr, /rm failed/);
+  assert.doesNotMatch(stopped.stdout, /LATER_STEP|REACHED/, "no later step runs");
+  assert.equal(fs.existsSync(fs.readFileSync(made, "utf8").trim()), false, "the trap's retry removed it");
+  const offline = bash(`${step}pnpm_fetch() { return 1; }\ninstall_pnpm ${JSON.stringify(path.join(base, "prefix"))}`);
+  assert.equal(offline.status, 1);
+  assert.equal(fs.existsSync(fs.readFileSync(made, "utf8").trim()), false, "a die removes it too");
+});
+
 test("pnpm_installed goes by the binary's bytes, not what it says: the pinned version string from other bytes, a symlink or nothing is not installed", () => {
   const prefix = path.join(tmp(), "prefix");
   const installed = () => bash(`pnpm_installed ${JSON.stringify(prefix)} && echo YES || echo NO`).stdout.trim();

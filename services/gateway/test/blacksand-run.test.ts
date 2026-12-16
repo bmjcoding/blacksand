@@ -14,6 +14,7 @@ import { createLifecycle } from "../src/lifecycle.ts";
 import { loadSignerPolicy } from "../src/signer-policy.ts";
 import { startSigner } from "../src/signer.ts";
 import { contractCase } from "./contract.ts";
+import { unflushedFs } from "./fixture.ts";
 import { signerLayout, until, type SignerLayout } from "./signer-fixture.ts";
 
 const RUN = fileURLToPath(new URL("../src/blacksand-run.ts", import.meta.url));
@@ -28,7 +29,7 @@ async function signer(o: Parameters<typeof signerLayout>[0] = {}): Promise<Signe
   cleanups.push(() => layout.cleanup());
   const { policy, sha256 } = loadSignerPolicy(layout.policyFile, layout.policySha256);
   const life = createLifecycle({ role: "signer", mode: "production", stdout: { write: () => undefined }, stderr: { write: () => undefined }, exit: () => undefined });
-  const s = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, life });
+  const s = await startSigner({ policy, policySha256: sha256, stateDir: layout.stateDir, fs: unflushedFs, life });
   cleanups.push(() => s.close());
   return layout;
 }

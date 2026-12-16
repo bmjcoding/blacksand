@@ -20,6 +20,7 @@ import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { handleAdmin } from "./admin.ts";
+import type { FsOps } from "./atomic.ts";
 import type { GatewayConfig } from "./config.ts";
 import type { Gateway } from "./context.ts";
 import { handleControl } from "./control.ts";
@@ -63,6 +64,8 @@ export interface StartOptions {
   publisher?: (standing: Standing, snapshot: IssuerSnapshot) => IssuerPublisher;
   /** Tests replace the forge mint call (the stub App); the service mints through the checked transport. */
   gitPost?: MintPost;
+  /** Tests pass storage calls that skip the drive flush (test/fixture.ts unflushedFs); the service uses node:fs. */
+  fs?: FsOps;
 }
 
 /**
@@ -224,7 +227,7 @@ async function serveGateway(o: StartOptions, front: Front, held: Held): Promise<
   const now = o.now ?? Date.now;
   let state: ReturnType<typeof openState>;
   try {
-    state = openState(config.stateDir, { ...policy.records, now });
+    state = openState(config.stateDir, { ...policy.records, now, ...(o.fs ? { fs: o.fs } : {}) });
   } catch (error) {
     throw stateFatal(error);
   }
@@ -287,7 +290,7 @@ async function serveGateway(o: StartOptions, front: Front, held: Held): Promise<
   };
   // The grant store writes through the same ordered record writer as everything else; it is set once runs exists.
   let runs: RunRegistry;
-  const grants = GrantStore.open(config.stateDir, policy, { now, write: (r, ordinary) => runs.write(r, ordinary), refresh });
+  const grants = GrantStore.open(config.stateDir, policy, { now, write: (r, ordinary) => runs.write(r, ordinary), refresh, ...(o.fs ? { fs: o.fs } : {}) });
   runs = new RunRegistry({ policy, policySha256, imageDigest: config.imageDigest, records, journal, verifier, now, usableOperation, grantsBlocked: () => grants.blocked });
   try {
     grants.assertNoUnfinishedLoosening(records.replay());
@@ -310,7 +313,7 @@ async function serveGateway(o: StartOptions, front: Front, held: Held): Promise<
   };
   const native = new NativeRelay(gw);
   // Git custody (addendum §4): the one module the owner's custody choice changes; null while Git is off.
-  const custody = policy.git ? gitCustody(gw, policy.git, config.stateDir, o.gitPost) : null;
+  const custody = policy.git ? gitCustody(gw, policy.git, config.stateDir, o.gitPost, o.fs) : null;
   gw.git = custody;
   const { refusals } = front;
   let ready = true;

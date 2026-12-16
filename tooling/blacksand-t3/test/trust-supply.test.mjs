@@ -40,16 +40,21 @@ test("request retries 5xx and transport errors, and fails fast on other statuses
   await assert.rejects(request("https://x.test/missing"), /answered 404/);
 });
 
-test("request honors Retry-After, and gives up when it wouldn't fit the deadline", async () => {
+test("request honors Retry-After, and gives up when it wouldn't fit the deadline", { timeout: 10_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(Math, "random", () => 0); // no jitter: the retry is due exactly at Retry-After
   let n = 0;
-  mockFetch({ "https://x.test/limited": () => (++n === 1 ? json({}, 429, { "retry-after": "1" }) : json({ ok: true })) });
-  const started = Date.now();
-  assert.deepEqual(await request("https://x.test/limited", { backoffMs: 1 }), { ok: true });
-  assert.ok(Date.now() - started >= 950, "waited for Retry-After");
+  const limited = mockFetch({ "https://x.test/limited": () => (++n === 1 ? json({}, 429, { "retry-after": "1" }) : json({ ok: true })) });
+  const answer = request("https://x.test/limited", { backoffMs: 1 });
+  await new Promise((resolve) => setImmediate(resolve)); // the first attempt's promises settle; its retry waits on the timer
+  t.mock.timers.tick(999);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(limited.length, 1, "no retry before Retry-After");
+  t.mock.timers.tick(1);
+  assert.deepEqual(await answer, { ok: true });
+  assert.equal(limited.length, 2, "the retry at Retry-After succeeded");
   const calls = mockFetch({ "https://x.test/later": () => json({}, 429, { "retry-after": "3600" }) });
-  const before = Date.now();
   await assert.rejects(request("https://x.test/later", { deadlineMs: 10_000 }), /wouldn't fit/);
-  assert.ok(Date.now() - before < 1000);
   assert.equal(calls.length, 1);
 });
 
