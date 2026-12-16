@@ -93,3 +93,15 @@ test("only update checks the user starts reach the network, and install preparat
   assert.match(updater, /\n {2}prepareInstall: Effect\.void,\n/, "apply installs after quit; nothing to stage or fetch beforehand");
   assert.match(updater, /checkForUpdates: \(_manualInstall\?: boolean\) => check\(true\),/, "background checks read local state");
 });
+
+test("drift handoff worktrees start from freshly fetched origin/main and run that worktree's CLI", () => {
+  const popover = file("BlacksandDriftPopover.tsx");
+  // The dev checkout's local main can lag far behind; a fix on that base misses newer rules and tools.
+  assert.match(popover, /envMode: "worktree",\n\s+branch: evaluation\.verifiedBranch,\n\s+worktreePath: null,\n\s+startFromOrigin: true,/);
+  assert.doesNotMatch(popover, /startFromOrigin: false/);
+  // `blacksand` on PATH runs the dev checkout, which can be older than the worktree.
+  assert.match(popover, /`Read host metadata first with \\`\.\/tooling\/blacksand-t3\/bin\/t3 drift show \$\{driftId\} --level L1 --json\\`/);
+  const skill = fs.readFileSync(new URL("../../../.agents/skills/t3-rule-drift/SKILL.md", import.meta.url), "utf8");
+  assert.doesNotMatch(skill, /^\s+blacksand t3 /m, "skill commands use the worktree's bin/t3");
+  assert.match(skill, /git merge-base --is-ancestor <host\.policyHead> HEAD/, "a stale base is still caught when the fetch falls back offline");
+});

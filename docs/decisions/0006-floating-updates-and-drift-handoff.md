@@ -47,13 +47,13 @@ Update failures classify strictly into five routing classes:
 
 | `needs` | Meaning | Worktree handoff? |
 |---|---|---|
-| `fix` | Strict strip-rule anchor drift, strict typecheck error, or pnpm pin mismatch | Yes (confirmation popover → fresh worktree off verified local `main` HEAD) |
+| `fix` | Strict strip-rule anchor drift, strict typecheck error, or pnpm pin mismatch | Yes (confirmation popover → fresh worktree off freshly fetched `origin/main`) |
 | `wait` | Dependency or release younger than 24 h (`not_before` timestamp) | No (silent automatic retry after window) |
 | `retry` | Transient network, registry, or rate-limit failure | No (silent backoff; never cached as permanent failure) |
 | `owner` | Local machine issue (missing signing identity, clock skew, dirty/unverified clone, unisolated build) | No (local recovery action) |
 | `maintainer` | Security escalation (forbidden endpoint, tripwire egress, unfamiliar outbound host, integrity substitution, unknown publish time, upstream tag rewrite) | Never (human maintainer investigation + hardware-signed PR) |
 
-For `fix`-class drift, the updater writes a content-addressed drift capsule (`blacksand.drift/0.1`, id `dr_<26-char lowercase RFC 4648 base32>`) into owner-only shared state (`~/.blacksand/t3/state/drift/`) separating trusted `host` metadata from `tainted: true` `guest` evidence (upstream diffs, commit titles, compiler diagnostics) with Verdict-aligned byte caps (`L0: 0 B`, `L1: 2 KiB`, `L2: 8 KiB`, `L3: 64 KiB`). The optional, fail-open sidebar UI feature renders ready builds in theme green and `fix`-class holds in amber; clicking the amber button opens a confirmation popover that creates a new worktree off verified local `main` HEAD and prefills a lean L0 prompt invoking `.agents/skills/t3-rule-drift/SKILL.md`.
+For `fix`-class drift, the updater writes a content-addressed drift capsule (`blacksand.drift/0.1`, id `dr_<26-char lowercase RFC 4648 base32>`) into owner-only shared state (`~/.blacksand/t3/state/drift/`) separating trusted `host` metadata from `tainted: true` `guest` evidence (upstream diffs, commit titles, compiler diagnostics) with Verdict-aligned byte caps (`L0: 0 B`, `L1: 2 KiB`, `L2: 8 KiB`, `L3: 64 KiB`). The optional, fail-open sidebar UI feature renders ready builds in theme green and `fix`-class holds in amber; clicking the amber button opens a confirmation popover that creates a new worktree off freshly fetched `origin/main` (the dev checkout's local `main` can lag; offline, it falls back to local `main` and the skill's `policyHead` ancestor check catches the stale base) and prefills a lean L0 prompt invoking `.agents/skills/t3-rule-drift/SKILL.md`.
 
 ### 4. Local provider advisories and multi-machine convergence
 
