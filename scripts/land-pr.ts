@@ -1,34 +1,56 @@
 // node scripts/land-pr.ts (--pr N | --branch REF) [--repo DIR] [--url URL] [--root <sha>]
 //                         [--signing-key KEY] [--ssh-program BIN] [--message TEXT]
-//                         [--no-push] [--no-pin-check]
+//                         [--pin-file FILE] [--no-push] [--no-pin-check]
 //
-// Option A trunk-based PR landing under a hardware-YubiKey final gate:
-//   1. Pins base B (remote refs/heads/main when pushing, or local main with --no-push)
-//      and PR head H (--pr fetches refs/pull/<N>/head from --url; --branch resolves REF).
-//   2. Requires a clean working tree on `main` at B, and requires B to be an ancestor of H
-//      (clean fast-forwardable PR base, so the merge introduces zero conflict resolution).
-//   3. Verifies every commit in B..H:
-//        - carries a commit signature (not unsigned, %G? != N);
-//        - carries its author's DCO Signed-off-by trailer (scripts/check-dco.ts);
-//        - is NOT signed by a hardware key in .allowed_signers (two-key custody).
-//   4. Runs `git merge --no-ff --no-commit H`, then asserts `git diff --quiet H`
-//      (mechanically blocking evil merges: the merged tree equals H byte for byte).
-//   5. Commits the merge signed with the hardware YubiKey (`-c gpg.format=ssh
-//      -c gpg.ssh.program=ssh-keygen -c user.signingkey=... -S`), immediately verifies
-//      the result via `verifyHistory` (rolling back `HEAD` to B on any mismatch so an
-//      accidental 1Password signature can never remain on `main`), and pushes exact
-//      `<mergeSha>:refs/heads/main` through `pushMain`. GitHub marks the PR Merged.
+// Option A trunk-based PR landing under a hardware-YubiKey final gate. GitHub and PR
+// authors are untrusted; main's hardware-signed first-parent chain is the trust root,
+// so nothing is signed until everything that can be checked before signing passed:
+//   1. Pins base B and PR head H as SHAs in one listing of --url (refs/heads/main and,
+//      for --pr, refs/pull/<N>/head; without --url, local main and --branch REF),
+//      fetching only objects (never FETCH_HEAD). --expect-pr-head refuses an H that moved.
+//   2. Checks B as main: its only first commit is --root and every first-parent commit
+//      is signed by a key its first parent lists; and every main this clone already
+//      knows (refs/heads/main, refs/remotes/origin/main) is in B's history, refusing a
+//      rollback to an older main or a diverged one.
+//   3. Checks H: its only first commit is --root, its pin.json is valid (and, when it
+//      changes the pin, its tags still name their commits upstream), B is an ancestor
+//      of H, and every commit in B..H is signed, carries its author's DCO sign-off
+//      (scripts/check-dco.ts), and is NOT signed by a key in B's .allowed_signers.
+//   4. In a temporary detached worktree at B, in a new private temp folder (never the
+//      caller's checkout, which may be on any branch, dirty, or have main checked out
+//      elsewhere, and whose branches and refs aren't touched): `git merge --no-ff
+//      --no-commit H`, then the index (`git write-tree`) must be H's tree and the
+//      files on disk H's, file by file (src/trust/worktree.ts), blocking evil merges.
+//   5. Signs the merge with the hardware YubiKey (gpg.format=ssh, gpg.ssh.program,
+//      user.signingkey and `commit -S`), then requires its tree to be H's, its
+//      parents exactly B then H, and its signature a key B's .allowed_signers lists
+//      (a wrong key, such as an accidental 1Password signature, stops here).
+//   6. Pushes exact `<merge>:refs/heads/main` through `pushMain`, which runs the full
+//      verify-history and reads main back. GitHub marks the PR Merged. With --no-push
+//      the checked commit's SHA is printed and no ref points at it.
+// The temporary worktree is removed whatever happens: by `git worktree remove`, or
+// failing that by deleting only its own folder under <common dir>/worktrees/.
+//
+// Signing with no terminal (an agent's shell): --pin-file names a one-use file
+// holding the PIN, checked with lstat first (a regular file you own, mode 600 or
+// stricter, at most 256 bytes). ssh-keygen gets it through scripts/askpass-pin.sh
+// (SSH_ASKPASS), which answers only a PIN prompt and unlinks the file as it reads
+// it, so the PIN never appears in argv, logs or output. A checked file is deleted
+// however landing ends.
 
-import { spawnSync } from "node:child_process";
+import { spawnSync, type StdioOptions } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { parseArgs } from "node:util";
+import { fileURLToPath } from "node:url";
+import { parseArgs, type ParseArgsConfig } from "node:util";
 
-import { REGULAR, catBatch, localGit, objectIds, out } from "../src/trust/git.ts";
+import { checkHistory } from "../src/trust/check.ts";
+import { REGULAR, catBatch, localGit, objectIds, out, type Git } from "../src/trust/git.ts";
+import { compareWorktree } from "../src/trust/worktree.ts";
 import { pullCommits, signOffProblem } from "./check-dco.ts";
 import { pushMain, remoteRefs, signerOf, urlProblem } from "./push-main.ts";
-import { trustedPinCheck, verifyHistory, type PinCheck } from "./verify-history.ts";
+import { pinBlob, trustedPinCheck, type PinCheck } from "./verify-history.ts";
 
 export const GENESIS_ROOT = "0671895645102e3ae5ff9d64437fbe0f8ea1a6e7";
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -38,22 +60,26 @@ export interface LandPrOptions {
   repo: string;
   /** Destination URL (required unless noPush is true). */
   url?: string | null;
-  /** Genesis root SHA for verifyHistory. */
+  /** Genesis root SHA: the only first commit main's and the PR head's history may have. */
   root?: string;
   /** Pull request number (fetches refs/pull/<pr>/head from url). Mutually exclusive with branch. */
   pr?: number | null;
   /** Branch or commit ref to land. Mutually exclusive with pr. */
   branch?: string | null;
+  /** The PR head the caller checked (merge.ts's auto-detected PR); a head that moved since is refused. */
+  expectPrHead?: string | null;
   /** Maintainer YubiKey SSH signing key path or literal public key (overrides git's day-to-day key). */
   signingKey?: string | null;
   /** SSH signing program (defaults to ssh-keygen so 1Password's op-ssh-sign does not intercept YubiKey signing). */
   sshProgram?: string;
   /** Merge commit message override. */
   message?: string | null;
-  /** Create and verify the local signed merge commit on main, without pushing. */
+  /** Create and verify the signed merge commit and report its SHA, without pushing or moving any ref. */
   noPush?: boolean;
-  /** Inherit stdio during `git commit -S` so hardware YubiKey PIN/touch prompts appear interactively. */
+  /** Give `git commit -S` this terminal's stdin and stderr for the YubiKey PIN/touch prompts (stdout stays captured). */
   interactive?: boolean;
+  /** One-use file holding the security key's PIN, for signing with no terminal; deleted once landing ends. */
+  pinFile?: string | null;
   pinCheck?: PinCheck | null;
   report?: (line: string) => void;
 }
@@ -67,19 +93,21 @@ export interface LandPrResult {
   problem: string | null;
 }
 
-function gitRun(repo: string, args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}) {
-  return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", repo, ...args], {
+/** Variables that would point git at another repository, index or object store than `-C repo`. */
+const RETARGET = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"]);
+
+/**
+ * git in `repo` as the maintainer runs it (their configuration, and GIT_SSH_COMMAND for
+ * the push key), but with no hooks, fsmonitor, submodule recursion or replace refs, and
+ * no variable aiming it at another repository.
+ */
+export function landGit(repo: string, args: readonly string[], { env = {}, stdio = "pipe" }: { env?: NodeJS.ProcessEnv; stdio?: StdioOptions } = {}) {
+  const kept = Object.fromEntries(Object.entries(process.env).filter(([name]) => !RETARGET.has(name)));
+  return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", "-C", repo, ...args], {
     encoding: "utf8",
     timeout: 600_000,
-    env: { ...process.env, ...extraEnv },
-  });
-}
-
-function gitRunInherit(repo: string, args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}) {
-  return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", repo, ...args], {
-    stdio: "inherit",
-    timeout: 600_000,
-    env: { ...process.env, ...extraEnv },
+    stdio,
+    env: { ...kept, GIT_NO_REPLACE_OBJECTS: "1", ...env },
   });
 }
 
@@ -139,18 +167,118 @@ export function checkPullBranch(repo: string, base: string, prHead: string): str
   return problems;
 }
 
-/** Lands a reviewed PR branch onto local `main` via a YubiKey-signed `--no-ff` merge commit, verifies it, and pushes. */
+/** scripts/askpass-pin.sh: the SSH_ASKPASS helper that answers ssh-keygen's PIN prompt from BLACKSAND_PIN_FILE. */
+export const ASKPASS = fileURLToPath(new URL("./askpass-pin.sh", import.meta.url));
+const PIN_FILE_MAX = 256;
+
+/**
+ * Why `file` can't be a PIN file, from lstat alone (it's never read here): it must be
+ * a regular file, not a symlink, owned by `uid`, with no group or other permission
+ * bits, and 1 to 256 bytes. Null when it can be used.
+ */
+export function pinFileProblem(file: string, uid: number | undefined = process.getuid?.()): string | null {
+  let stat;
+  try {
+    stat = fs.lstatSync(file);
+  } catch {
+    return `--pin-file ${file} doesn't exist`;
+  }
+  if (!stat.isFile()) return `--pin-file ${file} isn't a regular file (a symlink is refused)`;
+  if (uid !== undefined && stat.uid !== uid) return `--pin-file ${file} is owned by uid ${stat.uid}, not you`;
+  if (stat.mode & 0o077) return `--pin-file ${file} is mode ${(stat.mode & 0o777).toString(8)}; group or others have access, so it isn't used (chmod 600 it)`;
+  if (stat.size === 0 || stat.size > PIN_FILE_MAX) return `--pin-file ${file} is ${stat.size} bytes; a PIN file holds 1 to ${PIN_FILE_MAX}`;
+  return null;
+}
+
+/** A literal public key (`ssh-ed25519 AAAA…`, `sk-ssh-ed25519@openssh.com AAAA…`), as git's user.signingkey takes one. */
+const KEY_LITERAL = /^[a-z0-9-]+(?:@[a-z0-9.-]+)? [A-Za-z0-9+/=]+/;
+
+/** A file path as another directory (the temporary worktree) must get it: `~` or `~/…` expanded with `home`, then resolved against `cwd`. */
+export function localPath(file: string, cwd = process.cwd(), home = os.homedir()): string {
+  const expanded = file === "~" ? home : file.startsWith("~/") ? path.join(home, file.slice(2)) : file;
+  return path.resolve(cwd, expanded);
+}
+
+/** A signing key for git from another directory: a literal public key unchanged, a path made absolute (localPath). */
+export function signingKeyPath(key: string | null, cwd = process.cwd(), home = os.homedir()): string | null {
+  if (!key || key.startsWith("key::") || KEY_LITERAL.test(key)) return key;
+  return localPath(key, cwd, home);
+}
+
+/** A program for git to run from another directory: a bare name stays one (PATH finds it), a path is made absolute (localPath). */
+export function programPath(program: string, cwd = process.cwd(), home = os.homedir()): string {
+  return program.includes("/") || program.startsWith("~") ? localPath(program, cwd, home) : program;
+}
+
+/** Shown before signing with a security key; `blacksand merge --json` prints it on stderr at once. */
+export const TOUCH = "touch your YubiKey when it blinks";
+
+/** `name`'s string value in `argv`, parsed leniently (no throw on unknown or malformed options), or null. */
+export function looseOption(argv: readonly string[], options: NonNullable<ParseArgsConfig["options"]>, name: string): string | null {
+  try {
+    const value = parseArgs({ args: [...argv], options, allowPositionals: true, strict: false }).values[name];
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether signing with `key` can wait on a security key (FIDO2 `sk-…`) for a PIN:
+ * true for an sk key, and for a key whose public half can't be read (git's
+ * configured key, or a file with no `.pub` beside it), since that can't be ruled out.
+ */
+export function securityKey(key: string | null): boolean {
+  if (!key) return true;
+  const literal = key.startsWith("key::") ? key.slice("key::".length) : key;
+  let pub = literal;
+  if (!KEY_LITERAL.test(literal)) {
+    try {
+      pub = fs.readFileSync(literal.endsWith(".pub") ? literal : `${literal}.pub`, "utf8");
+    } catch {
+      return true;
+    }
+  }
+  return pub.trimStart().startsWith("sk-");
+}
+
+/** Why signing can't start: a PIN file that fails its checks, or a security key with no terminal and no PIN file. Null when it can. */
+export function signingProblem({ signingKey, pinFile, interactive }: { signingKey: string | null; pinFile: string | null; interactive: boolean }): string | null {
+  if (pinFile !== null) return pinFileProblem(pinFile);
+  if (!interactive && securityKey(signingKey)) {
+    return "there's no terminal for the YubiKey PIN prompt; pass --pin-file FILE (a one-use file holding the PIN, mode 600, deleted after signing), or run from a terminal";
+  }
+  return null;
+}
+
+/** Why `commit`'s history doesn't have `root` as its only first commit, or null. */
+function rootProblem(git: Git, commit: string, root: string): string | null {
+  const roots = (out(git, ["rev-list", "--max-parents=0", commit]) ?? "").split("\n").filter(Boolean);
+  return roots.length === 1 && roots[0] === root ? null : `${short(commit)}'s history has ${roots.length ? roots.map(short).join(", ") : "no readable first commit"} as its first commit(s), not only ${short(root)}`;
+}
+
+/** Why `commit` can't be main: its only first commit isn't `root`, or a first-parent commit isn't signed by a key its first parent lists (src/trust/check.ts, as self-update and verify-history check it). */
+function mainProblem(git: Git, commit: string, root: string): string | null {
+  const rooted = rootProblem(git, commit, root);
+  if (rooted) return rooted;
+  const history = checkHistory(git, { tip: commit, start: null });
+  return "commits" in history ? null : history.message;
+}
+
+/** Lands a reviewed PR branch onto `main` via a YubiKey-signed `--no-ff` merge commit made in a temporary worktree, checks it, and pushes. */
 export async function landPr({
   repo,
   url = null,
   root = GENESIS_ROOT,
   pr = null,
   branch = null,
-  signingKey = process.env.BLACKSAND_MAINTAINER_KEY ?? null,
-  sshProgram = "ssh-keygen",
+  expectPrHead = null,
+  signingKey: givenKey = process.env.BLACKSAND_MAINTAINER_KEY ?? null,
+  sshProgram: givenProgram = "ssh-keygen",
   message = null,
   noPush = false,
   interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY),
+  pinFile = null,
   pinCheck = trustedPinCheck(),
   report = () => {},
 }: LandPrOptions): Promise<LandPrResult> {
@@ -164,126 +292,203 @@ export async function landPr({
     problem,
   });
 
-  if ((pr === null) === (branch === null)) return fail("specify exactly one of --pr <number> or --branch <ref>");
-  if (!noPush && !url) return fail("--url is required unless --no-push is set");
-  if (pr !== null && !url) return fail("--pr requires --url to fetch refs/pull/<N>/head");
+  // Resolved once, here: git signs from the temporary worktree, another directory.
+  const signingKey = signingKeyPath(givenKey);
+  const sshProgram = programPath(givenProgram);
+  const cannotSign = signingProblem({ signingKey, pinFile, interactive });
+  if (cannotSign) return fail(cannotSign);
 
-  if (url) {
-    const unreachable = urlProblem(repo, url);
-    if (unreachable) return fail(unreachable);
+  // From here the PIN file has passed its checks: it's one-use, so it's deleted however this ends.
+  const burnPin = () => {
+    if (pinFile !== null) fs.rmSync(pinFile, { force: true });
+  };
+  try {
+    return await land();
+  } finally {
+    burnPin();
   }
 
-  // 1. Clean working tree on local `main`.
-  const currentBranch = out(localGit(repo), ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  if (currentBranch !== "main") return fail(`checkout main before landing a PR (currently on ${currentBranch ?? "detached HEAD"})`);
-  const dirty = out(localGit(repo), ["status", "--porcelain", "--untracked-files=all"]);
-  if (dirty) return fail("working tree has uncommitted or untracked changes; clean it before landing a PR");
+  async function land(): Promise<LandPrResult> {
+    if ((pr === null) === (branch === null)) return fail("specify exactly one of --pr <number> or --branch <ref>");
+    if (branch?.startsWith("-")) return fail(`--branch ${branch} looks like an option, not a ref`);
+    if (!noPush && !url) return fail("--url is required unless --no-push is set");
+    if (pr !== null && !url) return fail("--pr requires --url to fetch refs/pull/<N>/head");
+    if (url) {
+      const unreachable = urlProblem(repo, url);
+      if (unreachable) return fail(unreachable);
+    }
+    const git = localGit(repo);
+    const commit = (rev: string) => out(git, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]);
+    const label = pr !== null ? `PR #${pr}` : branch!;
 
-  const localMain = out(localGit(repo), ["rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"]);
-  if (!localMain) return fail("local repository has no main commit");
+    // 1. Pin base B and PR head H, in one listing of the remote; fetch objects only, never FETCH_HEAD.
+    let base: string | null;
+    let prHead: string | null;
+    if (url) {
+      const pullRef = `refs/pull/${pr}/head`;
+      const wanted = ["refs/heads/main", ...(pr !== null ? [pullRef] : [])];
+      let refs;
+      try {
+        refs = remoteRefs(repo, url, wanted);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+      base = refs.get("refs/heads/main") ?? null;
+      if (!base) return fail(`${url} has no refs/heads/main`);
+      prHead = pr !== null ? (refs.get(pullRef) ?? null) : commit(branch!);
+      if (!prHead) return fail(`couldn't resolve ${label} to a commit`, { base });
+      if (!commit(base) || !commit(prHead)) {
+        landGit(repo, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, ...wanted]);
+        if (!commit(base) || !commit(prHead)) return fail(`couldn't fetch ${short(base)} and ${short(prHead)} from ${url}; they may have moved, so run again`, { base, prHead });
+      }
+    } else {
+      base = commit("refs/heads/main");
+      if (!base) return fail("local repository has no main commit");
+      prHead = commit(branch!);
+      if (!prHead) return fail(`couldn't resolve ${label} to a commit`, { base });
+    }
+    if (expectPrHead !== null && prHead !== expectPrHead) {
+      return fail(`${label} is at ${short(prHead)}, not ${short(expectPrHead)} as checked; it moved, so check it again`, { base, prHead });
+    }
 
-  let base = localMain;
-  if (url) {
-    let refs;
+    // 2. B must be main: rooted at `root` and hardware-signed along its first parents, and
+    //    every main this clone already knows must be in its history (no rollback or divergence).
+    const where = url ?? "this clone";
+    report(`checking ${where}'s main ${short(base)} from the first commit`);
+    const baseProblem = mainProblem(git, base, root);
+    if (baseProblem) return fail(`${where}'s main ${short(base)} isn't a verified main, so nothing was signed: ${baseProblem}`, { base, prHead });
+    for (const ref of ["refs/heads/main", "refs/remotes/origin/main"]) {
+      const known = commit(ref);
+      if (known && git.text(["merge-base", "--is-ancestor", known, base]).status !== 0) {
+        return fail(`${ref} (${short(known)}) isn't in the history of ${where}'s main (${short(base)}): main would roll back or diverge, so nothing was signed`, { base, prHead });
+      }
+    }
+
+    // 3. H: rooted at `root`, based on B, a valid pin, and every B..H commit signed, signed off and not hardware-signed.
+    if (prHead === base) return fail(`${label} (${short(prHead)}) is already at main (${short(base)})`, { base, prHead });
+    const headRooted = rootProblem(git, prHead, root);
+    if (headRooted) return fail(`${label}: ${headRooted}`, { base, prHead });
+    if (git.text(["merge-base", "--is-ancestor", base, prHead]).status !== 0) {
+      return fail(`${label} (${short(prHead)}) is not based on current main (${short(base)}); rebase or update the PR branch first`, { base, prHead });
+    }
+    const headPin = pinBlob(git, prHead);
+    if ("problem" in headPin) return fail(`${label}: ${headPin.problem}`, { base, prHead });
+    report(`checking commits in ${short(base)}..${short(prHead)} (${label})`);
+    const branchProblems = checkPullBranch(repo, base, prHead);
+    if (branchProblems.length) {
+      return fail(`PR branch check failed:\n  - ${branchProblems.join("\n  - ")}`, { base, prHead });
+    }
+    // The online pin check, as verify-history runs it: only when the pin changes.
+    const basePin = pinBlob(git, base);
+    if (pinCheck && ("problem" in basePin || JSON.stringify(basePin.pin) !== JSON.stringify(headPin.pin))) {
+      const problem = await pinCheck(headPin.pin);
+      if (problem) return fail(`${label}'s pin ${problem}`, { base, prHead });
+    }
+
+    // 4-6 happen in a detached worktree at B in a new private folder (mkdtemp makes it mode 700),
+    // removed whatever happens, so the caller's checkout and refs are never touched.
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-merge-")));
+    const tree = path.join(temp, "main");
+    let added = false;
+    let admin: string | null = null;
     try {
-      refs = remoteRefs(repo, url, ["refs/heads/main"]);
-    } catch (error) {
-      return fail(error instanceof Error ? error.message : String(error));
+      const add = landGit(repo, ["worktree", "add", "--quiet", "--detach", tree, base]);
+      if (add.status !== 0) return fail(`couldn't make a temporary worktree at ${short(base)}: ${add.stderr.trim()}`, { base, prHead });
+      added = true;
+      // Its own folder under <common dir>/worktrees/: the only registration a failed removal may delete by hand.
+      const own = out(localGit(tree), ["rev-parse", "--absolute-git-dir"]);
+      const common = out(localGit(tree), ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+      if (!own || !common || path.dirname(fs.realpathSync(own)) !== path.join(fs.realpathSync(common), "worktrees")) {
+        return fail(`the temporary worktree's git folder (${own ?? "unknown"}) isn't directly under ${common ?? "the repository"}/worktrees`, { base, prHead });
+      }
+      admin = fs.realpathSync(own);
+      return await mergeIn(tree, base, prHead);
+    } finally {
+      if (added) {
+        const removed = landGit(repo, ["worktree", "remove", "--force", "--force", tree]);
+        if (removed.status !== 0 && admin) fs.rmSync(admin, { recursive: true, force: true });
+      }
+      fs.rmSync(temp, { recursive: true, force: true });
     }
-    const remoteMain = refs.get("refs/heads/main") ?? null;
-    if (!remoteMain) return fail(`${url} has no refs/heads/main`);
-    if (remoteMain !== localMain) {
-      return fail(`local main (${short(localMain)}) differs from ${url}'s main (${short(remoteMain)}); sync main first`);
+  }
+
+  async function mergeIn(tree: string, base: string, prHead: string): Promise<LandPrResult> {
+    const git = localGit(tree);
+    const headTree = out(git, ["rev-parse", "--verify", "--quiet", `${prHead}^{tree}`]);
+
+    // 4. Merge --no-ff --no-commit; the index and the files on disk must both be exactly H's tree (no evil merges).
+    const merge = landGit(tree, ["merge", "--no-ff", "--no-commit", prHead]);
+    if (merge.status !== 0) return fail(`merge failed (conflicts?): ${merge.stderr.trim() || merge.stdout.trim()}`, { base, prHead });
+    const indexTree = landGit(tree, ["write-tree"]);
+    const files = compareWorktree(git, prHead);
+    if (!headTree || indexTree.status !== 0 || indexTree.stdout.trim() !== headTree || files.refused || files.differs.length) {
+      const why = files.refused ?? (files.differs.length ? `${files.differs.slice(0, 5).join(", ")} differ on disk` : "the index isn't its tree");
+      return fail(`merged tree differs from PR head ${short(prHead)} (evil-merge guard tripped: ${why}); nothing was signed`, { base, prHead });
     }
-    base = remoteMain;
-  }
 
-  // 2. Pin PR head H.
-  let prHead: string | null = null;
-  let label = branch ?? "";
-  if (pr !== null) {
-    label = `PR #${pr}`;
-    const fetched = gitRun(repo, ["fetch", "--quiet", "--no-tags", url!, `refs/pull/${pr}/head`]);
-    if (fetched.status !== 0) return fail(`couldn't fetch refs/pull/${pr}/head from ${url}: ${fetched.stderr.trim()}`, { base });
-    prHead = out(localGit(repo), ["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"]);
-  } else {
-    prHead = out(localGit(repo), ["rev-parse", "--verify", "--quiet", `${branch}^{commit}`]);
-  }
-  if (!prHead) return fail(`couldn't resolve ${label} to a commit`, { base });
+    // 5. Commit with hardware YubiKey signature.
+    const commitMessage = message ?? (pr !== null ? `Merge pull request #${pr} (${short(prHead)})` : `Merge branch '${branch}' (${short(prHead)})`);
+    const signArgs = [
+      "-c", "gpg.format=ssh",
+      "-c", `gpg.ssh.program=${sshProgram}`,
+      ...(signingKey ? ["-c", `user.signingkey=${signingKey}`] : []),
+      "commit", "-S", "-m", commitMessage,
+    ];
+    report(`signing merge commit (${signingKey ? `key: ${signingKey}` : "configured git signing key"})`);
+    if (pinFile !== null || securityKey(signingKey)) report(TOUCH);
+    // With a PIN file, ssh-keygen asks scripts/askpass-pin.sh, never a terminal; the file's path is all that's passed.
+    // At a terminal, its stdin and stderr carry the PIN and touch prompts; stdout stays captured (--json).
+    const committed = pinFile !== null
+      ? landGit(tree, signArgs, { env: { SSH_ASKPASS: ASKPASS, SSH_ASKPASS_REQUIRE: "force", BLACKSAND_PIN_FILE: pinFile } })
+      : landGit(tree, signArgs, { stdio: interactive ? ["inherit", "pipe", "inherit"] : "pipe" });
+    burnPin();
+    if (committed.status !== 0) {
+      const detail = (committed.stderr ?? "").trim() || (committed.stdout ?? "").trim() || `git exited ${committed.status ?? "with signal"}`;
+      return fail(`signing merge commit failed: ${detail}`, { base, prHead });
+    }
 
-  // 3. Require clean base ancestry (B ancestor of H, B != H).
-  if (prHead === base) return fail(`${label} (${short(prHead)}) is already at main (${short(base)})`, { base, prHead });
-  if (localGit(repo).text(["merge-base", "--is-ancestor", base, prHead]).status !== 0) {
-    return fail(`${label} (${short(prHead)}) is not based on current main (${short(base)}); rebase or update the PR branch first`, { base, prHead });
-  }
+    // The commit itself: H's tree, parents exactly B then H, and signed by a key B's .allowed_signers lists.
+    const mergeCommit = out(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    if (!mergeCommit) return fail("merge commit could not be read back; nothing was pushed", { base, prHead });
+    const parents = (out(git, ["rev-list", "--parents", "-n", "1", mergeCommit]) ?? "").split(" ").slice(1);
+    if (out(git, ["rev-parse", "--verify", "--quiet", `${mergeCommit}^{tree}`]) !== headTree || parents.length !== 2 || parents[0] !== base || parents[1] !== prHead) {
+      return fail(`merge commit ${short(mergeCommit)} isn't ${short(prHead)}'s tree with parents ${short(base)} then ${short(prHead)}; nothing was pushed`, { base, prHead });
+    }
+    const signed = checkHistory(git, { tip: mergeCommit, start: base });
+    if (!("commits" in signed)) {
+      return fail(`merge commit failed verification, so nothing was pushed (${signed.message}). Ensure --signing-key / BLACKSAND_MAINTAINER_KEY points to your hardware YubiKey in .allowed_signers.`, { base, prHead });
+    }
 
-  // 4. Verify every commit in B..H (signed, DCO, two-key custody).
-  report(`checking commits in ${short(base)}..${short(prHead)} (${label})`);
-  const branchProblems = checkPullBranch(repo, base, prHead);
-  if (branchProblems.length) {
-    return fail(`PR branch check failed:\n  - ${branchProblems.join("\n  - ")}`, { base, prHead });
-  }
+    if (noPush) {
+      report(`signed and checked ${mergeCommit} (--no-push): nothing was pushed and no ref points at it, so git gc removes it after its prune window`);
+      return { landed: true, pushed: false, base, prHead, mergeCommit, problem: null };
+    }
 
-  // 5. Merge --no-ff --no-commit and mechanically assert zero diff against H (no evil merges).
-  const merge = gitRun(repo, ["merge", "--no-ff", "--no-commit", prHead]);
-  if (merge.status !== 0) {
-    gitRun(repo, ["merge", "--abort"]);
-    return fail(`merge failed (conflicts?): ${merge.stderr.trim() || merge.stdout.trim()}`, { base, prHead });
+    // 6. Push exact SHA via pushMain, which runs the full verify-history first.
+    const pushed = await pushMain({ repo: tree, url: url!, root, pinCheck, report });
+    if (!pushed.pushed || pushed.problem) {
+      return { landed: true, pushed: pushed.pushed, base, prHead, mergeCommit, problem: pushed.problem ?? "push failed" };
+    }
+    return { landed: true, pushed: true, base, prHead, mergeCommit, problem: null };
   }
-  const treeDiff = gitRun(repo, ["diff", "--quiet", "--cached", prHead]);
-  const wtDiff = gitRun(repo, ["diff", "--quiet", prHead]);
-  if (treeDiff.status !== 0 || wtDiff.status !== 0) {
-    gitRun(repo, ["merge", "--abort"]);
-    return fail(`merged tree differs from PR head ${short(prHead)} (evil-merge guard tripped); aborted`, { base, prHead });
-  }
-
-  // 6. Commit with hardware YubiKey signature.
-  const commitMessage = message ?? (pr !== null ? `Merge pull request #${pr} (${short(prHead)})` : `Merge branch '${branch}' (${short(prHead)})`);
-  const signArgs = [
-    "-c", "gpg.format=ssh",
-    "-c", `gpg.ssh.program=${sshProgram}`,
-    ...(signingKey ? ["-c", `user.signingkey=${signingKey}`] : []),
-    "commit", "-S", "-m", commitMessage,
-  ];
-  report(`signing merge commit on main (${signingKey ? `key: ${signingKey}` : "configured git signing key"})`);
-  const committed = interactive ? gitRunInherit(repo, signArgs) : gitRun(repo, signArgs);
-  if (committed.status !== 0) {
-    gitRun(repo, ["merge", "--abort"]);
-    const detail = (typeof committed.stderr === "string" ? committed.stderr.trim() : "")
-      || (typeof committed.stdout === "string" ? committed.stdout.trim() : "")
-      || `git exited ${committed.status ?? "with signal"}`;
-    return fail(`signing merge commit failed: ${detail}`, { base, prHead });
-  }
-
-  const mergeCommit = out(localGit(repo), ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-  if (!mergeCommit) {
-    gitRun(repo, ["reset", "--hard", base]);
-    return fail("merge commit could not be read back; rolled back main", { base, prHead });
-  }
-
-  // 7. Verify the resulting first-parent history with verifyHistory BEFORE pushing (rolls back if wrong key signed it!).
-  const checked = await verifyHistory({ repo, root, expectHead: mergeCommit, since: base, pinCheck: noPush ? pinCheck : null });
-  for (const check of checked.checks) report(`${check.ok ? "ok  " : "FAIL"} ${check.id}: ${check.text}`);
-  if (checked.result !== "passed") {
-    gitRun(repo, ["reset", "--hard", base]);
-    const failed = checked.checks.filter((c) => !c.ok).map((c) => `${c.id}: ${c.text}`).join("; ");
-    return fail(`merge commit failed verification and was rolled back to ${short(base)} (${failed}). Ensure --signing-key / BLACKSAND_MAINTAINER_KEY points to your hardware YubiKey in .allowed_signers.`, { base, prHead });
-  }
-
-  if (noPush) {
-    report(`landed locally at ${mergeCommit} (--no-push); push with scripts/push-main.ts when ready`);
-    return { landed: true, pushed: false, base, prHead, mergeCommit, problem: null };
-  }
-
-  // 8. Push exact SHA via pushMain.
-  const pushed = await pushMain({ repo, url: url!, root, pinCheck, report });
-  if (!pushed.pushed || pushed.problem) {
-    return { landed: true, pushed: pushed.pushed, base, prHead, mergeCommit, problem: pushed.problem ?? "push failed" };
-  }
-  return { landed: true, pushed: true, base, prHead, mergeCommit, problem: null };
 }
 
-const USAGE = "usage: node scripts/land-pr.ts (--pr N | --branch REF) [--repo DIR] [--url URL] [--root <sha>] [--signing-key KEY] [--ssh-program BIN] [--message TEXT] [--no-push] [--no-pin-check]";
+const USAGE = "usage: node scripts/land-pr.ts (--pr N | --branch REF) [--repo DIR] [--url URL] [--root <sha>] [--expect-pr-head <sha>] [--signing-key KEY] [--ssh-program BIN] [--message TEXT] [--pin-file FILE] [--no-push] [--no-pin-check]";
+
+const OPTIONS = {
+  pr: { type: "string" },
+  branch: { type: "string" },
+  "expect-pr-head": { type: "string" },
+  repo: { type: "string" },
+  url: { type: "string" },
+  root: { type: "string" },
+  "signing-key": { type: "string" },
+  "ssh-program": { type: "string" },
+  message: { type: "string" },
+  "pin-file": { type: "string" },
+  "no-push": { type: "boolean", default: false },
+  "no-pin-check": { type: "boolean", default: false },
+} as const;
 
 export async function main(
   argv: readonly string[],
@@ -291,53 +496,51 @@ export async function main(
   cwd = process.cwd(),
   pinCheck: PinCheck = trustedPinCheck(),
 ): Promise<number> {
-  let values;
+  // A PIN file that passes its checks is one-use: deleted however this ends, even on a command line that
+  // doesn't parse (read leniently for that). One that fails the checks is never touched.
+  const named = looseOption(argv, OPTIONS, "pin-file");
+  const pinFile = named !== null ? localPath(named, cwd) : null;
+  const checkedPin = pinFile !== null && pinFileProblem(pinFile) === null;
   try {
-    ({ values } = parseArgs({
-      args: [...argv],
-      options: {
-        pr: { type: "string" },
-        branch: { type: "string" },
-        repo: { type: "string" },
-        url: { type: "string" },
-        root: { type: "string" },
-        "signing-key": { type: "string" },
-        "ssh-program": { type: "string" },
-        message: { type: "string" },
-        "no-push": { type: "boolean", default: false },
-        "no-pin-check": { type: "boolean", default: false },
-      },
-    }));
-  } catch (error) {
-    io.err(`${error instanceof Error ? error.message : String(error)}\n${USAGE}\n`);
-    return 2;
-  }
-  const bad = (why: string) => (io.err(`${why}\n${USAGE}\n`), 2);
-  if ((values.pr === undefined) === (values.branch === undefined)) return bad("specify exactly one of --pr <number> or --branch <ref>");
-  if (values.pr !== undefined && !/^\d+$/.test(values.pr)) return bad("--pr takes a pull request number");
-  const root = values.root ?? GENESIS_ROOT;
-  if (!SHA.test(root)) return bad("--root takes a full commit SHA");
-  if (!values["no-push"] && !values.url) return bad("--url is required unless --no-push is set");
+    let values;
+    try {
+      ({ values } = parseArgs({ args: [...argv], options: OPTIONS }));
+    } catch (error) {
+      io.err(`${error instanceof Error ? error.message : String(error)}\n${USAGE}\n`);
+      return 2;
+    }
+    const bad = (why: string) => (io.err(`${why}\n${USAGE}\n`), 2);
+    if ((values.pr === undefined) === (values.branch === undefined)) return bad("specify exactly one of --pr <number> or --branch <ref>");
+    if (values.pr !== undefined && !/^\d+$/.test(values.pr)) return bad("--pr takes a pull request number");
+    const root = values.root ?? GENESIS_ROOT;
+    if (!SHA.test(root)) return bad("--root takes a full commit SHA");
+    if (values["expect-pr-head"] !== undefined && !SHA.test(values["expect-pr-head"])) return bad("--expect-pr-head takes a full commit SHA");
+    if (!values["no-push"] && !values.url) return bad("--url is required unless --no-push is set");
 
-  const result = await landPr({
-    repo: path.resolve(cwd, values.repo ?? "."),
-    url: values.url ?? null,
-    root,
-    pr: values.pr !== undefined ? Number(values.pr) : null,
-    branch: values.branch ?? null,
-    signingKey: values["signing-key"] ?? process.env.BLACKSAND_MAINTAINER_KEY ?? null,
-    sshProgram: values["ssh-program"] ?? "ssh-keygen",
-    message: values.message ?? null,
-    noPush: values["no-push"],
-    pinCheck: values["no-pin-check"] ? null : pinCheck,
-    report: (line) => io.out(`${line}\n`),
-  });
-  if (result.problem) {
-    io.err(`land-pr failed: ${result.problem}\n`);
-    return 1;
+    const result = await landPr({
+      repo: path.resolve(cwd, values.repo ?? "."),
+      url: values.url ?? null,
+      root,
+      pr: values.pr !== undefined ? Number(values.pr) : null,
+      branch: values.branch ?? null,
+      expectPrHead: values["expect-pr-head"] ?? null,
+      signingKey: signingKeyPath(values["signing-key"] ?? process.env.BLACKSAND_MAINTAINER_KEY ?? null, cwd),
+      sshProgram: programPath(values["ssh-program"] ?? "ssh-keygen", cwd),
+      message: values.message ?? null,
+      noPush: values["no-push"],
+      pinFile,
+      pinCheck: values["no-pin-check"] ? null : pinCheck,
+      report: (line) => io.out(`${line}\n`),
+    });
+    if (result.problem) {
+      io.err(`land-pr failed: ${result.problem}\n`);
+      return 1;
+    }
+    io.out(result.pushed ? `landed ${result.prHead} onto main as ${result.mergeCommit} and pushed to ${values.url}\n` : `signed and checked merge ${result.mergeCommit} of ${result.prHead}; not pushed\n`);
+    return 0;
+  } finally {
+    if (checkedPin) fs.rmSync(pinFile, { force: true });
   }
-  io.out(`landed ${result.prHead} onto main as ${result.mergeCommit}${result.pushed ? ` and pushed to ${values.url}` : " (local only)"}\n`);
-  return 0;
 }
 
 if (import.meta.main) process.exitCode = await main(process.argv.slice(2));

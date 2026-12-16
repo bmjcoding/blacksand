@@ -69,8 +69,13 @@ test("CONTRIBUTING documents Option A local PR landings with pinned SHAs, two-ke
   assert.match(guide, /both recorded as SHAs, never a branch that can move/);
   assert.match(guide, /scripts\/land-pr\.ts/);
   assert.match(guide, /git merge --no-ff --no-commit <head>/);
-  assert.match(guide, /git diff --exit-code <head> HEAD/);
-  assert.match(guide, /if `main` moved since the test, the maintainer lands on the new `main`,\s+runs the test tiers again on the result, and only then pushes/);
+  assert.match(guide, /the index\s+\(`git write-tree`\) must be exactly the head's tree and the files on disk the head's, file by file/);
+  assert.match(guide, /its tree is the head's, its parents are exactly the base then the head/);
+  assert.match(guide, /a remote serving an older or diverged\s+`main` is refused/);
+  assert.match(guide, /If `main` moved since\s+the test, the base is no longer an ancestor of the head and landing refuses: update the PR branch onto\s+the new `main`, run the test tiers again, then land/);
+  assert.match(guide, /temporary detached worktree at the base, in a new private folder \(mode 700\)/);
+  assert.match(guide, /Your checkout is never switched, reset or updated/);
+  assert.match(guide, /`blacksand merge <PR> --pin-file <file>`/);
   assert.match(guide, /with `--repo <clone>` when the pull request's objects are in another\s+clone/);
   assert.match(guide, /Never sign branch or PR commits with a\s+hardware key listed in `\.allowed_signers`/);
 });
