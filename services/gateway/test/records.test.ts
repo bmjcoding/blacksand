@@ -9,6 +9,7 @@ import { afterEach, test } from "node:test";
 
 import { realFs } from "../src/atomic.ts";
 import { type RecordsOptions, Records, RecordsUnavailable, ZERO_HASH, formatLine, segmentName, sha256 } from "../src/records.ts";
+import { unflushedFs } from "./fixture.ts";
 
 const dirs: string[] = [];
 const open: Records[] = [];
@@ -31,7 +32,7 @@ function recordsDir(): string {
 /** One clock for every open in a file: a reopen continues it, as real time would (record time never goes back). */
 let clock = T0;
 function openRecords(dir: string, extra: Partial<RecordsOptions> = {}): Records {
-  const records = Records.open({ dir, segmentBytes: 1 << 20, reserveBytes: 1, lineBytes: 1024, now: () => (clock += 1000), freeBytes: () => 1 << 30, ...extra });
+  const records = Records.open({ dir, segmentBytes: 1 << 20, reserveBytes: 1, lineBytes: 1024, now: () => (clock += 1000), freeBytes: () => 1 << 30, fs: unflushedFs, ...extra });
   open.push(records);
   return records;
 }
@@ -45,7 +46,7 @@ const reopen = (records: Records, dir: string, extra: Partial<RecordsOptions> = 
 // Breaks if: keys follow the caller's order, bindings are mixed into the payload, or the chain hashes other bytes.
 test("lines have the fixed key order and chain to the previous exact line", () => {
   const dir = recordsDir();
-  const records = openRecords(dir);
+  const records = openRecords(dir, { fs: realFs });
   assert.deepEqual(records.head, { seq: 1, hash: sha256(Buffer.from(`${GENESIS}\n`)) });
   assert.equal(records.torn, null);
   const written = records.append({ op: "messages", requestId: "q1", event: "accept", id: "c1", session: "s1", kind: "call", run: "r1", iss: "iss-a" });

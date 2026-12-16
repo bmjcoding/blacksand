@@ -10,6 +10,7 @@ import { type FsOps, realFs } from "../src/atomic.ts";
 import { readJournal } from "../src/journal.ts";
 import { RecordsCorrupt, RecordsUnavailable, ZERO_HASH, segmentName } from "../src/records.ts";
 import { type GatewayState, archiveRecords, initState, migrateLegacyKills, openState } from "../src/state.ts";
+import { unflushedFs } from "./fixture.ts";
 
 const dirs: string[] = [];
 const states: GatewayState[] = [];
@@ -26,7 +27,7 @@ const T0 = Date.UTC(2026, 0, 1);
 /** One clock for the file, given to initState too (N3-3): a reopen continues it, as real time would (record time never goes back). */
 let clock = T0;
 const opts = (extra: Partial<Parameters<typeof openState>[1]> = {}) => {
-  return { segmentBytes: 1 << 20, reserveBytes: 1, lineBytes: 1024, now: () => (clock += 1000), freeBytes: () => 1 << 30, ...extra };
+  return { segmentBytes: 1 << 20, reserveBytes: 1, lineBytes: 1024, now: () => (clock += 1000), freeBytes: () => 1 << 30, fs: unflushedFs, ...extra };
 };
 const openTracked = (dir: string, extra: Partial<Parameters<typeof openState>[1]> = {}) => {
   const state = openState(dir, opts(extra));
@@ -66,7 +67,7 @@ test("initState creates the layout once, privately", () => {
 // Breaks if: open skips the genesis, or the pieces are not wired to the directory.
 test("openState opens an initialized directory", () => {
   const dir = path.join(parent(), "state");
-  const { volumeId } = initState(dir, { now: () => (clock += 1000) });
+  const { volumeId } = initState(dir, { now: () => (clock += 1000), fs: unflushedFs });
   const state = openTracked(dir);
   assert.equal(state.volumeId, volumeId);
   assert.equal(state.records.head.seq, 1);
@@ -82,7 +83,7 @@ test("openState opens an initialized directory", () => {
 test("openState refuses a damaged or foreign state directory", () => {
   const fresh = () => {
     const dir = path.join(parent(), "state");
-    return { dir, ...initState(dir, { now: () => (clock += 1000) }) };
+    return { dir, ...initState(dir, { now: () => (clock += 1000), fs: unflushedFs }) };
   };
   {
     const { dir } = fresh();
@@ -126,7 +127,7 @@ test("openState refuses a damaged or foreign state directory", () => {
 /** A state directory with many small segments, one of them ending in a fragment marked by the next start. */
 function stateWithSegments() {
   const dir = path.join(parent(), "state");
-  initState(dir, { now: () => (clock += 1000) });
+  initState(dir, { now: () => (clock += 1000), fs: unflushedFs });
   const small = { segmentBytes: 600, lineBytes: 300 };
   let state = openTracked(dir, small);
   state.records.append({ kind: "start", event: "start", torn: null });
@@ -134,7 +135,7 @@ function stateWithSegments() {
   // Tear the next line: ten bytes land, then the write fails.
   let armed = false;
   const tearing: FsOps = {
-    ...realFs,
+    ...unflushedFs,
     write: (fd, data, offset, length) => {
       if (!armed) return realFs.write(fd, data, offset, length);
       armed = false;
@@ -169,7 +170,7 @@ test("archiveRecords moves whole segments and leaves a verifiable anchor", () =>
   const tornSeq = Number(tornSegment.slice(0, 20));
 
   // Through a seq in the middle of the segment after the torn one: only whole segments up to the torn one move.
-  const { moved, anchor } = archiveRecords(dir, tornSeq + 1, dest, { lineBytes: small.lineBytes });
+  const { moved, anchor } = archiveRecords(dir, tornSeq + 1, dest, { lineBytes: small.lineBytes, fs: unflushedFs });
   assert.deepEqual(moved, before.filter((name) => name <= tornSegment));
   assert.ok(anchor && anchor.seq === tornSeq);
   assert.deepEqual(fs.readdirSync(dest).sort(), moved);
@@ -187,7 +188,7 @@ test("archiveRecords moves whole segments and leaves a verifiable anchor", () =>
   const leftover = moved.at(-1) as string;
   fs.copyFileSync(path.join(dest, leftover), path.join(records, leftover));
   assert.throws(() => openTracked(dir, small), (e: unknown) => e instanceof RecordsCorrupt && e.code === "interrupted_archive");
-  assert.deepEqual(archiveRecords(dir, anchor.seq, dest, { lineBytes: small.lineBytes }).moved, []);
+  assert.deepEqual(archiveRecords(dir, anchor.seq, dest, { lineBytes: small.lineBytes, fs: unflushedFs }).moved, []);
   assert.ok(!fs.existsSync(path.join(records, leftover)));
   assert.doesNotThrow(() => openTracked(dir, small));
   states.splice(0).forEach((s) => s.records.close());
@@ -195,7 +196,7 @@ test("archiveRecords moves whole segments and leaves a verifiable anchor", () =>
   // The final segment never moves.
   const head = openTracked(dir, small).records.head.seq;
   states.splice(0).forEach((s) => s.records.close());
-  archiveRecords(dir, head + 100, dest, { lineBytes: small.lineBytes });
+  archiveRecords(dir, head + 100, dest, { lineBytes: small.lineBytes, fs: unflushedFs });
   assert.ok(fs.readdirSync(records).some((name) => name.endsWith(".jsonl")));
   assert.doesNotThrow(() => openTracked(dir, small));
 });
@@ -205,7 +206,7 @@ test("archiveRecords moves whole segments and leaves a verifiable anchor", () =>
 // Breaks if: an id maps to zero or two issuers, a run and its session map apart, or a restore is ignored.
 test("migrateLegacyKills maps live kills to one issuer each", () => {
   const dir = path.join(parent(), "state");
-  initState(dir, { now: () => (clock += 1000) });
+  initState(dir, { now: () => (clock += 1000), fs: unflushedFs });
   const journalFile = path.join(dir, "journal.jsonl");
   const legacy = path.join(parent(), "kills.jsonl");
   const at = "2025-06-01T00:00:00.000Z";
@@ -231,25 +232,25 @@ test("migrateLegacyKills maps live kills to one issuer each", () => {
   states.length = 0;
   const taintAt = readJournal(journalFile)[0]!.at;
 
-  assert.throws(() => migrateLegacyKills(legacy, [...mapping, { prefix: "a", iss: "iss-x" }], journalFile), /matches 2 prefixes/);
-  assert.throws(() => migrateLegacyKills(legacy, [mapping[0] as { prefix: string; iss: string }], journalFile), /matches 0 prefixes/);
+  assert.throws(() => migrateLegacyKills(legacy, [...mapping, { prefix: "a", iss: "iss-x" }], journalFile, { fs: unflushedFs }), /matches 2 prefixes/);
+  assert.throws(() => migrateLegacyKills(legacy, [mapping[0] as { prefix: string; iss: string }], journalFile, { fs: unflushedFs }), /matches 0 prefixes/);
   assert.equal(readJournal(journalFile).length, 1, "a refused migration writes nothing");
 
-  assert.deepEqual(migrateLegacyKills(legacy, mapping, journalFile), { migrated: 3 });
+  assert.deepEqual(migrateLegacyKills(legacy, mapping, journalFile, { fs: unflushedFs }), { migrated: 3 });
   assert.deepEqual(readJournal(journalFile), [
     { op: "taint-session", iss: "iss-a", id: "a-ses-1", actor: "gateway", at: taintAt, reason: "untrusted_output", by: "read_logs" },
     { op: "kill-session", iss: "iss-a", id: "a-ses-1", actor: "owner", at, reason: "operator" },
     { op: "kill-run", iss: "iss-a", id: "a-run-1", actor: "owner", at, reason: "operator", sessionId: "a-ses-1" },
     { op: "kill-run", iss: "iss-b", id: "b-run-2", actor: "owner", at, reason: "operator" },
   ]);
-  assert.deepEqual(migrateLegacyKills(legacy, mapping, journalFile), { migrated: 0 }, "a rerun adds nothing");
+  assert.deepEqual(migrateLegacyKills(legacy, mapping, journalFile, { fs: unflushedFs }), { migrated: 0 }, "a rerun adds nothing");
 
   fs.writeFileSync(legacy, `${JSON.stringify({ op: "kill-run", id: "a-run-9", sessionId: "b-ses-9", at, reason: "x" })}\n`);
-  assert.throws(() => migrateLegacyKills(legacy, mapping, journalFile), /different issuers/);
+  assert.throws(() => migrateLegacyKills(legacy, mapping, journalFile, { fs: unflushedFs }), /different issuers/);
   fs.writeFileSync(legacy, `${JSON.stringify({ op: "kill-session", id: "a-ses-9", at, reason: "x" })}`);
-  assert.throws(() => migrateLegacyKills(legacy, mapping, journalFile), /unterminated/);
+  assert.throws(() => migrateLegacyKills(legacy, mapping, journalFile, { fs: unflushedFs }), /unterminated/);
   fs.writeFileSync(legacy, `${JSON.stringify({ op: "kill-sessions", id: "a-ses-9", at, reason: "x" })}\n`);
-  assert.throws(() => migrateLegacyKills(legacy, mapping, journalFile), /damaged/);
+  assert.throws(() => migrateLegacyKills(legacy, mapping, journalFile, { fs: unflushedFs }), /damaged/);
 });
 
 // N3-3 (Neon round 3, #3): the file's tests give initState the same test clock their opens use, so a genesis line is never
@@ -257,7 +258,7 @@ test("migrateLegacyKills maps live kills to one issuer each", () => {
 test("N3-3 initState is stamped by the test clock, so opens after it are never behind", () => {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "state-clock-")), "state");
   const at = (clock += 1000);
-  initState(dir, { now: () => at });
+  initState(dir, { now: () => at, fs: unflushedFs });
   const state = openTracked(dir);
   assert.equal(Date.parse([...state.records.replay()][0]!.record.t), at);
   assert.ok(state.records.lastTime <= clock + 1000, "the open's clock is not behind the genesis line");
@@ -269,7 +270,7 @@ test("N3-3 initState is stamped by the test clock, so opens after it are never b
 // Breaks if: setgid alone stops the gateway, or the check is loosened to allow group or other access.
 test("K3S-F2 the state directory tolerates the setgid bit alone, never group access", { skip: process.platform === "win32" }, () => {
   const dir = path.join(parent(), "state");
-  initState(dir, { now: () => (clock += 1000) });
+  initState(dir, { now: () => (clock += 1000), fs: unflushedFs });
   fs.chmodSync(dir, 0o2700);
   if ((fs.statSync(dir).mode & 0o2000) === 0) return; // this file system does not keep setgid on a directory for this user
   openTracked(dir);

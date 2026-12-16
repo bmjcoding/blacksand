@@ -77,7 +77,7 @@ function faultyFs() {
 /** One clock for the file: a reopen continues it, as real time would (record time never goes back). */
 let clock = T0;
 function openRecords(dir: string, extra: Partial<RecordsOptions> = {}): Records {
-  const records = Records.open({ dir, segmentBytes: 1 << 20, reserveBytes: 1, lineBytes: 1024, now: () => (clock += 1000), freeBytes: () => 1 << 30, ...extra });
+  const records = Records.open({ dir, segmentBytes: 1 << 20, reserveBytes: 1, lineBytes: 1024, now: () => (clock += 1000), freeBytes: () => 1 << 30, fs: unflushedFs, ...extra });
   open.push(records);
   return records;
 }

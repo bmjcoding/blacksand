@@ -15,9 +15,10 @@ import type { GatewayConfig } from "../src/config.ts";
 import { newRunId, newRunKey, runKeySha256, type Ed25519Authority, type RunGrants } from "../src/ed25519-jwt.ts";
 import type { MintPost } from "../src/git-custody.ts";
 import type { IssuerPublisher, IssuerSnapshot } from "../src/issuers.ts";
+import type { BindSystem } from "../src/listen.ts";
 import { contractSha256, validatePolicy, type GatewayPolicy } from "../src/policy.ts";
 import { LOGIN_HEADER, startGateway, type GatewayServer } from "../src/server.ts";
-import { IMAGE, LOAD, examplePolicy, signer, stateDir, unflushedFs, type RawPolicy } from "./fixture.ts";
+import { IMAGE, LOAD, examplePolicy, noAclSystem, signer, stateDir, unflushedFs, type RawPolicy } from "./fixture.ts";
 import { SHARED_LEAF, testRoot } from "./test-root.ts";
 import { ADMIN, SETUP_A, TEST_CA, UA, freePorts, messagesStream, vendor, type Vendor, type VendorHandler } from "./stack.ts";
 
@@ -97,6 +98,8 @@ export interface PathsOptions {
   dir?: string;
   /** The stub App's mint call (Git tests); the service would mint through the checked transport. */
   gitPost?: MintPost;
+  /** Bind system checks (default noAclSystem; pass realSystem to exercise real macOS ACL checks). */
+  system?: BindSystem;
 }
 
 const BASE_GRANTS = (billing: string, models: string[], operations: string[]): RunGrants => ({ allowedTools: [], allowedModels: models, billing: [billing], operations, egress: [], intranet: [], creditFallback: false, repos: {} });
@@ -157,7 +160,7 @@ async function build(v: Vendor, o: PathsOptions): Promise<Paths> {
   delete lab.jwksUrl;
   raw.network.destinations = raw.network.destinations.filter((d: { host: string }) => d.host !== "issuer.example").map((d: { host: string; port: number }) => (d.host === "api.anthropic.com" ? { host: d.host, port: v.port } : d));
   raw.network.destinations.push({ host: "chatgpt.com", port: 443 });
-  raw.principals = Object.fromEntries(ISSUERS.map((iss) => [iss, { ...structuredClone(lab), listener: PATH_OF[iss], prefix: PREFIX[iss], audience: signers[iss].audience, jwks: signers[iss].jwks(), controlSha256: sha(BEARER[iss]), grants: GRANTS[iss] }]));
+  raw.principals = Object.fromEntries(ISSUERS.map((iss) => [iss, { ...structuredClone(lab), listener: PATH_OF[iss], prefix: PREFIX[iss], audience: signers[iss].audience, jwks: signers[iss].jwks(), controlSha256: sha(BEARER[iss]), grants: structuredClone(GRANTS[iss]) }]));
   const route = raw.providers.anthropic.routes.messages;
   delete route.fixtures;
   route.url = `https://api.anthropic.com:${v.port}/v1/messages?beta=true`;
@@ -184,7 +187,7 @@ async function build(v: Vendor, o: PathsOptions): Promise<Paths> {
   const loopback = { internalCidrs: [], protectedCidrs: [], allowLoopback: true as const };
   const publisher = o.standing instanceof FakePublisher ? o.standing : null;
   const gateway = await startGateway({
-    config, policy, policySha256: "f".repeat(64), now, resolve: async () => ["127.0.0.1"], upstreamCa: TEST_CA, fs: unflushedFs,
+    config, policy, policySha256: "f".repeat(64), now, resolve: async () => ["127.0.0.1"], upstreamCa: TEST_CA, fs: unflushedFs, system: o.system ?? noAclSystem,
     rules: { public: { private: false, ...loopback }, internal: { private: true, ...loopback } }, ...(publisher ? { publisher: () => publisher } : {}),
     ...(o.gitPost ? { gitPost: o.gitPost } : {}),
   });

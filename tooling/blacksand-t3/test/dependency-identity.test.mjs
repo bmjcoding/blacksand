@@ -56,7 +56,7 @@ test("lockIdentities keys registry packages by their bytes; lockPackages is stil
   assert.equal(registryIntegrity({}), null);
 });
 
-test("the age gate calls a changed integrity for a version both lockfiles have a substitution, and checks new ones against the registry", async () => {
+test("the age gate calls a changed integrity for a version both lockfiles have a substitution, and checks new ones against the registry", async (t) => {
   const base = lockfileOf({ "is-number@7.0.0": "sha512-b3JpZ2luYWw=" });
   // Same version, other bytes, nothing "added".
   const swapped = await dependencyAgeGate(base, lockfileOf({ "is-number@7.0.0": "sha512-c3dhcHBlZA==" }));
@@ -64,7 +64,7 @@ test("the age gate calls a changed integrity for a version both lockfiles have a
   assert.equal(swapped.added, 0);
   assert.deepEqual(swapped.substituted, [{ pkg: "is-number@7.0.0", why: "resolved to sha512-c3dhcHBlZA==, not sha512-b3JpZ2luYWw= as before" }]);
 
-  mockFetch({
+  mockFetch(t, {
     "https://registry.npmjs.org/dep-identity": () =>
       new Response(JSON.stringify({ versions: { "1.0.0": { dist: { integrity: "sha512-cmVhbA==" } }, "2.0.0": { dist: { integrity: "sha512-dHdv" } } }, time: { "1.0.0": ago(30), "2.0.0": ago(30) } }), { status: 200 }),
   });

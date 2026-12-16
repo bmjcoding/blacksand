@@ -78,7 +78,7 @@ export function removeTree(dir: string): void {
 
 /**
  * Runs `node --test` on `files` in its own process group, with a private TMPDIR, then exits with its status. `report` gets the
- * time a run took that wasn't stopped by a signal. A first SIGINT or SIGTERM goes to the whole group; a second, or the runner's
+ * time a run took that wasn't stopped by a signal. A first SIGINT, SIGTERM or SIGHUP (the terminal closing) goes to the whole group; a second, or the runner's
  * exit after one, ends the run with 128 + the signal's number. However it ends, the group is SIGKILLed before the root is
  * removed, so nothing left running writes into it as it goes.
  */
@@ -104,7 +104,7 @@ export function runTests(files: string[], options: string[], report: (ms: number
   };
   let stopped: NodeJS.Signals | null = null;
   const stoppedStatus = () => 128 + os.constants.signals[stopped!];
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => {
       if (stopped) return finish(stoppedStatus());
       stopped = signal;

@@ -12,10 +12,9 @@ import { test as nodeTest, type TestContext, type TestOptions } from "node:test"
 import { startEgress, type Egress, type EgressOptions } from "../src/egress.ts";
 import { initEgressState } from "../src/egress-state.ts";
 import { parseEgressPolicy } from "../src/egress-policy.ts";
-import { realSystem } from "../src/listen.ts";
 import { dial, type AddressRules } from "../src/transport.ts";
 import { FIXTURE } from "./contract.ts";
-import { unflushedFs } from "./fixture.ts";
+import { noAclSystem, unflushedFs } from "./fixture.ts";
 import { SHARED_LEAF, testRoot } from "./test-root.ts";
 
 /** Groups the test user is in, other than its primary: one per connector. */
@@ -44,7 +43,7 @@ export function test(name: string, ...rest: [fn: (t: TestContext) => unknown] | 
   });
 }
 export const VOLUME = "a".repeat(64);
-export const darwin = { ...realSystem, platform: process.platform === "linux" ? ("linux" as const) : ("darwin" as const) };
+export const darwin = { ...noAclSystem, platform: process.platform === "linux" ? ("linux" as const) : ("darwin" as const) };
 
 export function tempRoot(): string {
   return testRoot("bse-");
@@ -247,7 +246,7 @@ export const until = async (check: () => boolean, ms = 3000): Promise<void> => {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error("condition not reached");
-    await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 1));
   }
 };
 

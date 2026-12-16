@@ -20,7 +20,7 @@ import { after, before, test } from "node:test";
 import { newRunId, newRunKey, runKeySha256 } from "../src/ed25519-jwt.ts";
 import { LOGIN_HEADER } from "../src/server.ts";
 import { contractCase, type ContractCase } from "./contract.ts";
-import { EXAMPLE_POLICY, IMAGE, runFor, stateDir } from "./fixture.ts";
+import { EXAMPLE_POLICY, IMAGE, runFor, unflushedFs } from "./fixture.ts";
 import { testRoot } from "./test-root.ts";
 import { initState } from "../src/state.ts";
 import { SHARED_LEAF_MODE, checkAncestors, realSystem } from "../src/listen.ts";
@@ -288,7 +288,7 @@ test("contract proxy-basic, cluster-control: the cluster floor's CONNECT and con
 // main.ts serve with lifecycle.ts (addendum §6): one `ready` line naming every bind once all are bound, SIGTERM withdraws
 // readiness, removes the sockets and exits 0; a bind that cannot be made safe is exit 1 `bind_unsafe` with nothing on stdout.
 test("serve: stdio-v1 ready after every bind, SIGTERM exits 0; an unsafe bind exits 1 bind_unsafe", async () => {
-  const [data, connect, control, admin] = (await freePorts(4)) as [number, number, number, number];
+  const [data, connect, control, admin, badData, badConnect, badControl] = (await freePorts(7)) as [number, number, number, number, number, number, number];
   const raw = JSON.parse(fs.readFileSync(EXAMPLE_POLICY, "utf8"));
   raw.listeners = { "cluster-gw": { planes: ["data", "connect", "control"], ports: { data, connect, control }, host: "127.0.0.1", tls: false }, "cluster-admin": { planes: ["admin"], host: "127.0.0.1", port: admin, tls: false } };
   // The service refuses state under a temporary folder (Linux's /tmp included): a trusted root that is not one (test-root.ts).
@@ -296,7 +296,7 @@ test("serve: stdio-v1 ready after every bind, SIGTERM exits 0; an unsafe bind ex
   let states = 0;
   const stateDir = (): string => {
     const state = path.join(dir, `state-${++states}`);
-    initState(state);
+    initState(state, { fs: unflushedFs });
     return state;
   };
   const write = (policy: unknown): { file: string; sha: string } => {
@@ -310,30 +310,41 @@ test("serve: stdio-v1 ready after every bind, SIGTERM exits 0; an unsafe bind ex
     BLACKSAND_UPSTREAM_MCP_TOKEN: "mcp-upstream-token-for-tests-0001", BLACKSAND_HOOK_CONTENT_SCAN_TOKEN: "hook-token-for-tests-00000000001",
   });
   const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+  const runServe = (args: string[], childEnv: NodeJS.ProcessEnv) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+    const p = spawn(process.execPath, [main, ...args], { env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    p.stdout.on("data", (d) => (stdout += d));
+    p.stderr.on("data", (d) => (stderr += d));
+    const timer = setTimeout(() => p.kill("SIGKILL"), 20_000);
+    p.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+  });
   const good = write(raw);
-  const child = spawn(process.execPath, [main, "serve"], { env: env(good, stateDir()), stdio: ["ignore", "pipe", "pipe"] });
-  let out = "";
-  child.stdout.on("data", (d) => (out += d));
-  while (!out.includes("\n") && child.exitCode === null) await new Promise((r) => setTimeout(r, 10));
-  const ready = JSON.parse(out.split("\n")[0]!);
-  assert.deepEqual(ready, { event: "ready", role: "gateway", mode: "cluster", policySha256: good.sha, listeners: ["cluster-gw.data", "cluster-gw.connect", "cluster-gw.control", "cluster-admin"] });
-  assert.equal((await call(data, "GET", "/healthz", {})).status, 200);
-  child.kill("SIGTERM");
-  const [code] = (await once(child, "exit")) as [number];
-  assert.equal(code, 0);
-  assert.deepEqual(JSON.parse(out.trim().split("\n").at(-1)!), { ...ready, event: "unavailable", code: "shutdown" });
   // A shared Unix leaf the wrong mode: bind_unsafe, exit 1, no ready line.
   const leafDir = path.join(dir, "bad");
   fs.mkdirSync(leafDir, { mode: 0o777 });
   fs.chmodSync(leafDir, 0o777);
-  raw.listeners["cluster-admin"] = { planes: ["admin"], socket: path.join(leafDir, "s") };
-  const bad = write(raw);
-  const refused = spawnSync(process.execPath, [main, "serve"], { env: env(bad, stateDir()), encoding: "utf8", timeout: 20_000 });
+  const bad = write({ ...raw, listeners: { "cluster-gw": { planes: ["data", "connect", "control"], ports: { data: badData, connect: badConnect, control: badControl }, host: "127.0.0.1", tls: false }, "cluster-admin": { planes: ["admin"], socket: path.join(leafDir, "s") } } });
+  const liveRun = (async () => {
+    const child = spawn(process.execPath, [main, "serve"], { env: env(good, stateDir()), stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    while (!out.includes("\n") && child.exitCode === null) await new Promise((r) => setTimeout(r, 2));
+    const ready = JSON.parse(out.split("\n")[0]!);
+    assert.deepEqual(ready, { event: "ready", role: "gateway", mode: "cluster", policySha256: good.sha, listeners: ["cluster-gw.data", "cluster-gw.connect", "cluster-gw.control", "cluster-admin"] });
+    assert.equal((await call(data, "GET", "/healthz", {})).status, 200);
+    child.kill("SIGTERM");
+    const [code] = (await once(child, "exit")) as [number];
+    assert.equal(code, 0);
+    assert.deepEqual(JSON.parse(out.trim().split("\n").at(-1)!), { ...ready, event: "unavailable", code: "shutdown" });
+  })();
+  const [_, refused, pinned] = await Promise.all([
+    liveRun,
+    runServe(["serve"], env(bad, stateDir())),
+    runServe(["serve"], { ...env(good, stateDir()), BLACKSAND_POLICY_SHA256: "0".repeat(64) }),
+  ]);
   assert.equal(refused.status, 1);
   assert.equal(refused.stderr, "bind_unsafe\n");
   assert.equal(refused.stdout, "");
-  // The wrong policy digest is pin_mismatch.
-  const pinned = spawnSync(process.execPath, [main, "serve"], { env: { ...env(good, stateDir()), BLACKSAND_POLICY_SHA256: "0".repeat(64) }, encoding: "utf8", timeout: 20_000 });
   assert.deepEqual([pinned.status, pinned.stderr], [1, "pin_mismatch\n"]);
   fs.rmSync(dir, { recursive: true, force: true });
 });

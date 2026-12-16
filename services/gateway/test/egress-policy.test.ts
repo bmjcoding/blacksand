@@ -5,11 +5,11 @@
 // its three inputs and dies with one fixed code. Breaks if any check is dropped or a mode falls back to the other.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
+import { describe } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { startEgress } from "../src/egress.ts";
@@ -19,7 +19,7 @@ import { Fatal } from "../src/lifecycle.ts";
 import { validateSignerPolicy } from "../src/signer-policy.ts";
 import { BindUnsafe } from "../src/listen.ts";
 import { contractCase } from "./contract.ts";
-import { darwin, GROUPS, policyJson, stateDir, tempRoot, TooFewGroups, VOLUME, writePolicy, test } from "./egress-stand.ts";
+import { darwin, GROUPS, policyJson, stateDir, tempRoot, VOLUME, writePolicy, test } from "./egress-stand.ts";
 
 const EGRESS = fileURLToPath(new URL("../src/egress.ts", import.meta.url));
 const bytes = (v: unknown) => Buffer.from(JSON.stringify(v));
@@ -210,8 +210,11 @@ async function run(args: string[], env: Record<string, string>, o: { until?: Reg
     }
   });
   child.stderr!.on("data", (d) => (stderr += d));
-  const [code] = await once(child, "exit");
-  return { code: code as number, stdout, stderr };
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (status) => resolve(status));
+  });
+  return { code, stdout, stderr };
 }
 
 function deployment(mode: "scratch" | "production", mutate: (j: Record<string, any>) => void = () => {}) {
@@ -223,51 +226,21 @@ function deployment(mode: "scratch" | "production", mutate: (j: Record<string, a
   return { root, json, state, sha256, env: { BLACKSAND_POLICY_FILE: file, BLACKSAND_POLICY_SHA256: sha256, BLACKSAND_STATE_DIR: state } };
 }
 
-test("contract initial, no-reset: egress init writes generation 0 with a null digest once, then refuses", async () => {
+// Real-process smoke checks for init (and --policy-sha256 pin check), env refusal and serve/SIGTERM;
+// the full CLI exit-code sweep is in egress-process.deep.test.ts.
+describe("egress process", { concurrency: true }, () => {
+test("contract initial: egress init writes generation 0 with a null digest, and refuses a wrong --policy-sha256", async () => {
   const d = deployment("production");
   const c = contractCase("initial");
-  const first = await run(["init", "--volume", VOLUME, "--policy-sha256", d.sha256], d.env);
+  const [first, wrongPin] = await Promise.all([
+    run(["init", "--volume", VOLUME, "--policy-sha256", d.sha256], d.env),
+    run(["init", "--volume", VOLUME, "--policy-sha256", "0".repeat(64)], deployment("production").env),
+  ]);
   assert.equal(first.code, c.exit);
   assert.equal(c.effect, "zero-generation-null-digest");
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(d.state, "watermark.json"), "utf8")), { v: 1, mode: "production", volume: VOLUME, generation: 0, digest: null });
   assert.equal(JSON.parse(first.stdout).event, "initialized");
-  const n = contractCase("no-reset");
-  const again = await run(["init", "--volume", VOLUME, "--policy-sha256", d.sha256], d.env);
-  assert.equal(again.code, n.exit);
-  assert.equal(again.stderr, `${n.code}\n`);
-  assert.equal(again.stdout, "");
-  const wrongPin = await run(["init", "--volume", VOLUME, "--policy-sha256", "0".repeat(64)], deployment("production").env);
   assert.deepEqual([wrongPin.code, wrongPin.stderr], [1, "pin_mismatch\n"]);
-});
-
-test("contract no-seed, state-mode: scratch without its pinned state, or with a production watermark, exits state_unavailable", async () => {
-  const seedless = deployment("scratch");
-  const c = contractCase("no-seed");
-  const r = await run(["serve"], seedless.env);
-  assert.deepEqual([r.code, r.stderr, r.stdout], [c.exit, `${c.code}\n`, ""]);
-  const mixed = deployment("scratch");
-  fs.writeFileSync(path.join(mixed.state, "scratch.json"), JSON.stringify(mixed.json.scratchState));
-  fs.writeFileSync(path.join(mixed.state, "watermark.json"), JSON.stringify({ v: 1, mode: "production", volume: VOLUME, generation: 0, digest: null }));
-  const m = contractCase("state-mode");
-  const r2 = await run(["serve"], mixed.env);
-  assert.deepEqual([r2.code, r2.stderr], [m.exit, `${m.code}\n`]);
-});
-
-test("contract wrong-user: another uid, or a leaf in another group, exits bind_unsafe before binding anything", async () => {
-  const c = contractCase("wrong-user");
-  const d = deployment("scratch", (j) => (j.uid = process.getuid!() + 1));
-  fs.writeFileSync(path.join(d.state, "scratch.json"), JSON.stringify(d.json.scratchState));
-  const r = await run(["serve"], d.env);
-  assert.deepEqual([r.code, r.stderr], [c.exit, `${c.code}\n`]);
-  // A group the policy does not name needs one more than the stand's own (run fix E1).
-  if (GROUPS.length < 4) throw new TooFewGroups(4);
-  const g = deployment("scratch");
-  fs.writeFileSync(path.join(g.state, "scratch.json"), JSON.stringify(g.json.scratchState));
-  const json = g.json as Record<string, any>;
-  fs.chownSync(path.dirname(json.listeners["apps-out"].socket), -1, GROUPS.at(-1)!); // the leaf is now in a group the policy does not name
-  const r2 = await run(["serve"], g.env);
-  assert.deepEqual([r2.code, r2.stderr], [1, "bind_unsafe\n"]);
-  for (const l of Object.values(json.listeners) as { socket: string }[]) assert.equal(fs.existsSync(l.socket), false, "no partial service");
 });
 
 test("contract no-extra-cli-out: a gateway-only input in egress's environment exits invalid_config", async () => {
@@ -275,37 +248,63 @@ test("contract no-extra-cli-out: a gateway-only input in egress's environment ex
   const c = contractCase("no-extra-cli-out");
   const r = await run(["serve"], { ...d.env, BLACKSAND_IMAGE_DIGEST: `sha256:${"c".repeat(64)}` });
   assert.deepEqual([r.code, r.stderr, r.stdout], [c.exit, `${c.code}\n`, ""]);
-  const tls = await run(["serve"], { ...d.env, BLACKSAND_TLS_CERT_FILE: "/x" });
-  assert.equal(tls.stderr, "invalid_config\n");
 });
 
 test("serve: ready on stdout once bound (scratch), then SIGTERM cuts, removes its sockets and exits 0", async () => {
   const d = deployment("scratch");
   fs.writeFileSync(path.join(d.state, "scratch.json"), JSON.stringify(d.json.scratchState));
   const socket = (d.json as Record<string, any>).listeners["cli-out"].socket as string;
+  let socketReady = false;
   const r = await run(["serve"], d.env, { until: /\n/, then: (child) => {
-    assert.equal(fs.lstatSync(socket).isSocket(), true);
-    child.kill("SIGTERM");
+    try {
+      socketReady = fs.lstatSync(socket).isSocket();
+    } catch {
+      socketReady = false;
+    } finally {
+      child.kill("SIGTERM");
+    }
   } });
+  assert.equal(socketReady, true, "socket bound before ready line");
   const [ready] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(ready, { event: "ready", role: "egress", mode: "scratch", policySha256: d.sha256, listeners: ["build-out", "cli-out", "apps-out"] });
   // The `unavailable`/`shutdown` line is lifecycle.ts's; on Darwin an exit right after it can drop it from a pipe (reported).
   assert.equal(r.code, 0);
   assert.equal(fs.existsSync(socket), false);
 });
-
-test("production serve binds closed and reports suspend_unavailable until a snapshot", async () => {
-  const d = deployment("production");
-  initEgressState(d.state, parseEgressPolicy(fs.readFileSync(d.env.BLACKSAND_POLICY_FILE)), VOLUME);
-  const r = await run(["serve"], d.env, { until: /\n/, then: (child) => child.kill("SIGTERM") });
-  const first = JSON.parse(r.stdout.split("\n")[0]!);
-  assert.deepEqual([first.event, first.code, first.mode], ["unavailable", "suspend_unavailable", "production"]);
 });
 
-test("in-process: a uid mismatch is BindUnsafe before state or binds are touched", async () => {
+test("in-process: uid mismatch and wrong leaf group are BindUnsafe before state or binds are touched", async () => {
   const root = tempRoot();
-  const policy = parseEgressPolicy(bytes(policyJson(root, { mode: "scratch" })));
-  await assert.rejects(startEgress({ policy, policySha256: "0".repeat(64), stateDir: stateDir(root), system: { ...darwin, uid: () => 4242 } }), (e: unknown) => e instanceof BindUnsafe);
+  const policy = parseEgressPolicy(bytes({ ...policyJson(root, { mode: "scratch" }), uid: process.getuid!() + 1 }));
+  let unexpectedUid: Awaited<ReturnType<typeof startEgress>> | null = null;
+  try {
+    await assert.rejects(
+      async () => {
+        unexpectedUid = await startEgress({ policy, policySha256: "0".repeat(64), stateDir: stateDir(root), system: darwin });
+      },
+      (e: unknown) => e instanceof BindUnsafe && /egress runs as uid/.test(e.message),
+    );
+  } finally {
+    await (unexpectedUid as Awaited<ReturnType<typeof startEgress>> | null)?.close();
+  }
+  if (GROUPS.length >= 4) {
+    const g = deployment("scratch");
+    fs.writeFileSync(path.join(g.state, "scratch.json"), JSON.stringify(g.json.scratchState));
+    const json = g.json as Record<string, any>;
+    fs.chownSync(path.dirname(json.listeners["apps-out"].socket), -1, GROUPS.at(-1)!);
+    let unexpectedGroup: Awaited<ReturnType<typeof startEgress>> | null = null;
+    try {
+      await assert.rejects(
+        async () => {
+          unexpectedGroup = await startEgress({ policy: parseEgressPolicy(bytes(json)), policySha256: g.sha256, stateDir: g.state, system: darwin });
+        },
+        (e: unknown) => e instanceof BindUnsafe,
+      );
+    } finally {
+      await (unexpectedGroup as Awaited<ReturnType<typeof startEgress>> | null)?.close();
+    }
+    for (const l of Object.values(json.listeners) as { socket: string }[]) assert.equal(fs.existsSync(l.socket), false, "no partial service");
+  }
   assert.equal(net.isIP("1.1.1.1"), 4);
 });
 

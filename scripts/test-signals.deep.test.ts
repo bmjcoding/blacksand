@@ -29,7 +29,7 @@ async function until(ok: () => boolean, what: string): Promise<void> {
   }
 }
 
-async function stopWith(signals: number): Promise<void> {
+async function stopWith(signals: number, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "test-signals-")));
   const out = path.join(dir, "probe");
   const script = `import { runTests } from ${JSON.stringify(RUNNER)}; runTests([${JSON.stringify(FIXTURE)}], []);`;
@@ -42,8 +42,8 @@ async function stopWith(signals: number): Promise<void> {
     await until(() => fs.existsSync(`${out}.up`) && fs.existsSync(`${out}.pids`), "the server");
     probe = JSON.parse(fs.readFileSync(`${out}.pids`, "utf8"));
     assert.ok(fs.existsSync(probe!.tmp), "the run has its root");
-    for (let i = 0; i < signals; i++) wrapper.kill("SIGTERM");
-    assert.equal(await exited, 128 + os.constants.signals.SIGTERM);
+    for (let i = 0; i < signals; i++) wrapper.kill(signal);
+    assert.equal(await exited, 128 + os.constants.signals[signal]);
     await until(() => !probe!.pids.some(alive), "every process in the run's group to end");
     assert.equal(fs.existsSync(probe!.tmp), false, "the root is removed");
   } finally {
@@ -55,3 +55,4 @@ async function stopWith(signals: number): Promise<void> {
 
 test("one SIGTERM: the group gets it, a server ignoring it is killed, the root goes, exit 143", { timeout: 30_000 }, () => stopWith(1));
 test("two SIGTERMs: the second doesn't wait, and ends the same way", { timeout: 30_000 }, () => stopWith(2));
+test("SIGHUP (the terminal closing mid-push) cleans up the same way, exit 129", { timeout: 30_000 }, () => stopWith(1, "SIGHUP"));

@@ -17,7 +17,8 @@ import { Refusal } from "../src/http.ts";
 const T0 = Date.UTC(2026, 11, 13, 12);
 const REPO: GitRepository = { key: "gh/team/demo", id: 17, fullName: "team/demo", label: "pilot" };
 const APP: GitApp = { appId: 21, installationId: 42, apiOrigin: "https://api.forge.example", refreshLeadSeconds: 60 };
-const pem = () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+const RSA_PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+const pem = () => RSA_PEM;
 const reply = (o: Record<string, unknown> = {}) => ({ token: "ghs_minted0001", expires_at: new Date(T0 + 3600_000).toISOString(), permissions: { contents: "read", metadata: "read" }, repositories: [{ id: 17, full_name: "team/demo" }], ...o });
 const needsOwner = (e: unknown) => e instanceof Refusal && e.status === 503 && e.code === "credential_needs_owner";
 

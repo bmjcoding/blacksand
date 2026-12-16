@@ -39,7 +39,7 @@ test("every line is synced before the call returns", () => {
 
 test("rotation at the segment limit; retention counts the active segment and evicts completed ones only", () => {
   const dir = stateDir(tempRoot());
-  const log = EgressLog.open(dir, { segmentBytes: 4096, segments: 3 });
+  const log = EgressLog.open(dir, { segmentBytes: 4096, segments: 3, fs: unflushedFs });
   const held = log.accept(PAD); // keeps segment 1 from eviction
   for (let i = 0; i < 3; i++) log.end(log.accept(PAD), PAD); // fills segment 1 and rotates
   for (let i = 0; i < 8; i++) log.note("refusals", PAD);
@@ -71,7 +71,7 @@ test("retention full of open accepts refuses new accepts (LogFull) while their e
 // of growing the segment. Breaks if ends or aggregates append past segmentBytes, as 4,225 and 4,338-byte segments did.
 test("R1-14 A7 retention holds the byte limit with an open ticket in an older segment", () => {
   const dir = stateDir(tempRoot());
-  const log = EgressLog.open(dir, { segmentBytes: 4096, segments: 2 });
+  const log = EgressLog.open(dir, { segmentBytes: 4096, segments: 2, fs: unflushedFs });
   const call = { listener: "cli-out", generation: 1, host: "cache.example", port: 443 };
   const end = { ...call, up: 123456, down: 654321, ms: 1234, result: "ok" };
   const held = log.accept(call);

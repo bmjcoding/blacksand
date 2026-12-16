@@ -9,9 +9,6 @@ import * as path from "node:path";
 import { after } from "node:test";
 import assert from "node:assert/strict";
 
-process.env.GIT_CONFIG_GLOBAL = "/dev/null";
-process.env.GIT_CONFIG_NOSYSTEM = "1";
-
 import { selfUpdate, verifyHead } from "../lib/selfupdate.mjs";
 import { RECORD } from "../../../src/trust/check.ts";
 
@@ -22,7 +19,8 @@ export const ago = (days) => new Date(Date.now() - days * DAY).toISOString();
 export const NIGHTLY = (build) => `v0.1.6-nightly.20261030.${build}`;
 
 export function run(cwd, args, opts = {}) {
-  const result = spawnSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", ...opts });
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", ...opts.env };
+  const result = spawnSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", ...opts, env });
   assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
   return result.stdout.trim();
 }
@@ -190,7 +188,12 @@ export function npm(name, versions) {
   return routes;
 }
 
-export function mockFetch(routes, onCall = () => {}) {
+const origFetch = globalThis.fetch;
+
+export function mockFetch(t, routes, onCall = () => {}) {
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
   globalThis.fetch = async (url) => {
     onCall(String(url));
     const handler = routes[String(url)];

@@ -12,8 +12,12 @@ const NOW = Date.parse("2026-10-30T12:00:00.000Z");
 const ago = (days) => new Date(NOW - days * DAY).toISOString();
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 
-function mockFetch(handlers) {
+const origFetch = globalThis.fetch;
+function mockFetch(t, handlers) {
   const calls = [];
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
   globalThis.fetch = async (url, init = {}) => {
     calls.push({ url: String(url), init });
     const handler = handlers[String(url)];
@@ -24,18 +28,18 @@ function mockFetch(handlers) {
 
 const registry = (name) => `https://registry.npmjs.org/${name.replace("/", "%2f")}`;
 
-test("request retries 5xx and transport errors, and fails fast on other statuses", async () => {
+test("request retries 5xx and transport errors, and fails fast on other statuses", async (t) => {
   let n = 0;
-  mockFetch({
+  mockFetch(t, {
     "https://x.test/flaky": () => (++n === 1 ? json({}, 503) : n === 2 ? Promise.reject(new TypeError("fetch failed")) : json({ ok: true })),
     "https://x.test/bad": () => json({}, 400),
   });
   assert.deepEqual(await request("https://x.test/flaky", { backoffMs: 1 }), { ok: true });
   assert.equal(n, 3);
-  const calls = mockFetch({ "https://x.test/bad": () => json({}, 400) });
+  const calls = mockFetch(t, { "https://x.test/bad": () => json({}, 400) });
   await assert.rejects(request("https://x.test/bad", { backoffMs: 1 }), /answered 400/);
   assert.equal(calls.length, 1);
-  mockFetch({});
+  mockFetch(t, {});
   assert.equal(await request("https://x.test/missing", { notFound: "null" }), null);
   await assert.rejects(request("https://x.test/missing"), /answered 404/);
 });
@@ -44,7 +48,7 @@ test("request honors Retry-After, and gives up when it wouldn't fit the deadline
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(Math, "random", () => 0); // no jitter: the retry is due exactly at Retry-After
   let n = 0;
-  const limited = mockFetch({ "https://x.test/limited": () => (++n === 1 ? json({}, 429, { "retry-after": "1" }) : json({ ok: true })) });
+  const limited = mockFetch(t, { "https://x.test/limited": () => (++n === 1 ? json({}, 429, { "retry-after": "1" }) : json({ ok: true })) });
   const answer = request("https://x.test/limited", { backoffMs: 1 });
   await new Promise((resolve) => setImmediate(resolve)); // the first attempt's promises settle; its retry waits on the timer
   t.mock.timers.tick(999);
@@ -53,13 +57,13 @@ test("request honors Retry-After, and gives up when it wouldn't fit the deadline
   t.mock.timers.tick(1);
   assert.deepEqual(await answer, { ok: true });
   assert.equal(limited.length, 2, "the retry at Retry-After succeeded");
-  const calls = mockFetch({ "https://x.test/later": () => json({}, 429, { "retry-after": "3600" }) });
+  const calls = mockFetch(t, { "https://x.test/later": () => json({}, 429, { "retry-after": "3600" }) });
   await assert.rejects(request("https://x.test/later", { deadlineMs: 10_000 }), /wouldn't fit/);
   assert.equal(calls.length, 1);
 });
 
-test("a body that trickles past the deadline is abandoned, and size is capped", async () => {
-  mockFetch({
+test("a body that trickles past the deadline is abandoned, and size is capped", async (t) => {
+  mockFetch(t, {
     "https://x.test/trickle": () =>
       new Response(
         new ReadableStream({
@@ -77,8 +81,8 @@ test("a body that trickles past the deadline is abandoned, and size is capped", 
   await assert.rejects(request("https://x.test/huge", { as: "text", maxBytes: 1024 }), /over the 1024-byte limit/);
 });
 
-test("dependency ages: invalid or missing publish times are unknown, never old", async () => {
-  mockFetch({
+test("dependency ages: invalid or missing publish times are unknown, never old", async (t) => {
+  mockFetch(t, {
     [registry("trust-dates")]: () =>
       json({
         versions: { "1.0.0": {}, "1.1.0": {}, "1.2.0": {}, "1.3.0": {}, "1.4.0": {} },
@@ -92,8 +96,8 @@ test("dependency ages: invalid or missing publish times are unknown, never old",
   await assert.rejects(dependencyAgeGate([], [], { minDays: Number.NaN }), /non-negative number/);
 });
 
-test("a dependency under a commented packages header is still age-checked, and publisher changes emit soft advisories without blocking", async () => {
-  const calls = mockFetch({
+test("a dependency under a commented packages header is still age-checked, and publisher changes emit soft advisories without blocking", async (t) => {
+  const calls = mockFetch(t, {
     [registry("trust-fresh")]: () =>
       json({
         versions: {
@@ -114,7 +118,7 @@ test("a dependency under a commented packages header is still age-checked, and p
   assert.equal(calls.length, 1);
 
   // Same package aged > 24 h passes, reporting the publisher change as a non-blocking advisory.
-  mockFetch({
+  mockFetch(t, {
     [registry("trust-aged")]: () =>
       json({
         versions: {

@@ -149,6 +149,6 @@ export async function until(ok: () => boolean, what = "condition"): Promise<void
   const end = performance.now() + 10_000;
   while (!ok()) {
     if (performance.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => realSetTimeout(r, 5));
+    await new Promise((r) => realSetTimeout(r, 1));
   }
 }

@@ -21,6 +21,7 @@ import { GRANTS, type Admitted, type Paths, startPaths } from "./paths.ts";
 
 const CERT = fs.readFileSync(new URL("./tls/server.pem", import.meta.url));
 const KEY = fs.readFileSync(new URL("./tls/server.key", import.meta.url));
+const TEST_RSA_PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 const TOKEN = "ghs_forgetoken000000000000000000001";
 const pkt = (s: string): string => `${(Buffer.byteLength(s, "latin1") + 4).toString(16).padStart(4, "0")}${s}`;
 const A = "a".repeat(40);
@@ -99,9 +100,8 @@ async function build(f: Forge, o: SetupOptions): Promise<Setup> {
       raw.principals.cli.limits = { ...raw.principals.cli.limits, gitCalls: o.gitCalls ?? 20, ...(o.inflight ? { inflight: o.inflight } : {}), ...(o.connections ? { connections: o.connections } : {}) };
     },
   });
-  const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   if (!o.stateDir) {
-    const imported = await p.admin("POST", "/admin/v1/git/credentials/pilot", { privateKeyPem: pem });
+    const imported = await p.admin("POST", "/admin/v1/git/credentials/pilot", { privateKeyPem: TEST_RSA_PEM });
     assert.equal(imported.status, 200, imported.body);
   }
   const run = await p.admit("cli", { grants: { ...GRANTS.cli, repos: { "gh/team/demo": "write" } } });
@@ -317,12 +317,12 @@ test("R1-4 N4 Git requests are held to the run's inflight cap", async () => {
 
 // R1-15 A8 N4: total time holds through the whole reply, not only to its head: a trickle past totalMs is cut, never recorded ok.
 test("R1-15 A8 a Git reply that trickles past totalMs is cut 504 upstream_timeout through to its last byte", async () => {
-  current = await setup({ totalMs: 350, idleMs: 250 });
+  current = await setup({ totalMs: 90, idleMs: 250 });
   current.f.answer = (url, res) => {
     if (!url.endsWith("/git-upload-pack")) return false;
     res.writeHead(200, { "content-type": "application/x-git-upload-pack-result" });
     let n = 0;
-    const tick = setInterval(() => (n++ < 4 ? res.write("0008NAK\n") : (clearInterval(tick), res.end())), 150);
+    const tick = setInterval(() => (n++ < 6 ? res.write("0008NAK\n") : (clearInterval(tick), res.end())), 25);
     res.once("close", () => clearInterval(tick));
     return true;
   };
@@ -346,7 +346,7 @@ test("R1-16 N5 a chunked or declared push over maxPushBytes is 413 payload_too_l
 // R2-1 N1 (Neon round 2 probe A): a chunked push over maxPushBytes while the token mint is pending. The body stream errored with
 // no listener and the 'error' event ended the gateway process. Now the request is read only once the exchange owns the body.
 test("R2-1 N1 a chunked push over maxPushBytes during a pending mint leaves the gateway alive and answers 413", async () => {
-  current = await setup({ maxPushBytes: 256, mintDelayMs: 150 });
+  current = await setup({ maxPushBytes: 256, mintDelayMs: 50 });
   const crashed: unknown[] = [];
   const onError = (e: unknown) => crashed.push(e);
   process.on("uncaughtException", onError);
@@ -354,7 +354,7 @@ test("R2-1 N1 a chunked push over maxPushBytes during a pending mint leaves the 
     const body = Buffer.concat([pushBody(`refs/heads/agent/${current.run.runId}`), Buffer.alloc(400, 1)]);
     // The prefix first, then the overflow while the mint is still out (as the probe streamed it).
     const prefix = pushBody(`refs/heads/agent/${current.run.runId}`).length;
-    const status = await chunked(current, "/git/gh/team/demo/git-receive-pack", [body.subarray(0, prefix), body.subarray(prefix)], 40);
+    const status = await chunked(current, "/git/gh/team/demo/git-receive-pack", [body.subarray(0, prefix), body.subarray(prefix)], 15);
     assert.equal(status, 413);
     assert.deepEqual(crashed, [], "no unhandled error");
     assert.equal((await refs(current, "git-upload-pack", current.basic)).status, 200, "the gateway still serves");

@@ -9,7 +9,7 @@
 // build-stage-install.deep.test.mjs.
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import { verifyStageInstalls } from "../lib/build.mjs";
@@ -81,6 +81,7 @@ test("an install aimed at the stage is refused however it's spelled; reading wha
   }
 });
 
+describe("staged install guard", { concurrency: true }, () => {
 test("the staged install resolves without scripts, is checked, then installs frozen with a strict release age", async () => {
   const stage = fakeStage();
   await stage.install();
@@ -146,6 +147,7 @@ test("the build refuses a stage installed around the guard, or changed after its
   // The manifest the check was for isn't the one there now.
   fs.writeFileSync(path.join(stage.app, "package.json"), '{"name":"blacksand-t3","dependencies":{"is-number":"^7.0.0","evil":"*"}}\n');
   assert.throws(() => verifyStageInstalls(stage.stages, record), /isn't the one checked/);
+});
 });
 
 test("installedPackages reads real package folders (pnpm's store, nested, scoped), skipping links and bundled dependencies", () => {

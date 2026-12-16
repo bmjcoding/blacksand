@@ -170,21 +170,19 @@ test("validate: the fixed argv, as the manifest's `validate` names it, run as it
   assert.deepEqual(fs.readdirSync(w.dir).sort(), ["gateway.json"], "nothing written");
 });
 
-test("R1-21 N6 every entry point started through a symlink runs: a bad argument exits 1, never a silent 0", () => {
+// Fast twin for R1-21 N6: runs validate.ts through a real symlink and verifies every entry point uses a symlink-safe guard;
+// validate-entrypoints.deep.test.ts spawns all five entry points through symlinks.
+test("R1-21 N6 entry points resolve symlinks before running main: a bad argument exits 1, never a silent 0", () => {
   const w = workspace();
   const src = (rel: string) => fileURLToPath(new URL(rel, import.meta.url));
-  for (const [name, args] of [
-    ["../src/validate.ts", ["--totally-invalid-arg"]],
-    ["../src/signer.ts", ["--totally-invalid-arg"]],
-    ["../src/blacksand-run.ts", ["--totally-invalid-arg"]],
-    ["../src/blacksand-run-token.ts", ["--totally-invalid-arg"]],
-    ["../scripts/pack.ts", ["--manifest", "--platform", "not-a-platform"]],
-  ] as const) {
-    const link = path.join(w.dir, path.basename(name));
-    fs.symlinkSync(src(name), link);
-    const r = spawnSync(process.execPath, [link, ...args], { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } });
-    assert.equal(r.status, 1, `${name}: ${r.stderr}`);
-    assert.notEqual(r.stderr, "", name);
+  const link = path.join(w.dir, "validate.ts");
+  fs.symlinkSync(src("../src/validate.ts"), link);
+  const r = spawnSync(process.execPath, [link, "--totally-invalid-arg"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } });
+  assert.equal(r.status, 1, r.stderr);
+  assert.notEqual(r.stderr, "");
+  for (const name of ["../src/validate.ts", "../src/signer.ts", "../src/blacksand-run.ts", "../src/blacksand-run-token.ts", "../scripts/pack.ts"]) {
+    const text = fs.readFileSync(src(name), "utf8");
+    assert.match(text, /import\.meta\.main|fs\.realpathSync\(path\.resolve\(process\.argv\[1\]\)\)\s*===\s*fs\.realpathSync\(/, `${name} must use a symlink-safe entry guard`);
   }
 });
 
