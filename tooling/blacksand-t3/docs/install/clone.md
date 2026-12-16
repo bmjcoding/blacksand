@@ -81,7 +81,9 @@ Then, from the folder the clone goes in (it makes `blacksand`, which mustn't exi
   case "$git_bin$keygen" in /*/*) ;; *) echo "git and ssh-keygen must be absolute paths" >&2; exit 1 ;; esac
   g() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" LANG=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 "$git_bin" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
-  work=$(mktemp -d) && chmod 700 "$work"
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT # whether this succeeds or stops
+  chmod 700 "$work"
   test ! -e "$dir"
   g clone --quiet --no-checkout --template= "$url" "$dir"
   cd "$dir"
@@ -104,7 +106,6 @@ Then, from the folder the clone goes in (it makes `blacksand`, which mustn't exi
   test "$(g rev-parse HEAD)" = "$BLACKSAND_CHECKPOINT"
   clone_status=$(g status --porcelain --untracked-files=all)
   test -z "$clone_status"
-  rm -rf "$work"
   echo "anchored at $BLACKSAND_CHECKPOINT in $(pwd)"
 )
 ```

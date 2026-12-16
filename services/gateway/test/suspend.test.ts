@@ -16,6 +16,7 @@ import { type FsOps, realFs } from "../src/atomic.ts";
 import { SuspendPublisher, snapshotDigest } from "../src/suspend.ts";
 import { contractCase } from "./contract.ts";
 import { channel, connectVia, refusal, stand, until, VOLUME, type Stand, test } from "./egress-stand.ts";
+import { unflushedFs } from "./fixture.ts";
 
 let s: Stand | null = null;
 const cleanup: (() => unknown)[] = [];
@@ -154,30 +155,37 @@ test("one publisher at a time: a second connection is closed", async () => {
   ch.close();
 });
 
-test("an identical heartbeat renews the lease without a disk write; silence past the lease closes egress", async () => {
+// The clock is frozen while sockets keep the loop alive: an expected answer that never comes would otherwise wait forever.
+test("an identical heartbeat renews the lease without a disk write; silence past the lease closes egress", { timeout: 10_000 }, async (t) => {
   let writes = 0;
-  const counting: FsOps = { ...realFs, open: (file, flags, mode) => (flags === "wx" && file.includes("watermark.json") && writes++, realFs.open(file, flags, mode)) };
+  const counting: FsOps = { ...unflushedFs, open: (file, flags, mode) => (flags === "wx" && file.includes("watermark.json") && writes++, realFs.open(file, flags, mode)) };
   s = await stand({ mode: "production", suspend: { heartbeatMs: 20, ackMs: 40, leaseMs: 150 } }, { fs: counting });
+  // The lease is egress's own timer: mocked from before the channel opens, it moves only when the test ticks it.
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const ch = await channel(s.socket("suspend"));
   ch.send(frame(s, ch, 1, []));
   await ch.next();
   const after = writes;
   for (let i = 0; i < 5; i++) {
-    await new Promise((r) => setTimeout(r, 50));
+    t.mock.timers.tick(100);
     ch.send(frame(s, ch, 1, []));
-    assert.equal((await ch.next())?.applied, true);
+    assert.equal((await ch.next())?.applied, true, `heartbeat ${i + 1}, 100 ms after the last`);
   }
   assert.equal(writes, after, "heartbeats write nothing");
-  const t = await connectVia(s.socket("cli-out"), "cache.example:443");
-  assert.equal(t.status, 200, "the lease was renewed past its 150 ms");
+  const tunnel = await connectVia(s.socket("cli-out"), "cache.example:443");
+  assert.equal(tunnel.status, 200, "the lease was renewed past its 150 ms");
+  t.mock.timers.tick(149);
+  assert.equal(s.egress.receiver!.open, true, "open until the lease runs out");
+  t.mock.timers.tick(1);
+  assert.equal(s.egress.receiver!.open, false, "closed at the lease's end");
   assert.equal(await ch.next(), null, "silence: the lease expires and the channel closes");
-  await t.closed;
+  await tunnel.closed;
   await expectClosed(s);
 });
 
 test("a failed persist fences egress: blocks stay, no ACK, no permission until restart", async () => {
   let fail = false;
-  const flaky: FsOps = { ...realFs, rename: (from, to) => (fail && to.endsWith("watermark.json") ? (() => { throw new Error("disk full"); })() : realFs.rename(from, to)) };
+  const flaky: FsOps = { ...unflushedFs, rename: (from, to) => (fail && to.endsWith("watermark.json") ? (() => { throw new Error("disk full"); })() : realFs.rename(from, to)) };
   s = await stand({ mode: "production" }, { fs: flaky });
   const ch = await channel(s.socket("suspend"));
   ch.send(frame(s, ch, 0, []));

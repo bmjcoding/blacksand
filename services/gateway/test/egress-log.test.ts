@@ -10,6 +10,7 @@ import { afterEach } from "node:test";
 import { type FsOps, realFs } from "../src/atomic.ts";
 import { EgressLog, LogFull, LogUnavailable } from "../src/egress-log.ts";
 import { connectVia, refusal, stand, stateDir, tempRoot, until, type Stand, test } from "./egress-stand.ts";
+import { unflushedFs } from "./fixture.ts";
 
 let s: Stand | null = null;
 afterEach(async () => {
@@ -23,7 +24,7 @@ const PAD = { pad: "p".repeat(900) }; // ~950-byte lines: four fit a 4096-byte s
 test("every line is synced before the call returns", () => {
   const dir = stateDir(tempRoot());
   const synced: number[] = [];
-  const fsOps: FsOps = { ...realFs, fsync: (fd) => (synced.push(fd), realFs.fsync(fd)) };
+  const fsOps: FsOps = { ...unflushedFs, fsync: (fd) => (synced.push(fd), unflushedFs.fsync(fd)) };
   const log = EgressLog.open(dir, { segmentBytes: 4096, segments: 2, fs: fsOps });
   const before = synced.length;
   const t = log.accept({ listener: "cli-out" });
@@ -54,7 +55,7 @@ test("rotation at the segment limit; retention counts the active segment and evi
 test("retention full of open accepts refuses new accepts (LogFull) while their ends still append", () => {
   const dir = stateDir(tempRoot());
   let ends = 0;
-  const fsOps: FsOps = { ...realFs, write: (fd, data, offset, length) => (Buffer.from(data).includes('"kind":"end"') && ends++, realFs.write(fd, data, offset, length)) };
+  const fsOps: FsOps = { ...unflushedFs, write: (fd, data, offset, length) => (Buffer.from(data).includes('"kind":"end"') && ends++, realFs.write(fd, data, offset, length)) };
   const log = EgressLog.open(dir, { segmentBytes: 4096, segments: 2, fs: fsOps });
   // Each open ticket keeps 1024 bytes of the active segment for its end: two accepts fill segment 1, the third rotates.
   const open = [log.accept(PAD), log.accept(PAD), log.accept(PAD)];
@@ -129,7 +130,7 @@ test("R1-14 A7 egress keeps refusal aggregates in memory while rotation is block
 test("a failed write fails the sink once: onFail runs, every later call throws", () => {
   const dir = stateDir(tempRoot());
   let broken = false;
-  const fsOps: FsOps = { ...realFs, fsync: (fd) => (broken ? (() => { throw new Error("EIO"); })() : realFs.fsync(fd)) };
+  const fsOps: FsOps = { ...unflushedFs, fsync: (fd) => (broken ? (() => { throw new Error("EIO"); })() : unflushedFs.fsync(fd)) };
   const log = EgressLog.open(dir, { segmentBytes: 4096, segments: 2, fs: fsOps });
   let failed = 0;
   log.onFail(() => failed++);
@@ -154,7 +155,7 @@ test("an unexpected file in the log or a widened directory refuses to open", () 
 
 test("rotation and disk failure over real sockets: tunnels keep their lines across segments; a failing disk closes traffic", async () => {
   let broken = false;
-  const fsOps: FsOps = { ...realFs, fsync: (fd) => (broken ? (() => { throw new Error("EIO"); })() : realFs.fsync(fd)) };
+  const fsOps: FsOps = { ...unflushedFs, fsync: (fd) => (broken ? (() => { throw new Error("EIO"); })() : unflushedFs.fsync(fd)) };
   s = await stand({ mode: "scratch", log: { segmentBytes: 4096, segments: 2 }, limits: { connections: 3, perListener: 3 } }, { fs: fsOps });
   for (let i = 0; i < 40; i++) (await connectVia(s.socket("cli-out"), "cache.example:443")).socket.destroy();
   await until(() => s!.egress.work === 0);

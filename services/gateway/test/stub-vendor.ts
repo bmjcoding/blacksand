@@ -15,7 +15,7 @@ import { GrantStore, type RefreshTransport } from "../src/grants.ts";
 import type { GatewayPolicy } from "../src/policy.ts";
 import { RecordsUnavailable, type RecordInput } from "../src/records.ts";
 import { exchange, readAll, UpstreamFailure } from "../src/upstream.ts";
-import { signer, stateDir, testPolicy } from "./fixture.ts";
+import { signer, stateDir, testPolicy, unflushedFs } from "./fixture.ts";
 
 const tls = (name: string): Buffer => fs.readFileSync(fileURLToPath(new URL(`./tls/${name}`, import.meta.url)));
 export const TEST_CA = tls("ca.pem");
@@ -248,7 +248,7 @@ export function faultyFs(): { fs: FsOps; faults: { open: boolean; rename: boolea
   /** Directory descriptors opened while `dirSync` is armed: their fsync fails once with EIO (after a rename succeeded). */
   const dirFds = new Set<number>();
   const fs: FsOps = {
-    ...realFs,
+    ...unflushedFs,
     open: (file, flags, mode) => {
       if (flags === "wx" && faults.open) {
         faults.open = false;
@@ -263,7 +263,7 @@ export function faultyFs(): { fs: FsOps; faults: { open: boolean; rename: boolea
         faults.dirSync = false;
         throw Object.assign(new Error("injected EIO on directory sync"), { code: "EIO" });
       }
-      realFs.fsync(fd);
+      unflushedFs.fsync(fd);
     },
     rename: (from, to) => {
       if (faults.rename) {

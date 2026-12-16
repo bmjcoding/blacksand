@@ -11,6 +11,7 @@ import { after, test } from "node:test";
 
 import { request as httpRequest } from "node:http";
 
+import { realFs } from "../src/atomic.ts";
 import { besideFlood } from "./flood.ts";
 import { UA, messagesStream, startStack, type Stack } from "./stack.ts";
 
@@ -28,6 +29,7 @@ test("eight streams finish beside a flooding killed run, with bounded denies, a 
       Object.assign(p.capacity, { perSource: 128, connections: 512 });
     },
     logins: 1,
+    fs: realFs, // real fsync: the p95 accept target is measured on the disk
   });
   const s = stack;
   const records = s.gateway.gw.records;

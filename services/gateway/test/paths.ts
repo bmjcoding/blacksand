@@ -17,7 +17,7 @@ import type { MintPost } from "../src/git-custody.ts";
 import type { IssuerPublisher, IssuerSnapshot } from "../src/issuers.ts";
 import { contractSha256, validatePolicy, type GatewayPolicy } from "../src/policy.ts";
 import { LOGIN_HEADER, startGateway, type GatewayServer } from "../src/server.ts";
-import { IMAGE, LOAD, examplePolicy, signer, stateDir, type RawPolicy } from "./fixture.ts";
+import { IMAGE, LOAD, examplePolicy, signer, stateDir, unflushedFs, type RawPolicy } from "./fixture.ts";
 import { SHARED_LEAF, testRoot } from "./test-root.ts";
 import { ADMIN, SETUP_A, TEST_CA, UA, freePorts, messagesStream, vendor, type Vendor, type VendorHandler } from "./stack.ts";
 
@@ -184,7 +184,7 @@ async function build(v: Vendor, o: PathsOptions): Promise<Paths> {
   const loopback = { internalCidrs: [], protectedCidrs: [], allowLoopback: true as const };
   const publisher = o.standing instanceof FakePublisher ? o.standing : null;
   const gateway = await startGateway({
-    config, policy, policySha256: "f".repeat(64), now, resolve: async () => ["127.0.0.1"], upstreamCa: TEST_CA,
+    config, policy, policySha256: "f".repeat(64), now, resolve: async () => ["127.0.0.1"], upstreamCa: TEST_CA, fs: unflushedFs,
     rules: { public: { private: false, ...loopback }, internal: { private: true, ...loopback } }, ...(publisher ? { publisher: () => publisher } : {}),
     ...(o.gitPost ? { gitPost: o.gitPost } : {}),
   });

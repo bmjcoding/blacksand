@@ -37,7 +37,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { writeAtomic } from "./atomic.ts";
+import { realFs, writeAtomic, type FsOps } from "./atomic.ts";
 import { ID_PATTERN, createEd25519Authority, newRunId, newRunKey, runKeySha256, type Ed25519Authority } from "./ed25519-jwt.ts";
 import { Refusal, readBody, sendJson, sendRefusal } from "./http.ts";
 import { parseStrictJson } from "./json.ts";
@@ -62,8 +62,12 @@ export interface SignerOptions {
   closeRetryMs?: number;
   /** Delay between the attempts of a first PUT that got no answer (default 1 s). */
   admitRetryMs?: number;
+  /** Tests hold that delay open to act inside it (admitRetrying's sleep); the service sleeps on a timer. */
+  admitSleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
   /** How long one control call may take (default the control client's 30 s; tests shorten it). */
   controlTimeoutMs?: number;
+  /** Tests pass storage calls that skip the drive flush (test/fixture.ts unflushedFs); the service uses node:fs. */
+  fs?: FsOps;
 }
 
 export interface Signer {
@@ -131,9 +135,11 @@ function checkDir(dir: string, uid: number, mode: number, gid: number | null, co
 /** The journal: one line per start and end, appended and synced. No raw key is ever written. */
 class Journal {
   readonly #file: string;
+  readonly #fs: FsOps;
   #lines: JournalLine[] = [];
-  constructor(dir: string, uid: number) {
+  constructor(dir: string, uid: number, fsOps: FsOps) {
     this.#file = path.join(dir, JOURNAL);
+    this.#fs = fsOps;
     let st: fs.Stats | null = null;
     try {
       st = fs.lstatSync(this.#file);
@@ -169,7 +175,7 @@ class Journal {
     const fd = fs.openSync(this.#file, "a", 0o600);
     try {
       fs.writeSync(fd, `${JSON.stringify(line)}\n`);
-      fs.fsyncSync(fd);
+      this.#fs.fsync(fd);
     } finally {
       fs.closeSync(fd);
     }
@@ -179,7 +185,7 @@ class Journal {
   compact(nowMs: number): void {
     const open = new Set(this.open().map((l) => l.runId));
     const keep = this.#lines.filter((l) => open.has(l.runId) || (l.op === "start" && l.at > nowMs - RATE_WINDOW_MS) || (l.op === "end" && this.#lines.some((s) => s.op === "start" && s.runId === l.runId && s.at > nowMs - RATE_WINDOW_MS)));
-    writeAtomic(this.#file, keep.map((l) => `${JSON.stringify(l)}\n`).join(""), { mode: 0o600 });
+    writeAtomic(this.#file, keep.map((l) => `${JSON.stringify(l)}\n`).join(""), { mode: 0o600, fs: this.#fs });
     this.#lines = keep;
   }
   get size(): number {
@@ -249,7 +255,7 @@ export async function startSigner(o: SignerOptions): Promise<Signer> {
   try {
     checkDir(o.stateDir, uid, 0o700, null, "state_unavailable", "state directory");
     checkDir(policy.tokenRoot, uid, system.platform === "linux" ? 0o2750 : 0o750, policy.gid, "bind_unsafe", "token directory");
-    journal = new Journal(o.stateDir, uid);
+    journal = new Journal(o.stateDir, uid, o.fs ?? realFs);
   } catch (error) {
     await abandon(error);
   }
@@ -345,7 +351,7 @@ export async function startSigner(o: SignerOptions): Promise<Signer> {
    */
   const due = (held: Held) => (): boolean => held.reattach || held.session.uncertain || now() >= held.session.ackedIat * 1000 + RENEW_MS;
   const writeToken = (file: string, jwt: string): void => {
-    writeAtomic(file, jwt, { mode: 0o640 });
+    writeAtomic(file, jwt, { mode: 0o640, ...(o.fs ? { fs: o.fs } : {}) });
     const st = fs.lstatSync(file);
     // The group comes from the signer's directory (BSD semantics on Darwin, setgid on Linux): verify, never assume.
     if (!st.isFile() || st.uid !== uid || st.gid !== policy.gid || (st.mode & 0o7777) !== 0o640) {
@@ -435,7 +441,7 @@ export async function startSigner(o: SignerOptions): Promise<Signer> {
       if (runs.has(runId)) stopRun(held).catch(() => undefined);
     });
     try {
-      await admitRetrying((signal) => putAndWrite(held, signal), { signal: cut.signal, ...(o.admitRetryMs === undefined ? {} : { delayMs: o.admitRetryMs }) });
+      await admitRetrying((signal) => putAndWrite(held, signal), { signal: cut.signal, ...(o.admitRetryMs === undefined ? {} : { delayMs: o.admitRetryMs }), ...(o.admitSleep ? { sleep: o.admitSleep } : {}) });
     } catch (error) {
       await stopRun(held);
       throw error;

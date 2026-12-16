@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { realFs, type FsOps } from "../src/atomic.ts";
 import { createEd25519Authority, newRunId, newRunKey, runKeySha256, type Ed25519Authority, type RunGrants } from "../src/ed25519-jwt.ts";
 import type { Journal } from "../src/journal.ts";
 import { validatePolicy, type GatewayPolicy, type LoadContext } from "../src/policy.ts";
@@ -18,6 +19,15 @@ export const EXAMPLE_POLICY = fileURLToPath(new URL("../policy.example.json", im
 export const IMAGE = `sha256:${"a".repeat(64)}`;
 export const POLICY_SHA = "f".repeat(64);
 export const LOAD: LoadContext = { imageDigest: IMAGE, hookTokenEnv: new Set(["BLACKSAND_HOOK_CONTENT_SCAN_TOKEN"]), mcpToken: true };
+
+/**
+ * node:fs with an fsync that only checks the descriptor is open. On macOS each real fsync is a full drive-cache flush
+ * (F_FULLFSYNC), and parallel test files queue on the drive for them: about two thirds of the fast tier's time. Socket,
+ * registry and fault-injection tests build on this. Which calls storage makes, and in what order, is proven with injected
+ * FsOps (atomic, journal, records-faults, egress-log tests); atomic, state and records tests keep node:fs's real fsync, and
+ * load.deep.test.ts syncs to the disk under load.
+ */
+export const unflushedFs: FsOps = { ...realFs, fsync: (fd) => void fs.fstatSync(fd) };
 
 export type RawPolicy = Record<string, any>;
 export const examplePolicy = (): RawPolicy => JSON.parse(fs.readFileSync(EXAMPLE_POLICY, "utf8"));
@@ -43,7 +53,7 @@ export const signer = (iss: string): Ed25519Authority => createEd25519Authority(
 
 export function stateDir(): string {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gateway-state-")), "state");
-  initState(dir);
+  initState(dir, { fs: unflushedFs });
   return dir;
 }
 
@@ -56,7 +66,7 @@ export interface Opened {
 
 /** Open a state directory under `policy` and rebuild runs from its records, as the server does at start. */
 export async function openRegistry(dir: string, policy: GatewayPolicy, now: () => number, extra: Partial<RunsOptions> = {}): Promise<Opened> {
-  const { records, journal, volumeId } = openState(dir, { ...policy.records, now });
+  const { records, journal, volumeId } = openState(dir, { ...policy.records, now, fs: unflushedFs });
   records.append({ kind: "start", event: "start", volume: volumeId, image: IMAGE, policy: POLICY_SHA, torn: records.torn ?? null });
   const verifier = new TokenVerifier(policy.principals, { now, fetch: async () => Buffer.alloc(0) });
   const usableOperation = (iss: string, op: string): boolean => {

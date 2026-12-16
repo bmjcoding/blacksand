@@ -24,7 +24,7 @@ import { RecordsUnavailable } from "../src/records.ts";
 import { resolveResume } from "../src/runs.ts";
 import { initState, openState } from "../src/state.ts";
 import { contractCase, type ContractCase } from "./contract.ts";
-import { EXAMPLE_POLICY, IMAGE, POLICY_SHA, stateDir } from "./fixture.ts";
+import { EXAMPLE_POLICY, IMAGE, POLICY_SHA, stateDir, unflushedFs } from "./fixture.ts";
 import { FakePublisher, GRANTS, startPaths, withLogin, type Answer } from "./paths.ts";
 import { messagesStream } from "./stack.ts";
 import { SHARED_LEAF, testRoot } from "./test-root.ts";
@@ -306,10 +306,10 @@ test("race: PUTs and streams racing a suspension leave no live run of the issuer
 
 /** A file system whose journal writes fail before the rename (`certain`) or after it, at the directory sync (`uncertain`). */
 function faults(): { fs: FsOps; mode: "none" | "certain" | "uncertain" } {
-  const control = { mode: "none" as "none" | "certain" | "uncertain", fs: realFs };
+  const control = { mode: "none" as "none" | "certain" | "uncertain", fs: unflushedFs };
   let renamed = false;
   control.fs = {
-    ...realFs,
+    ...unflushedFs,
     open: (file, flags, mode) => {
       if (control.mode === "certain" && path.basename(file).startsWith("journal.jsonl.")) throw Object.assign(new Error("injected"), { code: "EIO" });
       return realFs.open(file, flags, mode);
@@ -323,7 +323,7 @@ function faults(): { fs: FsOps; mode: "none" | "certain" | "uncertain" } {
         renamed = false;
         throw Object.assign(new Error("injected dir sync"), { code: "EIO" });
       }
-      realFs.fsync(fd);
+      unflushedFs.fsync(fd);
     },
   };
   return control;
@@ -440,14 +440,35 @@ test("contract lost-journal: a gateway started on a state directory without its 
 
 // The service's own channel (server.ts → suspend.ts): with no stand-in publisher the gateway connects to egress's suspend
 // socket, replays its committed snapshot on the hello, and a suspension answers 200 only after egress ACKs its frame. A raw
-// egress stand-in speaks the wire. Breaks if the gateway answers before the ACK or publishes without the egress pin.
-test("the suspend channel: replay on hello, the suspension's frame carries the egress pin, 200 only after its ACK", async () => {
+// egress stand-in speaks the wire; the channel's timers are mocked, so the ACK window moves only when the test ticks it.
+// Breaks if the gateway answers before the ACK, waits past ackMs for a lost one, or publishes without the egress pin.
+// The clock is frozen while sockets keep the loop alive: a frame that never comes would otherwise wait forever.
+test("the suspend channel: replay on hello, the suspension's frame carries the egress pin, 200 only after its ACK", { timeout: 10_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const ACK_MS = 2000; // paths.ts's standing ackMs
   const dir = testRoot("gws-");
   const socket = path.join(dir, "s");
-  const frames: Record<string, any>[] = [];
-  let ack = true;
+  // The hello carries the volume, which this stand-in learns from the state directory before the gateway connects.
+  const state = stateDir();
+  const volume = (JSON.parse(fs.readFileSync(path.join(state, "volume.json"), "utf8")) as { volumeId: string }).volumeId;
   const nonce = "0".repeat(32);
+  const frames: Record<string, any>[] = [];
+  const waiting: { count: number; generation: number; resolve: () => void }[] = [];
+  /** Resolves when the stand-in has received `count` frames of `generation` (heartbeats repeat the current one). */
+  const received = (generation: number, count = 1) => new Promise<void>((resolve) => {
+    if (frames.filter((f) => f.generation === generation).length >= count) return resolve();
+    waiting.push({ count, generation, resolve });
+  });
+  // "ack" answers each frame at once; "hold" keeps the ACKs until `release()`; "drop" never answers.
+  let mode: "ack" | "hold" | "drop" = "ack";
+  const held: (() => void)[] = [];
+  const release = () => ((mode = "ack"), held.splice(0).forEach((ack) => ack()));
+  const sockets = new Set<net.Socket>();
   const server = net.createServer((c) => {
+    sockets.add(c);
+    c.once("close", () => sockets.delete(c));
+    c.on("error", () => {});
+    c.write(`${JSON.stringify({ v: 1, nonce, volume, generation: 0, digest: null })}\n`);
     let buf = "";
     c.on("data", (d) => {
       buf += d.toString("utf8");
@@ -456,30 +477,52 @@ test("the suspend channel: replay on hello, the suspension's frame carries the e
         buf = buf.slice(i + 1);
         frames.push(frame);
         const digest = createHash("sha256").update(JSON.stringify({ v: 1, volume: frame.volume, generation: frame.generation, suspended: frame.suspended })).digest("hex");
-        if (ack) c.write(`${JSON.stringify({ v: 1, nonce, generation: frame.generation, digest, applied: true })}\n`);
+        const ack = () => c.write(`${JSON.stringify({ v: 1, nonce, generation: frame.generation, digest, applied: true })}\n`);
+        if (mode === "ack") ack();
+        else if (mode === "hold") held.push(ack);
+        for (const w of [...waiting]) {
+          if (frames.filter((f) => f.generation === w.generation).length >= w.count) (waiting.splice(waiting.indexOf(w), 1), w.resolve());
+        }
       }
     });
-    c.on("error", () => {});
   });
   await new Promise<void>((r) => server.listen(socket, () => r()));
-  // The hello carries the volume, which this stand-in learns from the state directory before the gateway connects.
-  const state = stateDir();
-  const volume = (JSON.parse(fs.readFileSync(path.join(state, "volume.json"), "utf8")) as { volumeId: string }).volumeId;
-  server.on("connection", (c) => c.write(`${JSON.stringify({ v: 1, nonce, volume, generation: 0, digest: null })}\n`));
-  try {
-    const p = keep(await startPaths({ standing: "channel", suspendSocket: socket, stateDir: state, mutate: (raw) => (raw.capacity.runs = 64) }));
-    await until(() => frames.length > 0);
-    assert.deepEqual([frames[0]!.generation, frames[0]!.suspended, frames[0]!.policySha256, frames[0]!.volume, frames[0]!.nonce], [0, [], "e".repeat(64), volume, nonce], "replay on hello");
-    const r = await p.admin("POST", "/admin/v1/issuers/cli/suspend", { reason: "operator" });
-    assert.deepEqual(r.json, { iss: "cli", generation: 1, suspended: true });
-    assert.ok(frames.some((f) => f.generation === 1 && JSON.stringify(f.suspended) === '["cli"]'));
-    ack = false;
-    const lost = await p.admin("POST", "/admin/v1/issuers/apps/suspend", { reason: "operator" });
-    assert.equal(lost.headers["x-blacksand-refusal"], "suspend_unavailable");
-  } finally {
+  t.after(async () => {
+    for (const c of sockets) c.destroy();
     await new Promise<void>((r) => server.close(() => r()));
     fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
+  /** Whether `answer` has settled once every I/O event already queued has run. */
+  const settledYet = async (answer: Promise<unknown>) => {
+    let settled = false;
+    void answer.then(() => (settled = true), () => (settled = true));
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    return settled;
+  };
+  const p = keep(await startPaths({ standing: "channel", suspendSocket: socket, stateDir: state, mutate: (raw) => (raw.capacity.runs = 64) }));
+  await received(0);
+  assert.deepEqual([frames[0]!.generation, frames[0]!.suspended, frames[0]!.policySha256, frames[0]!.volume, frames[0]!.nonce], [0, [], "e".repeat(64), volume, nonce], "replay on hello");
+
+  // A suspension waits for its ACK: through a heartbeat of the same frame, up to a millisecond short of ackMs.
+  mode = "hold";
+  const suspended = p.admin("POST", "/admin/v1/issuers/cli/suspend", { reason: "operator" });
+  await received(1);
+  assert.deepEqual([frames.at(-1)!.suspended, frames.at(-1)!.policySha256], [["cli"], "e".repeat(64)], "the suspension's frame carries the egress pin");
+  t.mock.timers.tick(ACK_MS - 1);
+  await received(1, 2);
+  assert.equal(await settledYet(suspended), false, "no answer before the ACK");
+  release();
+  assert.deepEqual((await suspended).json, { iss: "cli", generation: 1, suspended: true });
+
+  // A lost ACK: still waiting at ackMs - 1, then 503 suspend_unavailable one millisecond later.
+  mode = "drop";
+  const lost = p.admin("POST", "/admin/v1/issuers/apps/suspend", { reason: "operator" });
+  await received(2);
+  t.mock.timers.tick(ACK_MS - 1);
+  assert.equal(await settledYet(lost), false, "still waiting at ackMs - 1");
+  t.mock.timers.tick(1);
+  const answer = await lost;
+  assert.deepEqual([answer.status, answer.headers["x-blacksand-refusal"]], [503, "suspend_unavailable"]);
 });
 
 // R1-1 N1: an unfinished resume (its completion record failed) fences the gateway. A later tightening must not publish: the

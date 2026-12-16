@@ -8,6 +8,7 @@ import { afterEach, test } from "node:test";
 
 import { AtomicError, type FsOps, realFs } from "../src/atomic.ts";
 import { Journal } from "../src/journal.ts";
+import { unflushedFs } from "./fixture.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -23,15 +24,15 @@ function journalFile(contents = ""): string {
 const T0 = Date.UTC(2026, 0, 1);
 const now = () => T0;
 
-/** realFs whose atomic writes fail while `fail` is set: "before" fails the temp write, "rename" the rename. */
+/** unflushedFs (fixture.ts) whose atomic writes fail while `fail` is set: "before" fails the temp write, "rename" the rename. */
 function faultyFs() {
   const state = { fail: null as null | "before" | "rename", renames: 0 };
   const boom = () => {
     throw new Error("injected");
   };
   const ops: FsOps = {
-    ...realFs,
-    fsync: (fd) => (state.fail === "before" ? boom() : realFs.fsync(fd)),
+    ...unflushedFs,
+    fsync: (fd) => (state.fail === "before" ? boom() : unflushedFs.fsync(fd)),
     rename: (from, to) => {
       if (state.fail === "rename") boom();
       state.renames++;

@@ -15,6 +15,7 @@ import { parseEgressPolicy } from "../src/egress-policy.ts";
 import { realSystem } from "../src/listen.ts";
 import { dial, type AddressRules } from "../src/transport.ts";
 import { FIXTURE } from "./contract.ts";
+import { unflushedFs } from "./fixture.ts";
 import { SHARED_LEAF, testRoot } from "./test-root.ts";
 
 /** Groups the test user is in, other than its primary: one per connector. */
@@ -182,7 +183,7 @@ export async function stand(shape: PolicyShape, extra: Partial<EgressOptions> = 
       s.sha256 = written.sha256;
       const policy = parseEgressPolicy(fs.readFileSync(written.file));
       s.egress = await startEgress({
-        policy, policySha256: written.sha256, stateDir: state, system: darwin, rules,
+        policy, policySha256: written.sha256, stateDir: state, system: darwin, rules, fs: unflushedFs,
         resolve: async (host) => answers.get(host) ?? ["127.0.0.1"],
         dial: (address, _port, timeoutMs, signal, r) => dial(address, upstream.port, timeoutMs, signal, r),
         report: { ready: () => reports.push("ready"), unavailable: (code) => reports.push(code) },
@@ -195,7 +196,7 @@ export async function stand(shape: PolicyShape, extra: Partial<EgressOptions> = 
     },
   };
   if (shape.mode === "scratch") fs.writeFileSync(path.join(state, "scratch.json"), JSON.stringify(json.scratchState));
-  else initEgressState(state, parseEgressPolicy(Buffer.from(JSON.stringify(json))), shape.volume ?? VOLUME);
+  else initEgressState(state, parseEgressPolicy(Buffer.from(JSON.stringify(json))), shape.volume ?? VOLUME, unflushedFs);
   try {
     await s.restart(json);
   } catch (error) {

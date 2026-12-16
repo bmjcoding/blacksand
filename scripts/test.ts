@@ -10,8 +10,11 @@
 //   fast tier moves to a *.deep.test.* file, with the reason in its header.
 // Each file runs in its own process, as many at once as there are cores:
 // --test-isolation=none measured slower here, since it runs files one at a time.
+// Every run gets one private temporary root (0700, short, beside the system's own
+// so socket paths still fit sun_path's 104 bytes) as TMPDIR, removed when the run
+// ends however it ends: a test's leftover temp files go with it (runTests).
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -58,6 +61,67 @@ export function testFiles(tier: Tier): string[] {
   return all.filter((file) => tier === "all" || isDeep(file) === (tier === "deep")).sort();
 }
 
+/**
+ * Removes `dir` and everything in it. A macOS "deny delete" ACL a test left blocks that, so on macOS the ACLs are then cleared
+ * on what is in `dir` and only that: find -P never follows a link, and links themselves are skipped (chmod -N would follow one).
+ */
+export function removeTree(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return;
+  } catch (error) {
+    if (process.platform !== "darwin") throw error;
+  }
+  spawnSync("/usr/bin/find", ["-P", dir, "!", "-type", "l", "-exec", "/bin/chmod", "-N", "{}", "+"], { stdio: "ignore" });
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/**
+ * Runs `node --test` on `files` in its own process group, with a private TMPDIR, then exits with its status. `report` gets the
+ * time a run took that wasn't stopped by a signal. A first SIGINT or SIGTERM goes to the whole group; a second, or the runner's
+ * exit after one, ends the run with 128 + the signal's number. However it ends, the group is SIGKILLed before the root is
+ * removed, so nothing left running writes into it as it goes.
+ */
+export function runTests(files: string[], options: string[], report: (ms: number) => void = () => {}): void {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bst-")); // mkdtemp makes it 0700
+  const started = performance.now();
+  const child = spawn(process.execPath, ["--test", `--test-concurrency=${os.availableParallelism()}`, ...options, ...files], { cwd: ROOT, stdio: "inherit", env: { ...process.env, TMPDIR: tmp }, detached: true });
+  const signalGroup = (signal: NodeJS.Signals) => {
+    try {
+      process.kill(-child.pid!, signal);
+    } catch {
+      // The group is gone already.
+    }
+  };
+  const finish = (status: number) => {
+    signalGroup("SIGKILL");
+    try {
+      removeTree(tmp);
+    } catch (error) {
+      console.error(`could not remove the test run's temporary root ${tmp}: ${(error as Error).message}`);
+    }
+    process.exit(status);
+  };
+  let stopped: NodeJS.Signals | null = null;
+  const stoppedStatus = () => 128 + os.constants.signals[stopped!];
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      if (stopped) return finish(stoppedStatus());
+      stopped = signal;
+      signalGroup(signal);
+    });
+  }
+  child.on("error", (error) => {
+    console.error(`could not start node --test: ${error.message}`);
+    finish(1);
+  });
+  child.on("exit", (status) => {
+    if (stopped) return finish(stoppedStatus());
+    report(Math.round(performance.now() - started));
+    finish(status ?? 1);
+  });
+}
+
 if (import.meta.main) {
   const [tier, ...options] = process.argv.slice(2);
   if (!TIERS.includes(tier as Tier)) {
@@ -65,10 +129,8 @@ if (import.meta.main) {
     process.exit(2);
   }
   const files = testFiles(tier as Tier).map((file) => path.relative(ROOT, file));
-  const started = performance.now();
-  const result = spawnSync(process.execPath, ["--test", `--test-concurrency=${os.availableParallelism()}`, ...options, ...files], { cwd: ROOT, stdio: "inherit" });
-  const ms = Math.round(performance.now() - started);
-  console.error(`${tier} tier: ${files.length} files in ${(ms / 1000).toFixed(1)} s`);
-  if (tier === "fast" && ms > FAST_BUDGET_MS) console.error(`the fast tier took over ${FAST_BUDGET_MS / 1000} s: move the slowest tests to a *.deep.test.* file`);
-  process.exit(result.status ?? 1);
+  runTests(files, options, (ms) => {
+    console.error(`${tier} tier: ${files.length} files in ${(ms / 1000).toFixed(1)} s`);
+    if (tier === "fast" && ms > FAST_BUDGET_MS) console.error(`the fast tier took over ${FAST_BUDGET_MS / 1000} s: move the slowest tests to a *.deep.test.* file`);
+  });
 }

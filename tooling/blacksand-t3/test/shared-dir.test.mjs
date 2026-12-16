@@ -133,8 +133,10 @@ test("an ancestor other accounts can write, however far up, is refused", () => {
   assert.equal(mode(requests), 0o1733);
 });
 
-test("an ACL that lets others write an ancestor is refused; one on the shared folder is removed", { skip: !isMac && "macOS ACLs" }, () => {
+test("an ACL that lets others write an ancestor is refused; one on the shared folder is removed", { skip: !isMac && "macOS ACLs" }, (t) => {
   const { a, root, requests } = layout();
+  // The deny entry below would keep the folder from being removed.
+  t.after(() => spawnSync("/bin/chmod", ["-N", a]));
   assert.equal(spawnSync("/bin/chmod", ["+a", "everyone allow add_subdirectory,delete_child", a]).status, 0);
   assert.deepEqual(aclWriteGrants(a), ["group:everyone allow add_subdirectory,delete_child"]);
   assert.throws(() => ensureRequestDir(requests), /has ACL entries other accounts could write through/);
