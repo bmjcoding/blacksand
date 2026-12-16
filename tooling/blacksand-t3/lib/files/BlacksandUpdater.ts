@@ -307,6 +307,9 @@ export const make = ElectronUpdater.ElectronUpdater.of({
       catch: (cause) => new BuildFailed({ channel: downloadChannel, cause }),
     });
   }),
+  // Upstream stages a downloaded ZIP with macOS Squirrel here. `blacksand t3 apply`
+  // installs the staged build after quit instead, so there is nothing to prepare.
+  prepareInstall: Effect.void,
   quitAndInstall: ({ isSilent, isForceRunAfter }) =>
     Effect.try({
       try: () => {

@@ -83,3 +83,13 @@ test("desktop identity stays isolated from official T3 Code", () => {
   assert.match(replaces("desktop/identity-package-name"), /name: "blacksand-t3",/);
   assert.match(replaces("desktop/identity-user-data"), /"blacksand-t3"/);
 });
+
+test("only update checks the user starts reach the network, and install preparation stays local", () => {
+  const routed = byId.get("desktop/updater-manual-checks-only").edits[1];
+  // Upstream resets its install-time freshness record at the start of every check; both paths keep it.
+  for (const text of [routed.find, routed.replace]) assert.match(text, / {2}\) \{\n {4}yield\* Ref\.set\(downloadCheckRef, null\);\n {4}const restoreDowngrade/);
+  assert.match(routed.replace, /reason !== undefined && BlacksandUpdater\.isManualCheck\(reason\)\n\s+\? BlacksandUpdater\.checkUpstream\n\s+: electronUpdater\.checkForUpdates\(manualInstall\)/);
+  const updater = file("BlacksandUpdater.ts");
+  assert.match(updater, /\n {2}prepareInstall: Effect\.void,\n/, "apply installs after quit; nothing to stage or fetch beforehand");
+  assert.match(updater, /checkForUpdates: \(_manualInstall\?: boolean\) => check\(true\),/, "background checks read local state");
+});
