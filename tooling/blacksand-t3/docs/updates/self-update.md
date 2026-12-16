@@ -84,8 +84,9 @@ never from `HEAD`:
   `http.*`, `credential.*`, proxies, transport programs, `protocol.*.allow`, or partial
   clones ([troubleshooting](../troubleshooting.md#self-update)).
 - The upstream mirror belongs to the build account (`_blacksand-build`). Only that account
-  fetches into the mirror or reads file contents from it; owner-side metadata reads pass
-  `--no-lazy-fetch`.
+  fetches into the mirror or reads from it. The owner's reads (metadata, and one tracked
+  file at a time for `blacksand t3 drift file --source`) run as that account through
+  sudo, in a fixed set of argument forms, with `--no-lazy-fetch`.
 
 ## Limits
 

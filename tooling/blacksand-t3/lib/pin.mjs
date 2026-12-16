@@ -163,6 +163,27 @@ export function compareRefs(a, b) {
 }
 
 /**
+ * Why `upgrade` mustn't move `channel`'s policy `prev` to release `ref`, or null:
+ * a hold is a maintainer's, changed only when `--channel` names it (`named`),
+ * and a floor moves back only with `--allow-downgrade`.
+ */
+export function upgradeProblem(channel, prev, ref, { named = false, allowDowngrade = false } = {}) {
+  if (prev?.mode === "held" && !named) return `${channel} is held by signed policy (${prev.reason}); name it with --channel to raise its floor`;
+  const floor = prev?.mode === "floating" || prev?.mode === "held" ? prev.floor : null;
+  if (floor && !allowDowngrade && compareRefs(ref, floor.ref) < 0) {
+    return `${ref} is older than ${channel}'s signed floor ${floor.ref}; pass --allow-downgrade to lower the floor`;
+  }
+  return null;
+}
+
+/** A channel's next pin.json v2 entry once `upgrade` verified `record`: a floating or held floor moves, keeping its soakHours or reason; anything else is pinned. */
+export function upgradedEntry(prev, record) {
+  if (prev?.mode === "floating") return { mode: "floating", floor: record, ...(prev.soakHours !== undefined ? { soakHours: prev.soakHours } : {}) };
+  if (prev?.mode === "held") return { mode: "held", reason: prev.reason, floor: record };
+  return { mode: "pinned", ...record };
+}
+
+/**
  * The commit upstream's release tag `ref` names, from `git ls-remote` (an
  * annotated tag peeled to its commit), or null when upstream has no such tag.
  */

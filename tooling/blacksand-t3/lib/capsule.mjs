@@ -317,6 +317,20 @@ export function readDriftCapsule(driftId = null, { sharedState = SHARED_STATE } 
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+/**
+ * What a capsule's failure says about the typecheck, from its host reasonClass:
+ * "failed" for type errors; "not_run" when the final stripped configuration
+ * wasn't typechecked (a strip rule or the pnpm pin stopped the build, possibly
+ * after a typecheck that left optional features out and stripped again), so no
+ * type errors means unknown, not clean; "unknown" for anything else. Derived,
+ * not stored, so capsules written before it read the same way.
+ */
+export function typecheckState(reasonClass) {
+  if (reasonClass === "typecheck_drift") return "failed";
+  if (reasonClass === "strict_rule_drift" || reasonClass === "pnpm_pin_drift") return "not_run";
+  return "unknown";
+}
+
 /** Whether a capsule has been superseded by newer rules (`currentDigest`) or a newer installed SHA (`currentSha`). */
 export function isCapsuleSuperseded(capsule, { currentDigest = null, currentSha = null } = {}) {
   if (!capsule?.host) return true;
@@ -346,11 +360,13 @@ function guestBudget(maxBytes) {
 /**
  * Projects a stored drift capsule at disclosure level L0, L1, L2 (single rule),
  * or L3 (file slice), enforcing Verdict byte ceilings and response size cap.
+ * L3 slices the capsule's diff of `filePath`, or `source` when given: upstream's
+ * text of any file at `host.toSha` (lib/drift.mjs upstreamSource).
  */
-export function projectCapsule(capsule, { level = "L1", ruleId = null, filePath = null, offset = 0, length = 65536, currentDigest = null, currentSha = null } = {}) {
+export function projectCapsule(capsule, { level = "L1", ruleId = null, filePath = null, source = null, offset = 0, length = 65536, currentDigest = null, currentSha = null } = {}) {
   if (!["L0", "L1", "L2", "L3"].includes(level)) throw new Error(`invalid disclosure level ${JSON.stringify(level)}`);
   const superseded = isCapsuleSuperseded(capsule, { currentDigest, currentSha });
-  const host = { ...capsule.host, superseded };
+  const host = { ...capsule.host, superseded, typecheck: typecheckState(capsule.host?.reasonClass) };
 
   if (level === "L0") {
     return { schema: DRIFT_SCHEMA, level: "L0", host, guest: null };
@@ -371,8 +387,9 @@ export function projectCapsule(capsule, { level = "L1", ruleId = null, filePath 
         message: budget.take(r.message, 240),
       });
     }
-    const typeErrors = [];
-    for (const e of capsule.guest?.typeErrors ?? []) {
+    // Only a typecheck that ran has a list; null says there's none to read.
+    const typeErrors = host.typecheck === "failed" ? [] : null;
+    for (const e of typeErrors ? (capsule.guest?.typeErrors ?? []) : []) {
       if (budget.remaining() <= 0) break;
       typeErrors.push({
         file: budget.take(e.file, 160),
@@ -448,29 +465,40 @@ export function projectCapsule(capsule, { level = "L1", ruleId = null, filePath 
       rule: detail,
     };
   } else {
-    // L3: bounded diff/commit view of one drifted file with offset/length slicing.
+    // L3: one file with offset/length slicing: the capsule's diff of it, or upstream's source.
     if (!filePath || typeof filePath !== "string") throw new Error("L3 requires a file path");
-    const fileEntry = (capsule.guest?.files ?? []).find((f) => f.path === filePath);
-    if (!fileEntry) throw new Error(`file ${filePath} not found in capsule ${host.driftId}`);
-    const rendered = [
-      `# ${fileEntry.path} (${fileEntry.exists ? "exists" : "deleted"})`,
-      ...(fileEntry.commits ?? []).map((c) => `commit ${c.sha.slice(0, 10)} ${c.title}`),
-      "",
-      ...(fileEntry.hunks ?? []).flatMap((h) => [
-        `@@ ${h.header} @@`,
-        ...(h.lines ?? []).map((l) => (l.kind === "gap" ? `... (${l.count} lines)` : `${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}${l.text}`)),
-      ]),
-    ].join("\n");
+    let text = source;
+    if (typeof source !== "string") {
+      const fileEntry = (capsule.guest?.files ?? []).find((f) => f.path === filePath);
+      if (!fileEntry) throw new Error(`file ${filePath} not found in capsule ${host.driftId}; --source reads any upstream file`);
+      text = [
+        `# ${fileEntry.path} (${fileEntry.exists ? "exists" : "deleted"})`,
+        ...(fileEntry.commits ?? []).map((c) => `commit ${c.sha.slice(0, 10)} ${c.title}`),
+        "",
+        ...(fileEntry.hunks ?? []).flatMap((h) => [
+          `@@ ${h.header} @@`,
+          ...(h.lines ?? []).map((l) => (l.kind === "gap" ? `... (${l.count} lines)` : `${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}${l.text}`)),
+        ]),
+      ].join("\n");
+    }
+    // Sanitized once, up front, so offsets, totalChars and consecutive slices all
+    // count the same text. Offsets are UTF-16 code units (JavaScript string
+    // indexes); lengths are UTF-8 bytes. The next slice starts at offset + content.length.
+    const rendered = sanitizeGuest(text, Infinity).text;
     const start = Math.max(0, Math.floor(Number(offset) || 0));
-    const sliceLen = Math.min(maxBytes, Math.max(0, Math.floor(Number(length) || maxBytes)));
-    const rawSlice = rendered.slice(start);
-    const content = budget.take(rawSlice, sliceLen);
+    const sliceLen = Number.isFinite(Number(length)) ? Math.min(maxBytes, Math.max(0, Math.floor(Number(length)))) : maxBytes;
+    const content = budget.take(rendered.slice(start), sliceLen);
+    if (sliceLen > 0 && !content && start < rendered.length) {
+      const next = Buffer.byteLength(String.fromCodePoint(rendered.codePointAt(start)), "utf8");
+      throw new Error(`--length ${sliceLen} is too small for the character at offset ${start}, which takes ${next} bytes`);
+    }
     guestPayload = {
       tainted: true,
       maxBytes,
       bytes: budget.used(),
-      truncated: budget.truncated() || start + content.length < rendered.length,
-      file: sanitizeGuest(fileEntry.path, 256).text,
+      truncated: start + content.length < rendered.length,
+      file: sanitizeGuest(filePath, 256).text,
+      kind: typeof source === "string" ? "source" : "diff",
       offset: start,
       totalChars: rendered.length,
       content,

@@ -64,5 +64,6 @@ For `fix`-class drift, the updater writes a content-addressed drift capsule (`bl
 
 - Upstream releases on `floating` channels install automatically across desktop and SSH host machines with zero version-bump commits to `main`.
 - Commits to `main` are needed only when strip rules, `known-hosts.txt`, `security-overrides.json`, `known-resolutions.txt`, channel modes/holds, or the rarely-bumped `floor` change — all still gated by hardware-signed merges.
+- A strip-rule change can strand the `floor`: once the rules no longer apply at the floor's commit, a fresh install has no buildable baseline. Such a change raises the floor in the same PR (`blacksand t3 upgrade --channel <channel> --ref <tag> --no-install`, the only writer of `pin.json`). `blacksand t3 check --floor` applies the rules at every floor, and `.githooks/pre-push` runs it when a push changes the rules.
 - External users running `blacksand-t3` verify signed policy using only `.allowed_signers` (no maintainer YubiKey required), receive automatic updates, and see clear "Update held · Installed version unchanged" messaging when upstream breaks a rule.
 - Both desktop and host builds serialize on a machine-wide update lock, and worktree check runs never overwrite the runtime CLI shim or staged output.

@@ -12,6 +12,7 @@ This page is a reference, not a block to paste.
 | `blacksand t3 update` | build the pinned release on your track, then strip, build, verify, smoke-test and install it |
 | `blacksand t3 update --force` | rebuild even when nothing changed |
 | `blacksand t3 update --channel nightly` | build a given track: nightly, preview or stable. It refuses a track that `pin.json` doesn't pin |
+| `blacksand t3 upgrade --channel nightly --ref TAG --no-install` | build and verify TAG without installing, then write it into `pin.json`: a floating or held channel's floor (keeping its soak or hold reason), else its pin. It refuses a held channel unless `--channel` names it, and a floor older than the current one unless `--allow-downgrade` |
 | `blacksand t3 update --channel stable --allow-downgrade` | switch to a track whose release is older than the one installed. Without this flag, it keeps the installed one |
 | `blacksand t3 update --channel stable --unpinned` | build a track that `pin.json` doesn't pin. It takes the track's newest release that is at least 48 hours old, without the evaluator's gates |
 | `blacksand t3 update --ref TAG_OR_SHA` | build any tag or commit you name, without checking it against the pin |
@@ -20,7 +21,12 @@ This page is a reference, not a block to paste.
 | `blacksand t3 poll --offline` | the same check, from local state only. The app's automatic checks run this |
 | `blacksand t3 check` | dry-run the rules against the pinned release, or any release with `--ref`, without building |
 | `blacksand t3 check --build` | also build, scan and smoke-test it, without installing |
+| `blacksand t3 check --floor` | dry-run the rules at every signed floor in `pin.json` (or one track's, with `--channel`). It checks every floor even if one can't be checked, then exits 3 if a floor fails, or 1 if none failed but one couldn't be checked. A floating floor that needs a rule fix is raised in the same PR with `upgrade --channel C --ref TAG --no-install`; a held channel's floor, or a security failure, is a maintainer's. The pre-push hook runs it when a push changes what `check` evaluates |
 | `blacksand t3 drift` | open what upstream changed under the features a build left out |
+| `blacksand t3 drift show ID --json` | show a held update's drift capsule: the trusted `host` fields, including `typecheck` (`failed`, or `not_run` when the final stripped configuration wasn't typechecked), and a short tainted `guest` excerpt |
+| `blacksand t3 drift rule ID RULE --json` | zoom into one broken rule: its anchor, where it is upstream now, and the diff around it |
+| `blacksand t3 drift file ID FILE --json` | a slice of the capsule's diff of FILE: `--length M` bytes (at most 64 KiB) from `--offset N`, counted in characters (UTF-16 code units) of the sanitized text. The next slice starts at `offset` plus the returned `content`'s length. A `--length` too small for the next character is an error |
+| `blacksand t3 drift file ID FILE --source --json` | the same slice of upstream's FILE at the capsule's commit: any tracked regular file up to 4 MiB, read from the local mirror without a checkout or the network, so only contents the mirror already holds |
 | `blacksand t3 review` | gather the waiting build's report and upstream commits for an agent |
 | `blacksand t3 smoke` | rerun the zero-egress smoke test on the last build |
 | `blacksand t3 launch` | open the app, first installing a waiting build if this clone's commit made it |

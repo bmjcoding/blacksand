@@ -40,6 +40,17 @@ export const STEPS = [
 const PERCENT = new Map(STEPS.map(({ step, percent }) => [step, percent]));
 const BUILD_STEPS = new Set(STEPS.filter(({ build }) => build).map(({ step }) => step));
 
+/**
+ * readline (lib/builder.mjs runAsBuilder) ends a line at U+2028 and U+2029 as
+ * well as \r and \n, so none reaches stdout raw: in an event (JSON leaves them
+ * raw) one would split it into pieces that parse as nothing; in a log line
+ * carrying upstream text, one would start a new line that could read as an event.
+ */
+const escapeSeparators = (text) => text.replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+
+/** One event's stdout line. */
+export const eventLine = (event) => `${EVENT_PREFIX}${escapeSeparators(JSON.stringify(event))}\n`;
+
 let enabled = false;
 /** The real stdout's write, once events have been on. */
 let writeEvent = null;
@@ -51,10 +62,11 @@ let lineStart = true;
 /**
  * `text`, written at the start of a line (`atStart`) or in the middle of one,
  * with a space before each line that starts with EVENT_PREFIX, or that ends
- * the text partway into it: the next write could finish the prefix.
+ * the text partway into it: the next write could finish the prefix. U+2028 and
+ * U+2029 come out escaped, as text.
  */
 export const plain = (text, atStart = true) =>
-  text
+  escapeSeparators(text)
     .split(/(?<=[\r\n])/)
     .map((piece, i) => {
       const line = piece.replace(/[\r\n]$/, "");
@@ -71,7 +83,7 @@ export const enableEvents = (on) => {
   const write = process.stdout.write.bind(process.stdout);
   writeEvent = (event) => {
     lineStart = true;
-    return write(`${EVENT_PREFIX}${JSON.stringify(event)}\n`);
+    return write(eventLine(event));
   };
   process.stdout.write = (chunk, ...rest) => {
     const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();

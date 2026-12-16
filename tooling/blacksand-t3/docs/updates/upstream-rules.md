@@ -138,6 +138,17 @@ lightweight version stamp and change list. Next
 to the report is its data (`<version>.json`). `blacksand t3 review` gathers it, with
 upstream's commits, for an agent to read.
 
+An update held for a rule to fix also writes a drift capsule, which an agent reads in
+steps (`.agents/skills/t3-rule-drift/SKILL.md`): `blacksand t3 drift show`, `drift rule`
+and `drift file`. Each answer keeps Blacksand's own fields (`host`) apart from upstream's
+text (`guest`, marked `tainted` and capped in size). `host.typecheck` is `not_run` when
+the final stripped configuration wasn't typechecked: a strip rule or the pnpm pin
+stopped the build first, sometimes after a typecheck that left optional features out.
+No type errors then means unknown, not clean, and `check --build` finds out.
+`drift file --source` reads any upstream file at the capsule's commit (up to 4 MiB,
+from what the local mirror already holds), for a type error in a file the capsule
+doesn't hold.
+
 ## Fixing a rule
 
 1. Run `blacksand t3 drift` to see what upstream changed.
@@ -145,7 +156,16 @@ upstream's commits, for an agent to read.
    the rules against the pinned release, or against any release with `--ref`, so you
    can try a change without building. `blacksand t3 check --build` also builds, scans
    and smoke-tests the release, without installing it.
-3. Commit the change, signed. The rules are a repository file, so a change reaches a
+3. Run `blacksand t3 check --floor`. A rule change can leave a signed floor in
+   `pin.json` that the rules no longer fit, and a fresh install builds the floor. If a
+   floor fails (exit 3), raise it in the same change with
+   `blacksand t3 upgrade --channel <channel> --ref <tag> --no-install`, the only writer
+   of `pin.json`. That applies to a floating channel whose rules need a fix: a held
+   channel's floor, or a security failure, is a maintainer's call. `upgrade` keeps a
+   hold's reason, changes a held channel only when `--channel` names it, and won't
+   lower a floor without `--allow-downgrade`. The pre-push hook runs `check --floor`
+   when a push changes what `check` evaluates.
+4. Commit the change, signed. The rules are a repository file, so a change reaches a
    machine only with the owner's signature.
 
 New stock-T3 wording that `stock/own-t3` doesn't rewrite needs a rule that replaces it.

@@ -6,6 +6,10 @@
 #        (use your day-to-day 1Password SSH key on PR branches, and reserve the YubiKey for main).
 #   2. shellcheck on any shell scripts the push changes.
 #   3. TypeScript check and fast tests.
+#   4. When the push changes what blacksand-t3's `check` evaluates (the rules and their files,
+#      features, strip engine, overrides, host allowlist, pnpm pin), `t3 check --floor`:
+#      a rule change that strands a signed floor in pin.json must raise it in the same PR.
+#      This runs this clone's own code, on this machine; `blacksand merge` never runs PR code.
 #   Before any of these, a branch other than main must be named <type>/<description>,
 #   where <type> is one of the conventional commit types below (for example feat/one-gateway).
 # Turn it on once per clone: git config core.hooksPath .githooks
@@ -17,7 +21,8 @@ zero=0000000000000000000000000000000000000000
 changed=$(mktemp)
 signers=$(mktemp)
 test_log=$(mktemp)
-trap 'rm -f "$changed" "$signers" "$test_log"' EXIT
+floor_log=$(mktemp)
+trap 'rm -f "$changed" "$signers" "$test_log" "$floor_log"' EXIT
 
 has_signers=0
 if git cat-file -e HEAD:.allowed_signers 2>/dev/null; then
@@ -70,7 +75,7 @@ while read -r _ local_sha remote_ref remote_sha; do
   fi
 
   git rev-list "$local_sha" --not --remotes | while read -r commit; do
-    git diff-tree --no-commit-id --name-only -r --diff-filter=ACMR "$commit"
+    git diff-tree --no-commit-id --name-only -r "$commit"
   done >>"$changed"
 done
 
@@ -110,3 +115,22 @@ if ! node scripts/test.ts fast >"$test_log" 2>&1; then
 fi
 summary=$(grep -E '^fast tier:' "$test_log" | tail -n 1 || true)
 echo "pre-push: typecheck + ${summary:-fast tests} passed" >&2
+
+# Exit 3 means a floor fails the rules; anything else means the check couldn't run
+# here (no upstream mirror or build account, as in a fork, or the build lock is busy).
+if grep -Eq '^tooling/blacksand-t3/lib/(files/|(rules|features|strip-engine|build|icon-backdrop|overrides|pnpm)\.mjs$|overrides\.json$|known-hosts\.txt$)' "$changed"; then
+  floor_status=0
+  ./tooling/blacksand-t3/bin/t3 check --floor >"$floor_log" 2>&1 || floor_status=$?
+  case "$floor_status" in
+    0) echo "pre-push: every signed floor in pin.json passes the changed rules" >&2 ;;
+    3)
+      cat "$floor_log" >&2
+      echo "pre-push: refusing to push: a signed floor in pin.json fails the changed rules; each line above says who acts" >&2
+      exit 1
+      ;;
+    *)
+      tail -n 5 "$floor_log" >&2
+      echo "pre-push: warning: couldn't check the signed floors against the changed rules (exit $floor_status); pushing anyway" >&2
+      ;;
+  esac
+fi
