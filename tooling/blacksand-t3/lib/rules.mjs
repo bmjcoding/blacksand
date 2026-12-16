@@ -1472,6 +1472,7 @@ export const makeRules = ({ updater }) => [
       {
         find:
           "    allowDowngrade: boolean,\n  ) {\n" +
+          "    yield* Ref.set(downloadCheckRef, null);\n" +
           "    const restoreDowngrade = yield* electronUpdater.allowDowngrade;\n" +
           "    if (allowDowngrade && !manualInstall) yield* electronUpdater.setAllowDowngrade(true);\n" +
           "    return yield* electronUpdater\n" +
@@ -1481,6 +1482,7 @@ export const makeRules = ({ updater }) => [
           "    allowDowngrade: boolean,\n" +
           "    reason?: string,\n" +
           "  ) {\n" +
+          "    yield* Ref.set(downloadCheckRef, null);\n" +
           "    const restoreDowngrade = yield* electronUpdater.allowDowngrade;\n" +
           "    if (allowDowngrade && !manualInstall) yield* electronUpdater.setAllowDowngrade(true);\n" +
           "    return yield* (\n" +
