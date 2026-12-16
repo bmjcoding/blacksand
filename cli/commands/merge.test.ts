@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { test } from "node:test";
 
 import { runCli } from "../cli.ts";
@@ -46,6 +49,8 @@ test("deletableBranchName strips refs/heads and origin/ prefixes and refuses mai
   assert.equal(deletableBranchName("HEAD"), null);
   assert.equal(deletableBranchName("a".repeat(40)), null);
   assert.equal(deletableBranchName(null), null);
+  assert.equal(deletableBranchName("--force"), null, "a name git would read as an option");
+  assert.equal(deletableBranchName("origin/-x"), null);
 });
 
 test("normalizePushUrl converts GitHub HTTPS and SSH URLs to canonical git@github.com SSH URLs and preserves absolute mirrors", () => {
@@ -124,5 +129,49 @@ test("merge and push validate CLI arguments before touching git", async () => {
     const r = await run(...argv);
     assert.equal(r.exit, 2, argv.join(" "));
     assert.match(r.err + r.out, /blacksand:|usage/, argv.join(" "));
+  }
+});
+
+test("merge refuses a YubiKey with no terminal and no --pin-file, and a PIN file others can read, before running gh or git, and deletes a good PIN file however it ends", async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-merge-test-")));
+  try {
+    const sk = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIExample";
+    const base = ["merge", "42", "--repo", dir, "--url", path.join(dir, "remote.git"), "--root", "a".repeat(40), "--signing-key", sk];
+
+    const noTty = await run(...base);
+    assert.equal(noTty.exit, 4, noTty.err);
+    assert.match(noTty.err, /no terminal for the YubiKey PIN prompt; pass --pin-file FILE/);
+
+    const shared = path.join(dir, "pin");
+    fs.writeFileSync(shared, "123456\n", { mode: 0o644 });
+    fs.chmodSync(shared, 0o644);
+    const loose = await run(...base, "--pin-file", shared, "--json");
+    assert.equal(loose.exit, 4);
+    assert.match(JSON.parse(loose.out).problem, /mode 644/);
+    assert.equal(fs.readFileSync(shared, "utf8"), "123456\n", "a refused PIN file is left as it was");
+
+    // A good PIN file is one-use: deleted even when merge stops before landing (here: no target to land).
+    const good = path.join(dir, "good-pin");
+    fs.writeFileSync(good, "123456\n", { mode: 0o600 });
+    const stopped = await run("merge", "--repo", dir, "--url", path.join(dir, "remote.git"), "--root", "a".repeat(40), "--signing-key", sk, "--pin-file", good);
+    assert.equal(stopped.exit, 2, stopped.err);
+    assert.equal(fs.existsSync(good), false);
+
+    // A command line that doesn't parse (a typo'd flag): a good file is deleted, a loose one left alone.
+    fs.writeFileSync(good, "123456\n", { mode: 0o600 });
+    const typo = await run("merge", "42", "--pin-file", good, "--keep-brnach");
+    assert.equal(typo.exit, 2);
+    assert.equal(fs.existsSync(good), false);
+    const typoLoose = await run("merge", "42", "--keep-brnach", "--pin-file", shared);
+    assert.equal(typoLoose.exit, 2);
+    assert.equal(fs.readFileSync(shared, "utf8"), "123456\n");
+
+    // Even a usage error right after parsing.
+    fs.writeFileSync(good, "123456\n", { mode: 0o600 });
+    const usage = await run("merge", "1", "2", "--pin-file", good);
+    assert.equal(usage.exit, 2);
+    assert.equal(fs.existsSync(good), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

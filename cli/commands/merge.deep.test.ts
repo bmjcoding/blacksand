@@ -78,7 +78,7 @@ async function runMerge(...argv: string[]) {
   return { exit, out: out.join(""), err: err.join("") };
 }
 
-test("blacksand merge deletes both the remote and local feature branch after pushing main, while leaving unrelated branches alone", async () => {
+test("blacksand merge lands from a dirty checkout on another branch while main is checked out in another worktree, leaves the checkout alone, and deletes the merged branches", async () => {
   const w = world();
   // Create an unrelated branch that must stay intact.
   gitIn(w.repo, ["checkout", "-q", "-b", "feat/unrelated"]);
@@ -91,7 +91,16 @@ test("blacksand merge deletes both the remote and local feature branch after pus
   const prHead = w.commit({ "feature.txt": "ok\n" }, w.onepw, "Add feature");
   gitIn(w.repo, ["push", "-q", "-u", "origin", "feat/cleanup-demo"]);
 
-  // Run `merge` directly from the feature branch (passing explicit target + local mirror).
+  // The caller's checkout: on feat/unrelated with edits and an untracked file, and main
+  // checked out in a second worktree (so git would refuse to check main out here).
+  gitIn(w.repo, ["checkout", "-q", "feat/unrelated"]);
+  const mainTree = path.join(w.dir, "main-tree");
+  gitIn(w.repo, ["worktree", "add", "-q", mainTree, "main"]);
+  fs.writeFileSync(path.join(w.repo, "other.txt"), "edited, not committed\n");
+  fs.writeFileSync(path.join(w.repo, "scratch.txt"), "untracked\n");
+  const statusBefore = gitIn(w.repo, ["status", "--porcelain", "--untracked-files=all"]);
+  const worktreesBefore = gitIn(w.repo, ["worktree", "list", "--porcelain"]);
+
   const res = await runMerge(
     "feat/cleanup-demo",
     "--repo", w.repo,
@@ -109,9 +118,20 @@ test("blacksand merge deletes both the remote and local feature branch after pus
   assert.equal(payload.pushed, true);
   assert.equal(payload.prHead, prHead);
   assert.deepEqual(payload.cleanup, { remoteDeleted: true, localDeleted: true, warnings: [] });
+  const parents = gitIn(w.repo, ["rev-list", "--parents", "-n", "1", payload.mergeCommit]).split(" ").slice(1);
+  assert.deepEqual(parents, [w.root, prHead]);
 
-  // Local repo is on main and local + remote-tracking refs for feat/cleanup-demo are gone.
-  assert.equal(gitIn(w.repo, ["symbolic-ref", "--short", "HEAD"]), "main");
+  // The caller's checkout, its edits, local main and the other worktree are exactly as they were;
+  // the temporary worktree is gone.
+  assert.equal(gitIn(w.repo, ["symbolic-ref", "--short", "HEAD"]), "feat/unrelated");
+  assert.equal(gitIn(w.repo, ["rev-parse", "HEAD"]), unrelatedHead);
+  assert.equal(gitIn(w.repo, ["status", "--porcelain", "--untracked-files=all"]), statusBefore);
+  assert.equal(fs.readFileSync(path.join(w.repo, "other.txt"), "utf8"), "edited, not committed\n");
+  assert.equal(gitIn(w.repo, ["rev-parse", "refs/heads/main"]), w.root, "local main isn't moved");
+  assert.equal(gitIn(mainTree, ["rev-parse", "HEAD"]), w.root);
+  assert.equal(gitIn(mainTree, ["status", "--porcelain", "--untracked-files=all"]), "");
+  assert.equal(gitIn(w.repo, ["worktree", "list", "--porcelain"]), worktreesBefore);
+
   const localBranches = gitIn(w.repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).split("\n");
   assert.ok(!localBranches.includes("feat/cleanup-demo"), `local branch still present: ${localBranches.join(", ")}`);
   assert.ok(localBranches.includes("feat/unrelated"));
@@ -124,6 +144,39 @@ test("blacksand merge deletes both the remote and local feature branch after pus
   assert.equal(refs["refs/heads/main"], payload.mergeCommit);
   assert.equal(refs["refs/heads/feat/cleanup-demo"], undefined);
   assert.equal(refs["refs/heads/feat/unrelated"], unrelatedHead);
+});
+
+test("blacksand merge run from the feature branch itself lands it and keeps the checked-out local branch with a warning", async () => {
+  const w = world();
+  gitIn(w.repo, ["checkout", "-q", "-b", "feat/here"]);
+  const prHead = w.commit({ "here.txt": "ok\n" }, w.onepw, "Land from here");
+  gitIn(w.repo, ["push", "-q", "-u", "origin", "feat/here"]);
+
+  const res = await runMerge("feat/here", "--repo", w.repo, "--url", w.remote, "--root", w.root, "--signing-key", w.yubikey.private, "--ssh-program", "ssh-keygen", "--no-pin-check", "--json");
+  assert.equal(res.exit, 0, `${res.out}\n${res.err}`);
+  const payload = JSON.parse(res.out);
+  assert.equal(payload.pushed, true);
+  assert.equal(payload.cleanup.remoteDeleted, true);
+  assert.equal(payload.cleanup.localDeleted, false);
+  assert.match(payload.cleanup.warnings.join("\n"), /kept local branch feat\/here: a worktree has it checked out/);
+  assert.equal(gitIn(w.repo, ["symbolic-ref", "--short", "HEAD"]), "feat/here");
+  assert.equal(gitIn(w.repo, ["rev-parse", "HEAD"]), prHead);
+});
+
+test("blacksand merge --no-push signs and verifies the merge without moving any ref", async () => {
+  const w = world();
+  gitIn(w.repo, ["checkout", "-q", "-b", "feat/dry"]);
+  const prHead = w.commit({ "dry.txt": "ok\n" }, w.onepw, "Dry run");
+  const refsBefore = gitIn(w.repo, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+
+  const res = await runMerge("feat/dry", "--no-push", "--repo", w.repo, "--url", w.remote, "--root", w.root, "--signing-key", w.yubikey.private, "--ssh-program", "ssh-keygen", "--no-pin-check", "--json");
+  assert.equal(res.exit, 0, `${res.out}\n${res.err}`);
+  const payload = JSON.parse(res.out);
+  assert.equal(payload.landed, true);
+  assert.equal(payload.pushed, false);
+  assert.deepEqual(gitIn(w.repo, ["rev-list", "--parents", "-n", "1", payload.mergeCommit]).split(" ").slice(1), [w.root, prHead]);
+  assert.equal(gitIn(w.repo, ["for-each-ref", "--format=%(refname) %(objectname)"]), refsBefore, "no local ref moved");
+  assert.equal(remoteRefs(w.repo, w.remote).get("refs/heads/main"), w.root, "nothing was pushed");
 });
 
 test("blacksand merge --keep-branch preserves both remote and local feature branches", async () => {
@@ -194,10 +247,93 @@ test("cleanupMergedBranch prunes origin tracking ref and deletes local branch cl
   );
   assert.equal(res.exit, 0, `${res.out}\n${res.err}`);
   gitIn(w.remote, ["update-ref", "-d", "refs/heads/feat/already-deleted"]);
+  // Landing left the checkout on the feature branch; a checked-out branch is never deleted, so move off it.
+  assert.equal(gitIn(w.repo, ["symbolic-ref", "--short", "HEAD"]), "feat/already-deleted");
+  gitIn(w.repo, ["checkout", "-q", "main"]);
 
   const cleaned = cleanupMergedBranch({ repo: w.repo, url: w.remote, prHead, branchName: "feat/already-deleted" });
   assert.deepEqual(cleaned.warnings, []);
   assert.equal(cleaned.localDeleted, true);
   const tracking = gitIn(w.repo, ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]).split("\n");
   assert.ok(!tracking.includes("origin/feat/already-deleted"), `stale tracking ref left behind: ${tracking.join(", ")}`);
+});
+
+function gitTry(cwd: string, args: string[]) {
+  const env = { PATH: process.env.PATH, HOME: cwd, LANG: "C", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "Bailey", GIT_AUTHOR_EMAIL: "bailey@example.com", GIT_COMMITTER_NAME: "Bailey", GIT_COMMITTER_EMAIL: "bailey@example.com" };
+  return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { encoding: "utf8", env });
+}
+
+test("cleanupMergedBranch keeps a local branch a paused rebase in another worktree uses, and deletes its tracking settings with it once it's free", () => {
+  const w = world();
+  gitIn(w.repo, ["checkout", "-q", "-b", "feat/rebasing"]);
+  const prHead = w.commit({ "r.txt": "1\n" }, w.onepw, "Rebasing");
+  gitIn(w.repo, ["push", "-q", "-u", "origin", "feat/rebasing"]);
+  gitIn(w.repo, ["checkout", "-q", "main"]);
+  const other = path.join(w.dir, "other");
+  gitIn(w.repo, ["worktree", "add", "-q", other, "feat/rebasing"]);
+  // The rebase replays the commit, then its exec fails and it stops, with HEAD detached in that worktree.
+  assert.notEqual(gitTry(other, ["rebase", "--force-rebase", "--exec", "false", w.root]).status, 0);
+  assert.ok(!gitIn(w.repo, ["worktree", "list", "--porcelain"]).includes("branch refs/heads/feat/rebasing"), "the listing shows only a detached HEAD");
+
+  const kept = cleanupMergedBranch({ repo: w.repo, url: w.remote, prHead, branchName: "feat/rebasing" });
+  assert.equal(kept.localDeleted, false);
+  assert.match(kept.warnings.join("\n"), /kept local branch feat\/rebasing: a paused rebase in a worktree uses it/);
+  assert.equal(gitIn(w.repo, ["rev-parse", "refs/heads/feat/rebasing"]), prHead);
+
+  gitIn(other, ["rebase", "--abort"]);
+  gitIn(w.repo, ["worktree", "remove", other]);
+  const freed = cleanupMergedBranch({ repo: w.repo, url: w.remote, prHead, branchName: "feat/rebasing" });
+  assert.deepEqual(freed.warnings, []);
+  assert.equal(freed.localDeleted, true);
+  assert.equal(gitTry(w.repo, ["config", "--get-regexp", "^branch\\.feat/rebasing\\."]).stdout, "", "no tracking settings left behind");
+});
+
+test("cleanupMergedBranch deletes the tracking ref only if it's still what it was before the remote branch was deleted", () => {
+  const w = world();
+  gitIn(w.repo, ["checkout", "-q", "-b", "feat/tracked"]);
+  const prHead = w.commit({ "t.txt": "1\n" }, w.onepw, "Tracked");
+  gitIn(w.repo, ["push", "-q", "-u", "origin", "feat/tracked"]);
+  gitIn(w.repo, ["checkout", "-q", "main"]);
+  const tracking = "refs/remotes/origin/feat/tracked";
+  assert.equal(gitIn(w.repo, ["rev-parse", tracking]), prHead);
+
+  // A fetch moves the tracking ref on just as the remote branch is deleted.
+  const res = cleanupMergedBranch({
+    repo: w.repo, url: w.remote, prHead, branchName: "feat/tracked",
+    report: (line) => {
+      if (line === "deleted remote branch feat/tracked") gitIn(w.repo, ["update-ref", tracking, w.root]);
+    },
+  });
+  assert.equal(res.remoteDeleted, true);
+  assert.equal(gitIn(w.repo, ["rev-parse", tracking]), w.root, "the moved tracking ref is kept");
+});
+
+test("blacksand merge --json prints the YubiKey touch notice on stderr before signing, keeps stdout one JSON document, and resolves relative --ssh-program and --pin-file paths", async () => {
+  const w = world();
+  gitIn(w.repo, ["checkout", "-q", "-b", "feat/json"]);
+  const prHead = w.commit({ "j.txt": "1\n" }, w.onepw, "JSON landing");
+  gitIn(w.repo, ["checkout", "-q", "main"]);
+  // Stands in for ssh-keygen with a YubiKey: asks SSH_ASKPASS for the PIN with ssh-keygen's prompt, then signs with the test key.
+  fs.writeFileSync(path.join(w.dir, "sk-ssh-keygen"), `#!/bin/sh
+set -eu
+pin=$("$SSH_ASKPASS" "Enter PIN for ED25519-SK key SHA256:test: ")
+[ "$pin" = 271828 ] || { echo "wrong PIN" >&2; exit 1; }
+exec ssh-keygen "$@"
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(w.dir, "pin"), "271828\n", { mode: 0o600 });
+
+  const before = process.cwd();
+  process.chdir(w.dir);
+  let res;
+  try {
+    res = await runMerge("feat/json", "--no-push", "--json", "--repo", w.repo, "--url", w.remote, "--root", w.root, "--signing-key", w.yubikey.private, "--ssh-program", "./sk-ssh-keygen", "--pin-file", "./pin", "--no-pin-check");
+  } finally {
+    process.chdir(before);
+  }
+  assert.equal(res.exit, 0, `${res.out}\n${res.err}`);
+  const payload = JSON.parse(res.out);
+  assert.equal(payload.landed, true);
+  assert.equal(payload.prHead, prHead);
+  assert.equal(res.err, "touch your YubiKey when it blinks\n");
+  assert.equal(fs.existsSync(path.join(w.dir, "pin")), false);
 });

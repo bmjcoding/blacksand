@@ -96,22 +96,52 @@ in `.allowed_signers` and the repository has only the single genesis root.
   `build` or `revert` (for example `feat/one-gateway` or `fix/login-timeout`). Branches are
   short-lived and always merge to `main`. The pre-push hook refuses any other branch name,
   including tool prefixes such as `t3/`. Deleting an old branch is still allowed.
-- **Pull requests are landed locally with `blacksand merge` (`bs merge`) / `scripts/land-pr.ts`.** The maintainer checks out
-  the exact tested base and PR head (both recorded as SHAs, never a branch that can move)
-  and runs `blacksand merge [PR|BRANCH]` (or `node scripts/land-pr.ts --pr <n> --url git@github.com:<owner>/<repo>.git`, or
-  `--branch <ref>`, with `--repo <clone>` when the pull request's objects are in another
-  clone). The script:
-  - checks that every commit in `<base>..<head>` has a signature header, passes
-    `scripts/check-dco.ts`, and is **not** signed by a `.allowed_signers` hardware key;
-  - runs `git merge --no-ff --no-commit <head>` on `main` and verifies the resulting tree
-    matches the exact tested head (`git diff --exit-code <head> HEAD`), preventing evil
-    merges (and if `main` moved since the test, the maintainer lands on the new `main`,
-    runs the test tiers again on the result, and only then pushes);
-  - signs the `--no-ff` merge commit with the hardware maintainer key (`blacksand-maintainer`),
-    verifies the full `--first-parent` history (`scripts/verify-history.ts`), and pushes the
-    exact commit SHA through `scripts/push-main.ts`.
-  GitHub automatically marks the pull request **Merged** while preserving every PR commit
+- **Pull requests are landed locally with `blacksand merge` (`bs merge`) / `scripts/land-pr.ts`.** From any
+  checkout of the repository, on any branch, the maintainer runs `blacksand merge [PR|BRANCH]` (or
+  `node scripts/land-pr.ts --pr <n> --url git@github.com:<owner>/<repo>.git`, or `--branch <ref>`,
+  with `--repo <clone>` when the pull request's objects are in another clone). GitHub and PR authors
+  aren't trusted, so nothing is signed until every check that can run before signing has passed. The
+  script pins the remote's `main` as the base and the PR head in one listing
+  (both recorded as SHAs, never a branch that can move; a PR head that moved since `blacksand merge`
+  checked it is refused), and:
+  - checks the base as `main`: its only first commit is the genesis root, every first-parent commit is
+    signed by a hardware key its first parent's `.allowed_signers` lists, and every `main` this clone
+    already knows (`main`, `origin/main`) is in its history, so a remote serving an older or diverged
+    `main` is refused;
+  - checks the head: the same single root, a valid `pin.json` (checked upstream when it changes), the base
+    as an ancestor, and every commit in `<base>..<head>` with a signature header, passing
+    `scripts/check-dco.ts`, and **not** signed by a `.allowed_signers` hardware key. If `main` moved since
+    the test, the base is no longer an ancestor of the head and landing refuses: update the PR branch onto
+    the new `main`, run the test tiers again, then land;
+  - makes a temporary detached worktree at the base, in a new private folder (mode 700) outside the
+    repository, and runs `git merge --no-ff --no-commit <head>` there. Before signing, the index
+    (`git write-tree`) must be exactly the head's tree and the files on disk the head's, file by file,
+    preventing evil merges;
+  - signs the `--no-ff` merge commit with the hardware maintainer key (`blacksand-maintainer`), then checks
+    the commit itself: its tree is the head's, its parents are exactly the base then the head, and its
+    signature is a key the base's `.allowed_signers` lists. It pushes the exact commit SHA through
+    `scripts/push-main.ts`, which verifies the full `--first-parent` history (`scripts/verify-history.ts`)
+    first. A commit that fails a check is never pushed;
+  - removes the temporary worktree, whether it landed or not (if `git worktree remove` fails, only that
+    worktree's own registration is deleted, never other worktrees').
+
+  Your checkout is never switched, reset or updated: it may be dirty, and `main` may be checked out in
+  another worktree. Your local `main` isn't moved either, so run `git pull` where it's checked out.
+  `--no-push` signs and checks the merge commit and prints its SHA without pushing or moving any ref.
+  After a push, the merged remote branch is deleted (only if it still points at the merged head), and the
+  local one too if its tip landed, no worktree has it checked out, and it hasn't moved (`--keep-branch`
+  keeps both). GitHub automatically marks the pull request **Merged** while preserving every PR commit
   and its signature on the second parent.
+- **Signing with no terminal.** The maintainer key is a FIDO2 YubiKey (`sk-ssh-ed25519`), so signing asks
+  for its PIN and a touch. In a terminal, `ssh-keygen` asks as usual. In a shell with no terminal, such as an
+  agent's tool shell in the T3 app, `blacksand merge` refuses early unless you pass `--pin-file <file>`:
+  the T3 app's secret card delivers the PIN as a one-use file, then the agent runs
+  `blacksand merge <PR> --pin-file <file>` and you touch the YubiKey when it blinks. The file must be a
+  regular file (not a symlink) you own, with no group or other permissions and at most 256 bytes; it's
+  checked before use and deleted however the command ends. `ssh-keygen` reads it through
+  [scripts/askpass-pin.sh](scripts/askpass-pin.sh) (`SSH_ASKPASS`), which answers only its PIN prompt and
+  unlinks the file as it reads it, so the PIN is never in a command line, log or output and isn't left on
+  disk during the touch. Where it stops: anything running as you could read the file until then.
 - **GitHub's merge, squash, and rebase buttons aren't used for `main`.** GitHub signs web
   merges and squashes with its own OpenPGP `web-flow` key (refused by self-update), and
   GitHub rebase strips commit signatures. The `main write access` ruleset blocks web merges
