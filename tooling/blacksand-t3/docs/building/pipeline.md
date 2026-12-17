@@ -55,6 +55,21 @@ stops and the installed build stays.
 `blacksand t3 check --build` runs steps 1 to 7 without installing.
 The standalone smoke command exercises startup separately.
 
+## Download progress
+
+The sidebar download builds the approved release locally. Hover over the ring
+for the current step and percentage. While verifying dependencies it shows
+how many new package versions have been checked. The percentage measures
+progress through the steps and does not predict time remaining.
+
+Online polls and floating updates share verified npm facts for five minutes in
+the updater's private `state/dependency-metadata.json` (at most 1 MiB).
+Each run checks the registry clock, parses both lockfiles, checks for
+substitutions and applies the current age limit. A hit requires the same
+baseline lockfile, package version and integrity. It preserves advisory notes
+and never extends the expiry. Missing, expired or invalid entries trigger a
+registry lookup. The builder still checks its own dependency resolution.
+
 ## Incremental compilation
 
 An isolated `check --ref <full SHA>` can use the existing mirror when a
@@ -62,7 +77,8 @@ canonical release tag resolves to that exact commit. Missing or mismatched
 tags, moving refs, floor checks and `--no-cache` still trigger a fetch.
 Upgrades always refresh and verify the release independently.
 
-Only an isolated `check --build` can reuse compiler output. The web client,
+Isolated `check --build` runs and signed-policy updates (including sidebar
+downloads) can reuse verified compiler output. The web client,
 server, Electron desktop and native resource monitor have independent slots.
 After the final host scan, the builder restores matching outputs into a clean
 checkout. The server slot excludes `dist/client`. The CLI always copies the
@@ -74,7 +90,12 @@ and screen checks run every time.
 
 The owner keeps a private `compile-check.json` receipt in the shared state
 directory under the update lock. Each run is tied to the exact upstream commit,
-version and full local policy digest. A previous run can supply candidates
+version and full local policy digest. A download requires each output's
+original compilation to match all three, even if an intervening check reused
+it. The version-independent resource monitor from a successful update can
+also cross releases under the same policy when its inputs still match.
+
+Checks can consider a wider set of candidates
 when the builder code, pin, trust roots and gate files are compatible. For
 strip recipes and injected TypeScript and CSS, the actual post-strip files
 determine whether each output can be reused. Every gate uses current policy.
@@ -88,7 +109,7 @@ determine whether each output can be reused. Every gate uses current policy.
   sit outside the build. A detected import from them disables bundle reuse.
   A version change rebuilds all three JavaScript units because packaging
   rewrites release manifests.
-  A different commit with the same version and inputs can reuse them.
+  Checks can reuse them across commits when version and inputs match.
 - The monitor key covers the crate, Cargo configuration, toolchain, target
   and relevant packager functions. It can survive a nightly version change.
   Missing or ambiguous monitor functions disable native reuse.
@@ -101,15 +122,19 @@ causes a rebuild. The owner accepts only fixed unit names, slots and digests,
 and atomically replaces its receipt only after all gates including Chrome
 pass, with no features omitted and the same policy still in effect.
 
-This detects changed cache contents relative to the last successful check.
+This detects changed cache contents relative to the last successful verification.
 The dependency graph cannot infer every dynamic filesystem read. When a new
 generator reads another package directly, include that input in its key.
 The builder still runs untrusted code and can misreport what it compiled.
 Use `check --build --no-cache` for an independent rebuild. Upgrades (including
-floor repairs), installs and unisolated builds always bypass this cache.
+floor repairs), explicit refs on updates, unpinned updates, age overrides,
+forced updates and unisolated builds bypass the compiler cache.
+`update --no-cache` bypasses both caches while preserving normal release
+selection and reuse of eligible staged builds.
 The `check --json` result reports `cache.web`, `cache.server`, `cache.desktop` and `cache.monitor` as
 `hit`, `rebuilt` or `disabled`, with `recorded` indicating receipt publication.
-The cache field is null when bypassed.
+The cache field is null when bypassed. A participating `update --json` emits
+a separate `compilation` event after successful staging or installation.
 
 ## The smoke test
 

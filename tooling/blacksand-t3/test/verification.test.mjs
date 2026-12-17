@@ -212,19 +212,23 @@ test("a typecheck failure produces the same bounded evidence as a full build fai
   assert.deepEqual(f.calls, ["unlock"]);
 });
 
-test("the CLI permits a forced fetch on check only and restricts compiler receipts to isolated builds", () => {
+test("the CLI allows uncached checks and updates and restricts compiler requests to the builder", () => {
   const guard = new vm.Script(section('if (values["compile-request"]', "const command = commands"));
   const run = (cmd, values, IS_BUILDER = false) => guard.runInNewContext({
     values, IS_BUILDER, positionals: [cmd], console: { error() {} }, process: { exit(code) { throw Error(String(code)); } },
   });
   for (const flags of [{}, { typecheck: true }, { build: true }]) run("check", { ...flags, "no-cache": true });
-  for (const cmd of ["update", "upgrade"]) {
+  run("update", { "no-cache": true });
+  assert.throws(() => run("update", { typecheck: true }), /2/);
+  for (const cmd of ["poll", "upgrade"]) {
     assert.throws(() => run(cmd, { "no-cache": true }), /2/);
     assert.throws(() => run(cmd, { typecheck: true }), /2/);
   }
   assert.throws(() => run("check", { floor: true, "no-cache": true }), /2/);
   const internal = { "compile-request": "{}", "check-only": true };
   run("build-artifact", internal, true);
+  run("build-artifact", { "compile-request": "{}" }, true);
+  assert.throws(() => run("update", internal), /2/);
   assert.throws(() => run("check", internal), /2/);
   assert.throws(() => run("build-artifact", { ...internal, typecheck: true }, true), /2/);
 });
@@ -253,7 +257,7 @@ test("only an exact locally tagged commit avoids a fetch and still requires the 
   }
 });
 
-test("only isolated check --build participates in incremental compilation", async () => {
+test("isolated checks can reuse compilation while upgrades always build independently", async () => {
   const calls = [];
   const f = fixture({
     USE_BUILDER: true, SHARED_STATE: "/shared", path: { join: (...parts) => parts.join("/") },
@@ -295,13 +299,56 @@ test("no compiler receipt is published after an endpoint failure", async () => {
   assert.equal(recorded, false);
 });
 
+test("poll and download share metadata but always check the registry clock first", async () => {
+  const steps = [], files = [];
+  let clocks = 0;
+  const { ctx } = fixture({
+    path, STATE: "state", progress: (step) => steps.push(step),
+    clockProblem() { if (++clocks === 4) return "bad clock"; },
+    dependencyAgeGate(base, next, { cacheFile, onProgress }) {
+      files.push(cacheFile);
+      onProgress?.({ completed: 1, total: 1, cached: 1 });
+      return { ok: true };
+    },
+  });
+  vm.runInContext(section("async function checkFloatingDependencies(", "/** Saves the last online"), ctx);
+  const check = (opts) => ctx.checkFloatingDependencies(ref, sha, { text: "old", sha: previous }, opts);
+  await check({});
+  assert.deepEqual(steps, []);
+  await check({ verifiedHead: previous });
+  assert.deepEqual(steps, ["checking registry clock", "reading dependency lockfile", "verifying dependencies"]);
+  await check({ noCache: true });
+  await assert.rejects(check({ verifiedHead: previous }), { reasonClass: "clock_skew" });
+  assert.deepEqual(files, ["state/dependency-metadata.json", "state/dependency-metadata.json", null]);
+});
+
 test("activation verifies a disposable copy, checks the original again and reports the action it took", async () => {
-  for (const mode of ["running", "stopped", "stage-only", "changed", "egress", "scan", "copy"]) {
+  const bypass = ["force", "no-cache", "soak-hours", "skip-age-gate", "unpinned", "explicit", "unverified"];
+  for (const mode of ["running", "stopped", "stage-only", "changed", "egress", "scan", "copy", "policy", ...bypass]) {
     const { ctx, calls } = fixture();
     const noop = () => {};
+    const cached = !bypass.includes(mode);
     let running = mode === "running";
     let digest = "original";
     Object.assign(ctx, {
+      USE_BUILDER: true, SHARED_STATE: "shared",
+      policyDigest: () => mode === "policy" ? "changed" : "policy",
+      compileSession({ download }) {
+        assert.equal(download, true);
+        return { request: "request", finish(report, gates) {
+          assert.equal(report, "report");
+          assert.equal(gates.network, "passed");
+          calls.push("record");
+        } };
+      },
+      OUT: "out", assertArtifactInDir(file, dir) { assert.equal(file, dir + "/app"); },
+      runAsBuilder(args, { onEvent }) {
+        assert.equal(args.includes("--check-only"), false);
+        assert.equal(args.includes("--compile-request"), cached);
+        if (cached) assert.equal(JSON.parse(args[args.indexOf("--compile-request") + 1]), "request");
+        calls.push("build");
+        onEvent({ type: "artifact", artifact: "out/app", skipped: [], compilation: "report" });
+      },
       path, STATE: "state", nextBaselines: noop, emptyDrift: noop, upstreamWebUrl: noop, saveDriftReport: noop,
       platform: {
         stage: () => "original", serverOf: String, sign: (file) => calls.push("sign " + file),
@@ -315,7 +362,7 @@ test("activation verifies a disposable copy, checks the original again and repor
       networkCheck(file) {
         calls.push("observe " + file);
         if (mode === "changed") digest = "changed";
-        return { completed: true, attempts: mode === "egress" ? [connect] : [] };
+        return { completed: true, screens: "passed", attempts: mode === "egress" ? [connect] : [] };
       },
       fs: {
         mkdtempSync: () => "scratch", chmodSync: noop, rmSync: (file) => calls.push("remove " + file),
@@ -325,8 +372,12 @@ test("activation verifies a disposable copy, checks the original again and repor
       keepPending: () => calls.push("stage"), install: () => calls.push("install"), clearFailure: noop,
       seedPricing: () => { running = !running; }, refreshProviders: noop,
     });
+    vm.runInContext(section("async function buildUpstream(", "/** Repo HEAD commit"), ctx);
     vm.runInContext(section("async function inspectStaged(", "async function update(opts)"), ctx);
-    const run = ctx.buildStageVerifyAndActivate({}, {}, { json: true, "stage-only": mode === "stage-only" });
+    const build = { sha, version: ref, policyHead: previous, policyDigest: "policy", explicitRef: mode === "explicit" };
+    const run = ctx.buildStageVerifyAndActivate(build, {}, {
+      json: true, "stage-only": mode === "stage-only", ...(cached ? {} : { [mode]: true }),
+    }, { verifiedHead: mode === "unverified" ? null : previous });
     const beforeSign = ["build", "hash original", "scan"];
     if (mode !== "scan") {
       beforeSign.push("remove scratch/original");
@@ -346,14 +397,14 @@ test("activation verifies a disposable copy, checks the original again and repor
       continue;
     }
     if (mode !== "egress") beforeSign.push("hash original");
-    if (mode === "changed" || mode === "egress") {
-      await assert.rejects(run, { reasonClass: mode === "changed" ? "integrity_mismatch" : "tripwire_egress" });
+    if (["changed", "egress", "policy"].includes(mode)) {
+      await assert.rejects(run, { reasonClass: mode === "egress" ? "tripwire_egress" : "integrity_mismatch" });
       assert.deepEqual(calls, [...beforeSign, "remove original"]);
       continue;
     }
-    const stage = mode !== "stopped";
+    const stage = mode === "running" || mode === "stage-only";
     assert.equal((await run).staged, stage);
-    assert.deepEqual(calls, [...beforeSign, "sign original", "hash original", ...(mode === "stage-only" ? [] : ["running?"]), stage ? "stage" : "install"]);
+    assert.deepEqual(calls, [...beforeSign, "sign original", "hash original", ...(mode === "stage-only" ? [] : ["running?"]), stage ? "stage" : "install", ...(cached ? ["record"] : [])]);
   }
 });
 

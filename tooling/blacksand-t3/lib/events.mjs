@@ -8,27 +8,18 @@ import { log } from "./util.mjs";
 
 export const EVENT_PREFIX = "blacksand:event ";
 
-/**
- * The steps of an update, in order, each with how far through the update it
- * starts (percent). `build`: the build account's steps, the only ones it may
- * relay (relayProgress); the rest are the owner's alone. The weights are the
- * median times of a dozen recent builds' logs (state/update.out.log): device
- * tools ~30 s, dependencies ~10 s, typecheck ~10 s, building the app ~38 s, smoke
- * test ~22 s, the rest a few seconds each (fetching isn't timed there; ~12 s).
- * Checking the app for network calls is estimated at ~16 s: the logs time only
- * the before/after screenshots it replaces (~42 s), whose new-build side was
- * about half; it opens three pages where that opened five. ~2 minutes 36 s in
- * all. Each percentage is a step's start, so a long step holds steady until the
- * next. The app shows only these names (rule desktop/updater-file writes them
- * into BlacksandUpdater.ts, and the update-steps rules into the app's update state).
- */
+// The owner reports release and registry checks. Only the four steps marked
+// build can come from the isolated worker. The app embeds these step names.
 export const STEPS = [
   { step: "fetching upstream", percent: 0 },
   { step: "verifying the pin", percent: 5 },
-  { step: "applying strip rules", percent: 10, build: true },
-  { step: "installing dependencies", percent: 15, build: true },
-  { step: "typechecking", percent: 25, build: true },
-  { step: "building the app", percent: 35, build: true },
+  { step: "checking registry clock", percent: 6 },
+  { step: "reading dependency lockfile", percent: 7 },
+  { step: "verifying dependencies", percent: 8 },
+  { step: "applying strip rules", percent: 30, build: true },
+  { step: "installing dependencies", percent: 34, build: true },
+  { step: "typechecking", percent: 39, build: true },
+  { step: "building the app", percent: 45, build: true },
   { step: "scanning for forbidden endpoints", percent: 80 },
   { step: "checking the app for network calls", percent: 84 },
   { step: "signing", percent: 93 },
@@ -100,13 +91,25 @@ export const emit = (event) => {
 /** `step`'s progress event, or null for anything not in STEPS. */
 export const stepEvent = (step) => (PERCENT.has(step) ? { type: "progress", percent: PERCENT.get(step), step } : null);
 
-/** Starts `step` (one of STEPS): a log line for the CLI, an event for the app. "fetching upstream" starts an update over. */
-export function progress(step) {
+/** Dependencies advance by completed versions. Keep retries and fallback candidates monotonic. */
+export function progress(step, counts) {
   const event = stepEvent(step);
   if (!event) throw new Error(`not an update step: ${step}`);
-  reached = event.percent;
-  log(`update step: ${step} (${event.percent}%)`);
+  if (step === "fetching upstream") reached = -1;
+  let detail = "";
+  if (step === "verifying dependencies" && counts) {
+    const { completed, total, cached } = counts;
+    const span = PERCENT.get("applying strip rules") - event.percent - 1;
+    // Reserve the final tick so a single slow request shows e.g. 116 of 117.
+    event.percent += completed === total ? span : Math.floor((span - 1) * completed / Math.max(1, total - 1));
+    if (event.percent <= reached && completed > 0 && completed < total) return;
+    Object.assign(event, { completed, total, cached });
+    detail = ` ${completed}/${total}, ${cached} cached`;
+  }
+  reached = event.percent = Math.max(reached, event.percent);
+  log(`update step: ${step}${detail} (${event.percent}%)`);
   emit(event);
+  return event;
 }
 
 /**

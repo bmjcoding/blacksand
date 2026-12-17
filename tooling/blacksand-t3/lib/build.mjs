@@ -549,7 +549,7 @@ export async function buildArtifact({ sha, version, platform, changes = null, ba
       gate = "package";
       progress("building the app");
       // Selective restore requires the entire parallel-build feature, including the client join.
-      const request = IS_BUILDER && outDir === OUT_CHECK && !stripped.skipped.size ? compileRequest : null;
+      const request = IS_BUILDER && (outDir === OUT_CHECK || outDir === OUT) && !stripped.skipped.size ? compileRequest : null;
       compilation = await packageApp(version, platform, opts, stages, request, stripped.skipped.has("app-icon") ? {} : icon);
     }
     try {

@@ -122,3 +122,54 @@ test("WORK's resolution and frozen install force pnpm's lockfile verification on
   assert.match(source, /run\(verifiedPnpm\(\), \["install", "--frozen-lockfile", "--no-trust-lockfile"/);
   assert.match(source, /pnpm_config_trust_lockfile: "false"/);
 });
+
+test("verified facts bridge poll to download, retaining advisories and rechecking age, bytes and expiry", async () => {
+  const cacheFile = path.join(scratch, "metadata.json");
+  const base = lockfileOf({ "a@1.0.0": "sha512-YQ==" });
+  const next = lockfileOf({ "a@2.0.0": "sha512-Yg==" });
+  const now = Date.now();
+  let calls = 0;
+  const progress = [];
+  const meta = () => {
+    calls++;
+    return {
+      versions: { "1.0.0": { _npmUser: { name: "old" } }, "2.0.0": { dist: { integrity: "sha512-Yg==" } } },
+      time: { "2.0.0": ago(3) },
+    };
+  };
+  const run = (options, lock = next, prior = base) => dependencyAgeGate(prior, lock, {
+    now, cacheFile, meta, onProgress: (p) => progress.push(p), ...options,
+  });
+  const first = await run();
+  assert.ok(first.ok);
+  assert.equal(first.advisories.length, 1);
+  assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600);
+  assert.deepEqual(await run({ now: now + 299999 }), first);
+  assert.deepEqual(progress.at(-1), { completed: 1, total: 1, cached: 1 });
+  assert.equal((await run({ minDays: 4 })).young.length, 1);
+  assert.equal(calls, 1);
+  assert.equal((await run({}, next.replace("Yg==", "Yw=="))).substituted.length, 1);
+  assert.equal(calls, 2);
+  for (const time of [now + 300000, now]) await run({ now: time });
+  assert.equal(calls, 4, "expired and future entries miss");
+  await run({}, next, base + "\n");
+  assert.equal(calls, 5, "changed baseline");
+  await run({ cacheFile: null });
+  assert.equal(calls, 6);
+  fs.writeFileSync(cacheFile, fs.readFileSync(cacheFile, "utf8").replace("old", "new"));
+  await run({}, next, base + "\n");
+  fs.chmodSync(cacheFile, 0o644);
+  await run({}, next, base + "\n");
+  assert.equal(calls, 8, "modified or shared files miss");
+});
+
+test("missing, young and mismatched registry facts cannot seed a download", async () => {
+  const cacheFile = path.join(scratch, "rejected.json");
+  for (const [published, integrity] of [[undefined, "Yg=="], [ago(0), "Yg=="], [ago(5), "YQ=="]]) {
+    const result = await dependencyAgeGate(lockfileOf({ "a@1.0.0": "sha512-YQ==" }), lockfileOf({ "a@2.0.0": "sha512-Yg==" }), {
+      cacheFile, meta: () => ({ versions: { "2.0.0": { dist: { integrity: "sha512-" + integrity } } }, time: { "2.0.0": published } }),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(fs.existsSync(cacheFile), false);
+  }
+});

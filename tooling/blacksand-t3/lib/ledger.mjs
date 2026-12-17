@@ -288,7 +288,7 @@ export function computePolicyDigest(roots) {
   return digestPolicyFiles(roots);
 }
 
-// Only check-only intermediates can use this narrower compatibility boundary.
+// Checks can reuse compatible intermediates. Downloads also require their original policy.
 // Strip recipes and injected sources are accounted for by the actual post-strip
 // bytes. Gate implementations, trust roots, pin and tool policy stay mandatory.
 export function computeCompilerDigest(roots) {

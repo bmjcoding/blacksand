@@ -2880,6 +2880,59 @@ export const makeRules = ({ updater }) => [
       },
     ],
   },
+  {
+    id: "contracts/download-progress",
+    why: "Carry the current local build step with the percentage",
+    file: "packages/contracts/src/ipc.ts",
+    edits: [
+      {
+        find: "  trackMismatch?: { readonly buildChannel: DesktopUpdateChannel };\n",
+        replace: "  trackMismatch?: { readonly buildChannel: DesktopUpdateChannel };\n  blacksandStep?: string | null;\n",
+      },
+      {
+        find: "  trackMismatch: Schema.optionalKey(Schema.Struct({ buildChannel: DesktopUpdateChannelSchema })),\n",
+        replace: "  trackMismatch: Schema.optionalKey(Schema.Struct({ buildChannel: DesktopUpdateChannelSchema })),\n  blacksandStep: Schema.optionalKey(Schema.NullOr(Schema.String)),\n",
+      },
+    ],
+  },
+  {
+    id: "desktop/download-progress",
+    why: "Send each whole percentage point and the updater's validated step to the sidebar",
+    file: "apps/desktop/src/updates/DesktopUpdates.ts",
+    edits: [
+      {
+        find: "const DownloadProgressInfo = Schema.Struct({\n  percent: Schema.Number,\n});",
+        replace: "const DownloadProgressInfo = Schema.Struct({\n  percent: Schema.Number,\n  step: Schema.optionalKey(Schema.NullOr(Schema.String)),\n});",
+      },
+      {
+        find: "  const previousStep = Math.floor(currentPercent / 10);\n  const nextStep = Math.floor(nextPercent / 10);\n  return nextStep !== previousStep || nextPercent === 100;",
+        replace: "  return Math.floor(nextPercent) !== Math.floor(currentPercent) || nextPercent === 100;",
+      },
+      {
+        find: "yield* setState(reduceDesktopUpdateStateOnDownloadProgress(state, progress.percent));",
+        replace: "yield* setState({ ...reduceDesktopUpdateStateOnDownloadProgress(state, progress.percent), blacksandStep: progress.step ?? null });",
+      },
+    ],
+  },
+  {
+    id: "web/download-progress",
+    why: "Show verification progress even when release notes take the place of the tooltip",
+    file: "apps/web/src/components/sidebar/SidebarUpdatePill.tsx",
+    edits: [
+      {
+        find: "  const idleTooltip =\n",
+        replace: '  const buildProgress = state?.status === "downloading" && state.blacksandStep ? state.blacksandStep + " · " + (state.downloadPercent ?? 0) + "%" : null;\n  const idleTooltip =\n',
+      },
+      {
+        find: "getDesktopUpdateButtonTooltip(state, messages)",
+        replace: "(buildProgress ?? getDesktopUpdateButtonTooltip(state, messages))",
+      },
+      {
+        find: "<SidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} />",
+        replace: '<>{buildProgress && <div className="mb-2 font-medium tabular-nums">{buildProgress}</div>}<SidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} /></>',
+      },
+    ],
+  },
 ];
 
 /**

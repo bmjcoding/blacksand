@@ -291,3 +291,17 @@ test("absent guards catch Google internal API, non-true agy autoupdate, and anal
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("download progress carries the step through IPC and broadcasts the first five percent", () => {
+  for (const [part, expected] of [["contracts", /blacksandStep: Schema/], ["desktop", /blacksandStep: progress.step/], ["web", /buildProgress \?\?/]]) {
+    const id = part + "/download-progress";
+    const source = byId.get(id).edits.map((edit) => edit.find).join("\n");
+    assert.match(applies(id, source), expected);
+    drifts(id, source + source);
+    drifts(id, source.slice(5));
+  }
+  const broadcast = new Function("currentPercent", "nextPercent", byId.get("desktop/download-progress").edits[1].replace);
+  assert.ok(broadcast(0, 5));
+  assert.ok(broadcast(5, 6));
+  assert.ok(!broadcast(5, 5.5));
+});

@@ -6,8 +6,10 @@
 // Lifecycle scripts are mechanically blocked by DESKTOP_BUILD_SCRIPTS in
 // pnpm-workspace.yaml and lib/stage-install.mjs.
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
+import { readPrivateJson, writeJsonAtomic } from "./atomic-file.mjs";
 import { request } from "./http.mjs";
 import { inTree, parseLockfile, splitPackage } from "./lockfile.mjs";
 import { compareVersions, parseVersion } from "./semver.mjs";
@@ -210,13 +212,21 @@ function advisoryNotes(version, earlier, meta) {
   return notes;
 }
 
+// Bridge the online poll and download. Bind advisory notes to the same baseline.
+// Persist only verified registry facts, never raw manifests or a pass/fail verdict.
+const METADATA_TTL = 5 * 60_000;
+const METADATA_LIMIT = 1 << 20;
+const checksum = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
 /**
  * Checks package versions in `newLock` that `baseLock` doesn't have:
  *   - Hard holds: younger than `minDays`, missing/unreadable publish time, or
  *     integrity mismatch/substitution against `baseLock` or npm registry.
  *   - Soft advisories: publisher/provenance/repository changes (printed for review).
  */
-export async function dependencyAgeGate(baseLock, newLock, { minDays = MIN_AGE_DAYS, now = Date.now(), meta: fetchMeta = npmMeta } = {}) {
+export async function dependencyAgeGate(baseLock, newLock, {
+  minDays = MIN_AGE_DAYS, now = Date.now(), meta: fetchMeta = npmMeta, cacheFile, onProgress,
+} = {}) {
   ageSetting(minDays);
   if (!Number.isFinite(now)) throw new Error("dependencyAgeGate needs a time to measure ages from");
   const base = inventory(baseLock);
@@ -234,22 +244,54 @@ export async function dependencyAgeGate(baseLock, newLock, { minDays = MIN_AGE_D
   const young = [];
   const unknown = [];
   const advisories = [];
+  const baseline = cacheFile && typeof baseLock === "string" ? checksum(baseLock) : null;
+  const record = baseline ? readPrivateJson(cacheFile, METADATA_LIMIT) : null;
+  let previous = {};
+  try {
+    if (record?.baseline === baseline && record?.facts && record.checksum === checksum([baseline, record.facts])) {
+      previous = record.facts;
+    }
+  } catch { /* unreadable cache */ }
+  const facts = {};
+  let completed = 0, cached = 0;
+  const report = () => onProgress?.({ completed, total: added.length, cached });
+  report();
   await pool(added, 12, async (pkg) => {
-    const at = pkg.lastIndexOf("@");
-    const name = pkg.slice(0, at);
-    const version = pkg.slice(at + 1);
-    const meta = await fetchMeta(name);
-    const info = meta?.versions?.[version];
-    const publishedAt = meta?.time?.[version];
-    const time = info ? publishedTime(publishedAt) : null;
     const locked = next.get(pkg);
-    const swapped = info && locked !== null && registryIntegrity(info.dist) !== locked;
-    if (swapped) substituted.push({ pkg, why: `locked as ${locked}, but the registry's tarball is ${registryIntegrity(info.dist) ?? "unstated"}` });
+    let fact = previous[pkg];
+    if (locked && fact?.integrity === locked && Number.isSafeInteger(fact.checkedAt) &&
+        fact.checkedAt <= now && now - fact.checkedAt < METADATA_TTL && publishedTime(fact.publishedAt) !== null &&
+        Array.isArray(fact.notes) && fact.notes.every((note) => typeof note === "string")) {
+      cached++;
+    } else {
+      const at = pkg.lastIndexOf("@");
+      const name = pkg.slice(0, at);
+      const version = pkg.slice(at + 1);
+      const meta = await fetchMeta(name);
+      const info = meta?.versions?.[version];
+      fact = {
+        checkedAt: now, publishedAt: info ? meta.time?.[version] : null,
+        integrity: registryIntegrity(info?.dist), notes: advisoryNotes(version, earlier.get(name) ?? [], meta),
+      };
+      if (info && locked !== null && fact.integrity !== locked) {
+        substituted.push({ pkg, why: `locked as ${locked}, but the registry's tarball is ${fact.integrity ?? "unstated"}` });
+      }
+    }
+    const { publishedAt, notes } = fact;
+    const time = publishedTime(publishedAt);
     if (time === null) unknown.push(pkg);
     else if (ageDays(time, now) < minDays) young.push({ pkg, publishedAt });
-    const notes = advisoryNotes(version, earlier.get(name) ?? [], meta);
+    else if (baseline && locked && locked === fact.integrity) facts[pkg] = fact;
     if (notes.length) advisories.push({ pkg, notes });
+    completed++;
+    report();
   });
+  if (baseline && cached < added.length && Object.keys(facts).length) {
+    try {
+      const data = { baseline, facts, checksum: checksum([baseline, facts]) };
+      if (Buffer.byteLength(JSON.stringify(data, null, 2)) < METADATA_LIMIT) writeJsonAtomic(cacheFile, data);
+    } catch { /* cache availability never determines the gate */ }
+  }
   young.sort((a, b) => a.pkg.localeCompare(b.pkg));
   substituted.sort((a, b) => a.pkg.localeCompare(b.pkg));
   advisories.sort((a, b) => a.pkg.localeCompare(b.pkg));

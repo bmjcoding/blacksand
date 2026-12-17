@@ -1,11 +1,11 @@
-// Check-only intermediates. The owner stores a small receipt after verification.
+// Isolated compiler intermediates. The owner stores a small receipt after verification.
 // All bytes and all filesystem operations on the payloads stay in the builder.
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { writeJsonAtomic } from "./atomic-file.mjs";
+import { readPrivateJson, writeJsonAtomic } from "./atomic-file.mjs";
 import { verification } from "./verification.mjs";
 
 const apps = ["web", "server", "desktop"];
@@ -26,41 +26,42 @@ function entries(record) {
   return result;
 }
 
-export function compileSession({ file, sha, version, policy, compilerPolicy = policy }) {
+export function compileSession({ file, sha, version, policy, compilerPolicy = policy, download = false }) {
   // The publication scope binds this exact run. Compatibility only determines
   // which previously verified receipts the builder may try against fresh inputs.
-  const scopeForPolicy = () => digest(["check-compile/2", sha, version, policy()]);
-  const scope = scopeForPolicy();
+  const policyId = policy();
+  const scope = digest(["check-compile/2", sha, version, policyId]);
   const compatibility = digest(["check-inputs/2", compilerPolicy()]);
-  // The packager injects APP_VERSION and temporarily rewrites manifests.
-  // Post-strip input hashes account for the checkout contents.
+  const signedMonitor = digest(["download-monitor/1", policyId]);
   const release = digest(version);
-  let previous = {};
-  const slots = {};
-  try {
-    const stat = fs.lstatSync(file);
-    if (stat.isFile() && stat.nlink === 1 && stat.size <= 2048 && stat.uid === process.getuid() && !(stat.mode & 0o077)) {
-      const record = JSON.parse(fs.readFileSync(file, "utf8"));
-      const known = entries(record.units);
-      for (const [name, entry] of Object.entries(known)) slots[name] = entry.slot;
-      if (record.schema === 2 && hex(record.scope) && record.compatibility === compatibility) previous = known;
-    }
-  } catch { /* missing or invalid receipt means a cold build */ }
+  const record = readPrivateJson(file, 4096);
+  const previous = {}, slots = {};
+  for (const [name, item] of Object.entries(entries(record?.units))) {
+    slots[name] = item.slot;
+    if (record.schema !== 2 || !hex(record.scope) || record.compatibility !== compatibility) continue;
+    // Downloads require the original compilation's exact release and full policy.
+    // Only the version-independent monitor from an approved update can cross releases.
+    const origin = record.origins?.[name];
+    if (!download || origin === scope || (name === "monitor" && origin === signedMonitor)) previous[name] = item;
+  }
   return {
     request: { scope, compatibility, release, previous, slots },
     finish(report, gates) {
       const accepted = entries(report?.scope === scope ? report.units : null);
-      const status = {};
+      const status = {}, origins = {};
       for (const name of units) {
         const item = accepted[name];
         const hit = item && previous[name] && digest(item) === digest(previous[name]);
+        // Rechecking a hit under different rules must not relabel its original inputs.
+        const origin = hit ? record.origins?.[name] : scope;
+        if (item && hex(origin)) origins[name] = download && name === "monitor" ? signedMonitor : origin;
         status[name] = !item ? "disabled" : hit ? "hit" : "rebuilt";
       }
-      if (Object.keys(accepted).length && Object.values(verification(gates)).every((gate) => gate === "passed") &&
-          scopeForPolicy() === scope) {
+      if (Object.keys(accepted).length && Object.values(verification(gates)).every((gate) => gate === "passed")) {
         try {
+          if (policy() !== policyId) return { ...status, recorded: false };
           fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-          writeJsonAtomic(file, { schema: 2, scope, compatibility, units: accepted });
+          writeJsonAtomic(file, { schema: 2, scope, compatibility, origins, units: accepted });
         } catch { return { ...status, recorded: false }; }
         return { ...status, recorded: true };
       }
