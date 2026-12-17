@@ -6,9 +6,12 @@
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 
 import { collectDrift, driftSummary } from "./drift.mjs";
+import { prepareCompilation } from "./compile-cache.mjs";
+import { buildGates, typecheckGates } from "./verification.mjs";
 import { progress } from "./events.mjs";
 import { featureIndex, skipDependents } from "./features.mjs";
 import { forbiddenInBuild, isSpeechPackage, makeRules } from "./rules.mjs";
@@ -23,7 +26,7 @@ import { PNPM_ENV, RAISE_PNPM, checkVitePlusHome, holdBuildTools, pnpmPinProblem
 import { checkLinksInTree, checkResolution, trackedTree } from "./resolution.mjs";
 import { installedPackages, readStageRecords, shimEnv, stageDigest } from "./stage-install.mjs";
 import { previousTag, upstreamWebUrl } from "./upstream.mjs";
-import { IS_BUILDER, LAUNCHER, MIRROR, OUT, STATE, WORK, copyTree, findPaths, log, mirrorGit, mirrorOut, run, runTail, stableNodePath } from "./util.mjs";
+import { IS_BUILDER, LAUNCHER, MIRROR, OUT, OUT_CHECK, STATE, WORK, copyTree, findPaths, log, mirrorGit, mirrorOut, run, runTail, stableNodePath } from "./util.mjs";
 
 /** Whether WORK is a checkout of the current mirror. */
 function workBelongsToMirror() {
@@ -85,7 +88,11 @@ export function sourceHosts(root = WORK) {
 
 /** Unfamiliar non-reserved hosts in `root` that are not listed in signed `known-hosts.txt`. */
 export function unknownSourceHosts(root = WORK, known = knownHosts()) {
-  return sourceHosts(root)
+  return unfamiliarHosts(sourceHosts(root), known);
+}
+
+function unfamiliarHosts(entries, known) {
+  return entries
     .filter(([host]) => !known.has(host.toLowerCase()))
     .map(([host, where]) => ({ host, where }))
     .sort((a, b) => a.host.localeCompare(b.host));
@@ -110,9 +117,10 @@ export class UnfamiliarHostsError extends Error {
 
 /** Blocks the build when stripped source references any host outside signed lib/known-hosts.txt. */
 export function checkSourceHosts(root = WORK, known = knownHosts()) {
-  const unfamiliar = unknownSourceHosts(root, known);
+  const entries = sourceHosts(root);
+  const unfamiliar = unfamiliarHosts(entries, known);
   if (unfamiliar.length) throw new UnfamiliarHostsError(unfamiliar);
-  return sourceHosts(root).map(([host]) => host).sort();
+  return entries.map(([host]) => host).sort();
 }
 
 /** A strict rule stopped the build; `drift` holds what upstream changed. */
@@ -182,10 +190,21 @@ export function strip({ sha, build = null, skipped = new Map(), baseline = null,
     const failures = applyRules(WORK, rules.filter((rule) => !skipped.has(featureOf.get(rule.id))), { target });
     const strict = leaveOutFailed(failures, featureOf, skipped);
     if (strict.length || pnpm) {
-      throw new StrictDrift(stopMessage({ strict, pnpm }), strict.length ? describe(strict) : null, {
+      const failure = new StrictDrift(stopMessage({ strict, pnpm }), strict.length ? describe(strict) : null, {
         ruleIds: strict.map((failure) => failure.id).sort(),
         pnpmProblem: pnpm,
       });
+      // Static evidence only. The partially stripped tree can never be built.
+      const hosts = unknownSourceHosts();
+      if (hosts.length) {
+        const blocked = new UnfamiliarHostsError(hosts);
+        blocked.message += "\n" + failure.message;
+        blocked.drift = failure.drift;
+        blocked.ruleIds = failure.ruleIds;
+        blocked.gates = { ...buildGates("strip"), sourceHosts: "failed" };
+        throw blocked;
+      }
+      throw failure;
     }
     if (!failures.length) {
       if (skipped.size) log(`left out: ${[...skipped.keys()].join(", ")}`);
@@ -233,7 +252,11 @@ export function buildEnv() {
     pnpm_config_trust_lockfile: "false",
     ...PNPM_ENV,
     VP_HOME: VITE_PLUS_HOME,
+    VP_REMOTE_CACHE: "off",
+    VP_REMOTE_CACHE_URL: "",
     T3CODE_DESKTOP_SIGNED: "false",
+    // Electron excludes *.map. Only the server maps feed the native loader check.
+    T3CODE_WEB_SOURCEMAP: "0",
     CSC_IDENTITY_AUTO_DISCOVERY: "false",
     T3CODE_TELEMETRY_ENABLED: "false",
     T3CODE_OTEL_SDK_DISABLED: "true",
@@ -276,7 +299,10 @@ async function typecheck(opts) {
     .map(([name, ...args]) => ({ bin: path.join(WORK, "node_modules", ".bin", name), args }))
     .find(({ bin }) => fs.existsSync(bin));
   if (!tsc) throw new Error("upstream has none of tsc-rs, tsc or effect-tsgo anymore; update lib/build.mjs");
-  const perPkg = await pool(TYPECHECKED, 4, async (pkg) => {
+  // Keep the four-process cap on smaller hosts. With room for two cores and
+  // 4 GiB per compiler the six projects can start together.
+  const limit = Math.max(4, Math.min(Math.floor(os.availableParallelism() / 2), Math.floor(os.totalmem() / (4 * 1024 ** 3))));
+  const perPkg = await pool(TYPECHECKED, limit, async (pkg) => {
     const cwd = path.join(WORK, pkg);
     if (!fs.existsSync(path.join(cwd, "tsconfig.json"))) throw new Error(`${pkg} has no tsconfig.json anymore; update lib/build.mjs`);
     const result = await runAsync(tsc.bin, [...tsc.args, "--noEmit"], { ...opts, cwd });
@@ -336,20 +362,14 @@ function leaveOutUncompiled(blamed, owners, skipped) {
  * backdrop layers, pass the Icon Composer bundle for Liquid Glass rendering;
  * otherwise electron-builder uses the flat icns from the custom fallback PNG.
  */
-let liquidGlassIcon;
-function liquidGlassIconEnv() {
-  liquidGlassIcon ??= findLiquidGlassIcon();
-  return liquidGlassIcon;
-}
-
-function findLiquidGlassIcon() {
+async function findLiquidGlassIcon() {
   if (process.platform !== "darwin") return {};
   const icon = path.join(WORK, "assets", "prod", "app-icon.icon");
   if (!fs.existsSync(path.join(icon, "Assets", "blacksand-mark.svg"))) return {};
-  const actoolMajor = (developerDir) => {
+  const actoolMajor = async (developerDir) => {
     const env = { ...process.env };
     if (developerDir) env.DEVELOPER_DIR = developerDir;
-    const result = spawnSync("actool", ["--version"], { env, encoding: "utf8" });
+    const result = await runAsync("actool", ["--version"], { env, timeout: 5000 }).catch(() => ({}));
     const version = /<key>short-bundle-version<\/key>\s*<string>(\d+)/.exec(result.stdout ?? "");
     return result.status === 0 && version ? Number(version[1]) : 0;
   };
@@ -358,7 +378,7 @@ function findLiquidGlassIcon() {
     : [];
   const candidates = [process.env.DEVELOPER_DIR, null, ...xcodes.map((name) => `/Applications/${name}/Contents/Developer`)];
   for (const developerDir of candidates) {
-    if (developerDir === undefined || actoolMajor(developerDir) < 26) continue;
+    if (developerDir === undefined || (await actoolMajor(developerDir)) < 26) continue;
     log(`app icon: Liquid Glass, compiled with ${developerDir ?? "the selected Xcode"}`);
     return { BLACKSAND_T3_MAC_ICON: icon, ...(developerDir ? { DEVELOPER_DIR: developerDir } : {}) };
   }
@@ -370,18 +390,26 @@ function findLiquidGlassIcon() {
  * Runs upstream's packager in the build's private TMPDIR with lib/stage-install.mjs
  * shims and guard active.
  */
-async function packageApp(version, platform, opts, stages) {
+async function packageApp(version, platform, opts, stages, request, icon) {
   log(`building desktop app ${version} (${platform.name}, unsigned)`);
   const verifiedLock = path.join(stages.tmpdir, "verified-lock.yaml");
   fs.copyFileSync(path.join(WORK, "pnpm-lock.yaml"), verifiedLock);
   const record = path.join(stages.tmpdir, "stage-installs.jsonl");
-  const env = shimEnv({ dir: path.join(stages.tmpdir, "shims"), env: { ...opts.env, ...liquidGlassIconEnv(), TMPDIR: stages.tmpdir }, stageRoot: stages.tmpdir, verifiedLock, record, real: { pnpm: verifiedPnpm() } });
+  const args = platform.buildArgs();
+  const buildEnv = { ...opts.env, ...icon };
+  const compilation = request && prepareCompilation({ request, work: WORK, state: STATE, temp: stages.tmpdir, env: buildEnv, args, log });
+  const env = shimEnv({ dir: path.join(stages.tmpdir, "shims"), env: { ...buildEnv, TMPDIR: stages.tmpdir }, stageRoot: stages.tmpdir, verifiedLock, record, real: { pnpm: verifiedPnpm() } });
   if (!env.BLACKSAND_T3_REAL_VP.startsWith(path.join(WORK, "node_modules"))) {
     throw new Error(`upstream's vite-plus isn't at node_modules/.bin/vp anymore (found ${env.BLACKSAND_T3_REAL_VP || "none"}); update lib/build.mjs`);
   }
-  await runTail(process.execPath, ["scripts/build-desktop-artifact.ts", ...platform.buildArgs(), "--build-version", version], { ...opts, env }, "building the app");
+  for (const app of ["desktop", "server", "web"]) {
+    if (compilation?.hits[app]) env["BLACKSAND_T3_REUSE_" + app.toUpperCase()] = "1";
+  }
+  if (compilation?.hits.monitor) env.T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR = "true";
+  await runTail(process.execPath, ["scripts/build-desktop-artifact.ts", ...args, "--build-version", version], { ...opts, env }, "building the app");
   const { lines } = verifyStageInstalls(stages, record);
   for (const line of lines) log(line);
+  return compilation;
 }
 
 /** Verifies every staged node_modules ran through lib/stage-install.mjs, matches its digest/lockfile, and contains no speech packages. */
@@ -396,10 +424,25 @@ export function verifyStageInstalls(stages, record) {
   for (const done of records) {
     if (!fs.existsSync(done.dir) || stageDigest(done.dir) !== done.digest) throw new Error(`the staged install in ${done.dir} isn't the one checked: its package.json, workspace config or lockfile changed`);
     const installed = [...installedPackages(done.dir)];
-    const extra = installed.filter((pkg) => !inLock(done.lock).has(pkg) && !inLock(done.lock).has(`${splitPackage(pkg).name}@*`));
-    if (extra.length) throw new Error(`the staged install in ${done.dir} has packages its checked lockfile doesn't: ${extra.sort().join(", ")}`);
-    const speech = [...new Set([...installed, ...inLock(done.lock)])].filter((pkg) => isSpeechPackage(splitPackage(pkg).name));
-    if (speech.length) throw new Error(`the staged install in ${done.dir} has native speech packages T3 Code (blacksand) leaves out: ${speech.sort().join(", ")}`);
+    const locked = inLock(done.lock);
+    const extra = installed.filter((pkg) => !locked.has(pkg) && !locked.has(`${splitPackage(pkg).name}@*`));
+    const speech = [...new Set([...installed, ...locked])].filter((pkg) => isSpeechPackage(splitPackage(pkg).name));
+    if (extra.length || speech.length) {
+      const issues = [
+        extra.length && "packages its checked lockfile doesn't: " + extra.sort().join(", "),
+        speech.length && "native speech packages T3 Code (blacksand) leaves out: " + speech.sort().join(", "),
+      ].filter(Boolean);
+      const manifest = JSON.parse(fs.readFileSync(path.join(done.dir, "package.json"), "utf8"));
+      const direct = { ...manifest.dependencies, ...manifest.optionalDependencies };
+      const diagnostics = [...new Set([...extra, ...speech])].slice(0, 30).map((pkg) => ({
+        kind: extra.includes(pkg) ? "unlocked_package" : "forbidden_package",
+        target: pkg, direct: Object.hasOwn(direct, splitPackage(pkg).name),
+        installed: installed.includes(pkg), inStageLock: locked.has(pkg), added: done.added.includes(pkg),
+      }));
+      throw Object.assign(new Error("the staged install has " + issues.join("; ")), {
+        needs: "maintainer", reasonClass: extra.length ? "integrity_mismatch" : "forbidden_package", diagnostics,
+      });
+    }
   }
   const root = fs.realpathSync(stages.tmpdir);
   return {
@@ -431,10 +474,12 @@ export function prepareOutputForHandoff(root = OUT) {
     const stat = fs.lstatSync(file);
     if (stat.isSymbolicLink()) return;
     if (stat.isDirectory()) {
-      fs.chmodSync(file, stat.mode | 0o555);
+      if ((stat.mode & 0o555) !== 0o555) fs.chmodSync(file, stat.mode | 0o555);
       for (const name of fs.readdirSync(file)) visit(path.join(file, name));
-    } else if (stat.isFile()) fs.chmodSync(file, stat.mode | (stat.mode & 0o111 ? 0o555 : 0o444));
-    else throw new Error(`unsupported build output: ${file}`);
+    } else if (stat.isFile()) {
+      const access = stat.mode & 0o111 ? 0o555 : 0o444;
+      if ((stat.mode & access) !== access) fs.chmodSync(file, stat.mode | access);
+    } else throw new Error(`unsupported build output: ${file}`);
   };
   if (!fs.lstatSync(root).isDirectory()) throw new Error(`${root} isn't an output directory`);
   visit(root);
@@ -468,36 +513,66 @@ function pruneStore() {
  * Builds `sha` into an unsigned app in `outDir` (default OUT). Owner-side
  * scanArtifact, packaged networkCheck, signing, and activation run after handoff.
  */
-export async function buildArtifact({ sha, version, platform, changes = null, baseline = null, baselines = {}, outDir = OUT, onDrift = () => {} }) {
+export async function buildArtifact({ sha, version, platform, changes = null, baseline = null, baselines = {}, outDir = OUT, onDrift = () => {}, typecheckOnly = false, compileRequest = null }) {
   if (IS_BUILDER) {
     const snap = verifySnapshot({ sha });
     if (!snap.pinnedBy && snap.policyMode !== "floating") log(`building ${sha.slice(0, 10)}, which pin.json doesn't pin or float`);
   }
   const stages = platform.beginBuild();
   const build = { version, changes, baseline, baselines };
+  let gate = "strip";
   let releaseTools = async () => {};
   try {
     if (!stages.tmpdir) throw new Error("the platform gave the build no private TMPDIR (lib/util.mjs trackStageDirs)");
     checkoutWork(sha);
-    let stripped = reportingDrift(onDrift, () => strip({ sha, build, onStep: progress }));
+    const initial = strip({ sha, build, onStep: progress });
+    gate = "sourceHosts";
     checkSourceHosts(WORK);
+    gate = "dependencies";
     progress("installing dependencies");
     releaseTools = await holdBuildTools({ report: log });
     const opts = { cwd: WORK, env: buildEnv() };
     if (!runsAsBuilder()) seedVitePlusHome(VITE_PLUS_HOME);
     checkVitePlusHome(VITE_PLUS_HOME);
     await installDependencies(opts, sha);
+    gate = "typecheck";
     progress("typechecking");
-    stripped = await reportingDriftAsync(onDrift, () => typecheckOrLeaveOut({ sha, build, stripped, opts }));
+    const [stripped, icon] = await Promise.all([
+      typecheckOrLeaveOut({ sha, build, stripped: initial, opts }),
+      typecheckOnly ? {} : findLiquidGlassIcon(),
+    ]);
+    gate = "finalHosts";
     checkSourceHosts(WORK);
     if (stripped.drift) onDrift(stripped.drift);
-    progress("building the app");
-    await packageApp(version, platform, opts, stages);
-    checkVitePlusHome(VITE_PLUS_HOME);
+    let compilation;
+    if (!typecheckOnly) {
+      gate = "package";
+      progress("building the app");
+      // Selective restore requires the entire parallel-build feature, including the client join.
+      const request = IS_BUILDER && outDir === OUT_CHECK && !stripped.skipped.size ? compileRequest : null;
+      compilation = await packageApp(version, platform, opts, stages, request, stripped.skipped.has("app-icon") ? {} : icon);
+    }
+    try {
+      checkVitePlusHome(VITE_PLUS_HOME);
+    } catch (error) {
+      const completed = typecheckOnly ? typecheckGates() : buildGates();
+      throw Object.assign(error, {
+        needs: "maintainer", reasonClass: "integrity_mismatch", gates: { ...completed, dependencies: "failed" },
+      });
+    }
+    if (typecheckOnly) return { typechecked: true, skipped: [...stripped.skipped.keys()] };
     const artifact = collect(stages.findArtifact(), outDir);
     pruneStore();
     if (IS_BUILDER) prepareOutputForHandoff(outDir);
-    return { artifact, skipped: [...stripped.skipped.keys()] };
+    return { artifact, skipped: [...stripped.skipped.keys()], compilation: compilation?.capture() };
+  } catch (error) {
+    if (error.drift) onDrift(error.drift);
+    error.gates ??= buildGates(error instanceof StrictDrift ? "strip" : gate);
+    if (gate === "package" && !error.reasonClass) {
+      error.needs = "maintainer";
+      error.reasonClass = "packaging_failure";
+    }
+    throw error;
   } finally {
     await releaseTools();
     stages.cleanup();
@@ -524,24 +599,6 @@ async function installDependencies(opts, sha) {
   run(verifiedPnpm(), ["install", "--frozen-lockfile", "--no-trust-lockfile"], opts);
 }
 
-function reportingDrift(onDrift, step) {
-  try {
-    return step();
-  } catch (error) {
-    if (error instanceof StrictDrift && error.drift) onDrift(error.drift);
-    throw error;
-  }
-}
-
-async function reportingDriftAsync(onDrift, step) {
-  try {
-    return await step();
-  } catch (error) {
-    if (error instanceof StrictDrift && error.drift) onDrift(error.drift);
-    throw error;
-  }
-}
-
 /** Dry run: checkout, strip, and blocking host allowlist check. Returns { ok, sha, message, skipped, drift, hosts, needs, reasonClass, ruleIds, unfamiliarHosts }. */
 export function checkRules(ref, { baseline = null } = {}) {
   if (IS_BUILDER) verifySnapshot();
@@ -566,6 +623,7 @@ export function checkRules(ref, { baseline = null } = {}) {
         needs: error.needs,
         reasonClass: error.reasonClass,
         ruleIds: error.ruleIds,
+        gates: buildGates("strip"),
         unfamiliarHosts: [],
       };
     }
@@ -576,11 +634,12 @@ export function checkRules(ref, { baseline = null } = {}) {
         sha,
         message: error.message,
         skipped: [],
-        drift: null,
+        drift: error.drift ?? null,
         hosts: [],
         needs: error.needs,
         reasonClass: error.reasonClass,
-        ruleIds: [],
+        ruleIds: error.ruleIds ?? [],
+        gates: error.gates ?? buildGates("sourceHosts"),
         unfamiliarHosts: error.hosts,
       };
     }

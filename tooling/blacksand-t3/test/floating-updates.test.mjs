@@ -2,6 +2,7 @@
 // allowlist, monotonic ledger + receipts, devRepo preservation, 24h-gated
 // provider advisories, host request hints, drift capsules (L0-L3), and OSC 7501.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -28,6 +29,7 @@ import { readInstallConfig, saveInstallConfig } from "../lib/install-config.mjs"
 import {
   checkLedgerCandidate,
   computePolicyDigest,
+  computeCompilerDigest,
   emptyLedger,
   hashArtifact,
   readLedger,
@@ -58,6 +60,17 @@ const SHA_C = "c".repeat(40);
 const FLOOR = { ref: "v0.1.17-nightly.20261212.6120", sha: SHA_A, evaluatedAt: "2026-12-12T22:37:28.485Z", leftOut: [] };
 
 const tmpDir = (prefix) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+
+test("bundle hashing uses only bytes read across partial chunks, short files and empty files", (t) => {
+  const dir = tmpDir("t3-hash-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const expected = createHash("sha256").update("blacksand.artifact/2\0");
+  for (const [name, data] of [["a", Buffer.alloc((1 << 20) + 13, 42)], ["b", Buffer.from("x")], ["c", Buffer.alloc(0)]]) {
+    fs.writeFileSync(path.join(dir, name), data);
+    expected.update(`F\0${name}\0${data.length}\0`).update(data);
+  }
+  assert.equal(hashArtifact(dir), expected.digest("hex"));
+});
 
 test("pin.json v2 validates floating, pinned, held, and disabled modes in both TS and JS validators", () => {
   const v2 = {
@@ -239,9 +252,20 @@ test("durable ledger rejects tag rewrites and silent downgrades; activation rece
     // Unrelated README/gateway change does NOT alter policyDigest.
     fs.writeFileSync(path.join(mockRepo, "README.md"), "unrelated docs change\n");
     assert.equal(computePolicyDigest({ componentRoot: mockComp, repoRoot: mockRepo }), pd1);
+    const roots = { componentRoot: mockComp, repoRoot: mockRepo };
+    const compiler = computeCompilerDigest(roots);
+    fs.mkdirSync(path.join(mockComp, "lib", "files"));
+    fs.writeFileSync(path.join(mockComp, "lib", "rules.mjs"), "export const r = 2;\n");
+    fs.writeFileSync(path.join(mockComp, "lib", "files", "blacksand.css"), "body {}\n");
+    assert.notEqual(computePolicyDigest(roots), pd1);
+    assert.equal(computeCompilerDigest(roots), compiler);
+    fs.writeFileSync(path.join(mockComp, "lib", "files", "tripwire.cjs"), "gate\n");
+    assert.notEqual(computeCompilerDigest(roots), compiler);
+    const afterGate = computeCompilerDigest(roots);
     // Changing pin.json DOES change policyDigest.
     fs.writeFileSync(path.join(mockComp, "pin.json"), '{"version":2,"channels":{"nightly":{"mode":"disabled","reason":"x"}}}\n');
     assert.notEqual(computePolicyDigest({ componentRoot: mockComp, repoRoot: mockRepo }), pd1);
+    assert.notEqual(computeCompilerDigest(roots), afterGate);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

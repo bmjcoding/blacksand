@@ -48,13 +48,61 @@ const drifts = (id, source, pattern) => {
   if (pattern) assert.match(failures[0].message, pattern);
 };
 
+test("parallel packaging joins the monitor build before moving it into the copied resources", () => {
+  const id = "build/parallel-monitor";
+  const bundle = `  if (!options.skipBuild) {
+    yield* Effect.log("[desktop-artifact] Building desktop/server/web artifacts...");
+    yield* buildDesktopBundlesUnlocked(repoRoot, appVersion, options.verbose);
+  }`;
+  const stage = `  yield* stageResourceMonitor({
+    repoRoot,
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });`;
+  const command = '  const spawnCommand = yield* resolveSpawnCommand("vp", ["run", "build:desktop"]);';
+  const source = [command, bundle, "  yield* fs.copy(distDirs.desktopResources, stageResourcesDir);", stage].join("\n");
+  const out = applies(id, source);
+  assert.match(out, /yield\* Effect\.all\(\[[\s\S]*buildDesktopBundlesUnlocked[\s\S]*stageResourceMonitor[\s\S]*stageResourcesDir: monitorRoot[\s\S]*concurrency: 2/);
+  assert.match(out, /fs\.copy\(distDirs\.desktopResources, stageResourcesDir\);[\s\S]*fs\.rename\(path\.join\(monitorRoot, "resource-monitor"\), monitorDestination\)/);
+  assert.match(out, /joinOnly = desktopReady && process.env.BLACKSAND_T3_REUSE_SERVER === "1" && process.env.BLACKSAND_T3_REUSE_WEB === "1"/);
+  assert.match(out, /joinOnly\s*\? yield\* resolveSpawnCommand\("node", \["apps\/server\/scripts\/cli.ts", "build", "--bundle-ready"\]/);
+  assert.match(out, /desktopReady \? \["run", "--filter", "t3", "build"\] : \["run", "build:desktop"\]/);
+  drifts(id, source.replace(command, ""));
+  assert.equal(out.match(/stageResourceMonitor\(/g).length, 1);
+  drifts(id, source + "\n" + stage);
+  drifts(id, source.replace("buildDesktopBundlesUnlocked", "buildChanged"));
+});
+
+test("parallel tasks fall back together and always require fresh web and server outputs before the client copy", () => {
+  const ids = ["targets", "desktop", "server", "client-copy", "monitor", "web"].map((part) => "build/parallel-" + part);
+  for (const id of ids) {
+    assert.equal(index.get(id), "parallel-build");
+    const source = byId.get(id).edits.map((edit) => edit.find).join("\n");
+    drifts(id, source + "\n" + source);
+  }
+  drifts(ids[0], '"build:desktop": "vp run --filter @t3tools/desktop build"');
+  const task = applies(ids[2], `        build: {
+          command: "node scripts/cli.ts build",
+          dependsOn: ["@t3tools/web#build"],
+          cache: false,`);
+  assert.match(task, /"blacksand-server": \{\s*command: "node --run build:bundle",\s*cache: false/);
+  assert.match(task, /build --bundle-ready",\s*dependsOn: \[/);
+  assert.match(task, /REUSE_WEB === "1" \? \[\] : \["@t3tools\/web#build"\]/);
+  assert.match(task, /REUSE_SERVER === "1" \? \[\] : \["blacksand-server"\]/);
+  const cli = applies(ids[3], byId.get(ids[3]).edits.map((edit) => edit.find).join("\n"));
+  assert.match(cli, /bundleReady: Flag\.Boolean\("bundle-ready"\)\.pipe\(Flag\.withDefault\(false\)\)/);
+  assert.match(cli, /if \(!config\.bundleReady\) yield\* runCommand/);
+});
+
 test("the web never looks up T3's npm releases through a server", () => {
   const source =
     "  return config.environment.capabilities.npmReleaseLookup === true\n" +
     "    ? null\n" +
     "    : new ServerNpmReleaseError({\n" +
-    "        reason: m(\n" +
-    '          msg("This server does not support registry lookups. Update it before switching tracks."),\n' +
+    "        reason: msg(\n" +
+    '          "This server does not support registry lookups. Update it before switching tracks.",\n' +
     "        ),\n" +
     "      });\n";
   const out = applies("web/no-npm-release-poll", source);
@@ -98,6 +146,84 @@ test("packages/tailscale never mutates Tailscale Serve configuration", () => {
   assert.doesNotMatch(out, /runTailscaleCommand\(/);
   assert.match(out, /blacksandRefuseTailscaleServe/);
   assert.equal(index.get("server/no-tailscale-serve-config"), undefined);
+});
+
+test("only the wire benchmark's mock tailnet endpoint gets a same-length reserved host", () => {
+  const id = "server/wire-benchmark-tailnet-fixture";
+  assert.equal(byId.get(id).file, "apps/server/benchmarks/WireTransferBenchmarkLayers.integration.ts");
+  const fixture = '              { kind: "tailnet" as const, httpBaseUrl: "https://bench.ts.net/" },\n';
+  const other = 'fetch("https://bench.ts.net/");\n';
+  const out = applies(id, fixture + other);
+  assert.equal(out, fixture.replace("bench.ts.net", "wire.invalid") + other);
+  assert.equal(Buffer.byteLength(out), Buffer.byteLength(fixture + other));
+  drifts(id, other);
+  drifts(id, fixture + fixture);
+  drifts(id, fixture.replace("bench.ts.net", "other.ts.net"));
+});
+
+test("stock release downloads and paginated lookups use only the disabled base URL", () => {
+  const id = "shared/no-stock-releases";
+  const source =
+    "const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;\n" +
+    '  return `${(baseUrl?.trim() || CLI_RELEASE_DEFAULT_BASE_URL).replace(/\\/+$/, "")}/v${version}`;\n' +
+    "  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=${pageSize}&page=${page}`;\n";
+  const out = applies(id, source);
+  assert.doesNotMatch(out, /github\.com|baseUrl\?\.trim/);
+  assert.ok(out.includes('const CLI_RELEASE_DEFAULT_BASE_URL = "https://stock-releases-disabled-by-blacksand.invalid";'));
+  assert.ok(out.includes("return `${CLI_RELEASE_DEFAULT_BASE_URL}/releases?per_page=${pageSize}&page=${page}`;"));
+  drifts(id, source.replace("pageSize", "limit"));
+});
+
+test("the desktop omits both the Windows registry reader and its native runtime dependencies", () => {
+  const reader = "desktop/no-windows-path-reader";
+  const packages = "desktop/no-koffi-packages";
+  assert.equal(index.get(reader), undefined);
+  assert.equal(index.get(packages), undefined);
+  const source = `import { WindowsPathRegistry, makeWindowsPathReader } from "@t3tools/shared/shell";
+const layerDesktopShellEnvironment = DesktopShellEnvironment.layer.pipe(
+  Layer.provide(
+    Layer.succeed(
+      WindowsPathRegistry,
+      makeWindowsPathReader(() => import("koffi")),
+    ),
+  ),
+);
+`;
+  assert.equal(applies(reader, source), "const layerDesktopShellEnvironment = DesktopShellEnvironment.layer;\n");
+  drifts(reader, source.replace('import("koffi")', "loadNative()"));
+  const deps = '  "ffi-rs",\n  "koffi",\n  "@koromix/",\n  "@yuuang/",\n';
+  assert.equal(applies(packages, deps), '  "ffi-rs",\n  "@yuuang/",\n');
+  drifts(packages, deps.replace("@koromix/", "@other/"));
+});
+
+test("desktop background polls cannot start builds, while explicit downloads remain", () => {
+  const id = "desktop/updater-manual-checks-only";
+  const source = `import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
+  let previousInstallTarget: string | undefined;
+    allowDowngrade: boolean,
+  ) {
+    const restoreDowngrade = yield* electronUpdater.allowDowngrade;
+    if (allowDowngrade && !manualInstall) yield* electronUpdater.setAllowDowngrade(true);
+    return yield* electronUpdater
+      .checkForUpdates(manualInstall)
+      .pipe(
+      return yield* runUpdaterCheck(allowDowngrade).pipe(
+      checkForUpdates("channel-change", "held")
+    if (!(yield* checkForUpdates(poller))) return;
+    const state = yield* Ref.get(updateStateRef);
+    if (state.status === "available" && state.availableVersion !== previousInstallTarget) {
+      yield* downloadAvailableUpdate(false);
+    }
+      // During the install grace period the old app may still be running.
+      previousInstallTarget = Option.getOrUndefined(notAppliedInstall.version);
+      const result = yield* downloadAvailableUpdate(true);
+`;
+  const out = applies(id, source);
+  assert.match(out, /runUpdaterCheck\(allowDowngrade, reason\)/);
+  assert.match(out, /checkForUpdates\(poller\)/);
+  assert.match(out, /downloadAvailableUpdate\(true\)/);
+  assert.doesNotMatch(out, /previousInstallTarget|downloadAvailableUpdate\(false\)/);
+  drifts(id, source.replace("downloadAvailableUpdate(false)", "downloadAvailableUpdate(true)"));
 });
 
 test("stock runtime installers, updaters, launchers and service installs fail closed", () => {

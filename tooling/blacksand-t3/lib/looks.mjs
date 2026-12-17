@@ -1,7 +1,7 @@
 // The update's network check: the new build's packaged server boots on its own
 // (no network, an empty profile, the tripwire loaded), headless Chrome pairs
 // with it and opens the app's screens, and what the tripwire saw it try is read
-// once it has stopped. An outbound attempt fails the update (packagedEgress, in
+// once it has stopped. Any tripwire finding fails the update (networkFailure, in
 // bin/t3), even when Chrome couldn't open a screen; so does a check that couldn't
 // run, short of a machine with no Chrome at all. Chrome is driven over the
 // DevTools protocol, so nothing needs installing. Every DevTools request has a
@@ -14,43 +14,17 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { readAttempts } from "./smoke.mjs";
-import { ROOT, freePort, log, sleep, sleepUnless } from "./util.mjs";
+import { networkFailure } from "./verification.mjs";
+import { OBSERVE_MS, STARTUP_MS, STOP_MS, TRIPWIRE, describeExit, readAttempts, serverEnv, track } from "./smoke.mjs";
+import { freePort, log, sleep, sleepUnless } from "./util.mjs";
 
-const TRIPWIRE = path.join(ROOT, "lib", "files", "tripwire.cjs");
 const VIEWPORT = { width: 1280, height: 820 };
-/** How long one DevTools request, a server's or Chrome's start, and a stop may take. */
 const CDP_TIMEOUT_MS = 30_000;
-const SERVER_START_MS = 90_000;
-const STOP_MS = 5_000;
 /**
  * How long the network check waits: for the server's pairing URL (start),
  * pairing, a page to load and render; then on each screen, and after a hover.
  */
-const WAITS = { start: SERVER_START_MS, pair: 30_000, load: 15_000, render: 20_000, settle: 1000, hover: 600 };
-const DEFAULT_OBSERVE_MS = Number(process.env.BLACKSAND_T3_OBSERVE_MS ?? 8_000);
-
-/** Settles when `child` has exited (by code or signal) or failed to start. */
-const exitOf = (child) =>
-  new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) return resolve();
-    child.once("exit", resolve);
-    child.once("error", resolve);
-  });
-
-/** SIGTERM (or straight to SIGKILL with `force`), then SIGKILL; waits at most twice STOP_MS. */
-async function stopProcess(child, exited, { force = false } = {}) {
-  const done = () => child.exitCode !== null || child.signalCode !== null;
-  if (done()) return;
-  if (!force) {
-    child.kill("SIGTERM");
-    await sleepUnless(STOP_MS, exited);
-    if (done()) return;
-  }
-  child.kill("SIGKILL");
-  await sleepUnless(STOP_MS, exited);
-}
-
+const WAITS = { start: STARTUP_MS, pair: 30_000, load: 15_000, render: 20_000, settle: 1000, hover: 600 };
 /** Rejects with `message` after `ms` unless cancelled; `cancel` clears the timer. */
 function deadline(ms, message) {
   let timer;
@@ -99,9 +73,9 @@ export function findChrome() {
  * `wrap(command, args)`: runs it inside a wrapper, returning [command, args].
  * `startMs`: how long it may take to print the URL.
  */
-export async function bootServer({ exec, entry, electron }, home, { baseDir = null, env = {}, preload = [], wrap = null, startMs = SERVER_START_MS } = {}) {
+export async function bootServer({ exec, entry, electron }, home, { baseDir = null, env = {}, preload = [], wrap = null, startMs = STARTUP_MS } = {}) {
   const port = await freePort();
-  const tripLog = path.join(home, "tripwire.jsonl");
+  const profile = serverEnv(home);
   // Both sides open a folder of the same name, so the project's name and badge match.
   const workspace = baseDir ? null : path.join(home, "project");
   if (workspace) fs.mkdirSync(workspace, { recursive: true });
@@ -110,17 +84,13 @@ export async function bootServer({ exec, entry, electron }, home, { baseDir = nu
   const child = childProcess.spawn(command, commandArgs, {
     cwd: home,
     env: {
-      HOME: home,
-      USER: process.env.USER ?? "",
-      TMPDIR: os.tmpdir(),
-      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-      BLACKSAND_T3_TRIPWIRE_LOG: tripLog,
+      ...profile,
       ...(electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const exited = exitOf(child);
+  const life = track(child);
   let output = "";
   const pairing = new Promise((resolve, reject) => {
     const scan = (chunk) => {
@@ -130,17 +100,16 @@ export async function bootServer({ exec, entry, electron }, home, { baseDir = nu
     };
     child.stdout.on("data", scan);
     child.stderr.on("data", scan);
-    exited.then(() => {
-      const how = child.signalCode ? `was killed by ${child.signalCode}` : `exited with ${child.exitCode}`;
-      reject(new Error(`server ${how}: ${output.trim().split("\n").slice(-3).join(" ")}`));
+    life.ended.then((exit) => {
+      reject(new Error(`server ${describeExit(exit)}: ${output.trim().split("\n").slice(-3).join(" ")}`));
     });
   });
   const timeout = deadline(startMs, `server printed no pairing URL in ${startMs / 1000} s`);
-  const stop = () => stopProcess(child, exited);
   try {
-    return { pairingUrl: await Promise.race([pairing, timeout.promise]), stop, tripLog };
+    const pairingUrl = await Promise.race([pairing, timeout.promise]);
+    return Object.assign(life, { pairingUrl, tripLog: profile.BLACKSAND_T3_TRIPWIRE_LOG });
   } catch (error) {
-    await stop();
+    await life.stop();
     throw error;
   } finally {
     timeout.cancel();
@@ -286,14 +255,14 @@ export async function launchChrome(binary, profile, { window = null } = {}) {
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
   );
-  const exited = exitOf(child);
+  const { ended: exited, stop } = track(child);
   let ws = null;
   try {
     ws = new WebSocket(await devtoolsUrl(child, exited, CDP_TIMEOUT_MS));
     await opened(ws, CDP_TIMEOUT_MS);
   } catch (error) {
     ws?.close();
-    await stopProcess(child, exited, { force: true });
+    await stop({ force: true });
     throw error;
   }
   const { send, listeners } = cdpClient(ws, { gone: exited });
@@ -301,7 +270,7 @@ export async function launchChrome(binary, profile, { window = null } = {}) {
     // Asked nicely first, but never waited on for long.
     await Promise.race([send("Browser.close").catch(() => {}), sleepUnless(STOP_MS, exited)]);
     ws.close();
-    await stopProcess(child, exited, { force: true });
+    await stop({ force: true });
   };
   return { send, listeners, close, exited };
 }
@@ -317,8 +286,11 @@ async function openTab(chrome) {
   const evaluate = async (expression) =>
     (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })).result?.value;
   const waitFor = async (expression, ms = 15_000) => {
-    for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(250)) {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
       if (await evaluate(expression).catch(() => false)) return true;
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await sleep(Math.min(250, remaining));
     }
     return false;
   };
@@ -369,7 +341,7 @@ async function openScreens(chrome, server, waits) {
  * available, and ensures the server was watched for at least `observeMs`
  * (default 8 s locally, override via BLACKSAND_T3_OBSERVE_MS=20000 in CI).
  */
-export async function networkCheck(app, { chromeBinary = findChrome(), waits = {}, observeMs = DEFAULT_OBSERVE_MS } = {}) {
+export async function networkCheck(app, { chromeBinary = findChrome(), waits = {}, observeMs = OBSERVE_MS } = {}) {
   waits = { ...WAITS, ...waits };
   log(`network check: booting the packaged server with tripwire (${observeMs / 1000} s window${chromeBinary ? ", Chrome" : ", server-only"})`);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-network-check-"));
@@ -377,6 +349,7 @@ export async function networkCheck(app, { chromeBinary = findChrome(), waits = {
   fs.mkdirSync(home);
   let server = null;
   let chrome = null;
+  let screens = chromeBinary ? "not_run" : "skipped";
   let completed = false;
   let failure = null;
   const startedAt = Date.now();
@@ -390,12 +363,15 @@ export async function networkCheck(app, { chromeBinary = findChrome(), waits = {
       throw new Error("packaged server index.html is missing the blacksand CSP");
     }
     if (chromeBinary) {
+      screens = "failed";
       chrome = await launchChrome(chromeBinary, path.join(scratch, "chrome"));
       await openScreens(chrome, server, waits);
+      screens = "passed";
       log(`network check: all ${SCREENS.length} screens opened`);
     }
     const remaining = observeMs - (Date.now() - startedAt);
-    if (remaining > 0) await sleep(remaining);
+    if (remaining > 0) await sleepUnless(remaining, server.ended);
+    if (server.exit) throw new Error(`server ${describeExit(server.exit)} during the network check`);
     completed = true;
   } catch (error) {
     failure = error?.message || String(error);
@@ -404,27 +380,15 @@ export async function networkCheck(app, { chromeBinary = findChrome(), waits = {
     await chrome?.close();
     await server?.stop();
   }
-  const attempts = readAttempts(path.join(home, "tripwire.jsonl"));
-  fs.rmSync(scratch, { recursive: true, force: true });
-  return { attempts, completed, failure };
-}
-
-/** Attempts as "host:port (kind)", each once. */
-export const describeAttempts = (attempts) => [...new Set(attempts.map((a) => `${a.host}${a.port ? `:${a.port}` : ""} (${a.kind})`))].join(", ");
-
-/**
- * Why the new build mustn't be installed, from networkCheck's result: its
- * packaged server tried to leave the machine, or the check couldn't run. Null
- * when it ran clean, or was skipped for want of Chrome (docs/building/pipeline.md#limits).
- */
-export function packagedEgress(check) {
-  const attempts = check?.attempts ?? [];
-  if (attempts.length) {
-    return (
-      `the new build's packaged server tried to reach the network while its screens were open: ${describeAttempts(attempts)}. ` +
-      "No harness credentials are visible to it, so this is T3's own traffic. Nothing was installed; add a strip rule for it in lib/rules.mjs."
-    );
+  try {
+    const attempts = readAttempts(server?.tripLog ?? serverEnv(home).BLACKSAND_T3_TRIPWIRE_LOG);
+    return { attempts, completed, failure, screens };
+  } catch {
+    return { attempts: [], completed: false, failure: "unreadable tripwire log", screens };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
-  if (check?.skipped === "no Chrome" || check?.completed === true) return null;
-  return `the network check couldn't run: ${check?.failure ?? "it didn't finish"}. Nothing was installed.`;
 }
+
+/** Human-readable compatibility wrapper. Call networkFailure for routing and evidence. */
+export const packagedEgress = (check) => networkFailure(check)?.message ?? null;

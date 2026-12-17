@@ -71,9 +71,6 @@ export function soakedTags(name, { soakHours = SOAK_HOURS } = {}) {
   return soaked;
 }
 
-/** Newest release tag on a channel that has soaked. */
-export const resolveRef = (name, options) => soakedTags(name, options)[0];
-
 export function revParse(ref) {
   const sha = mirrorOut(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`upstream didn't resolve ${ref} to a commit`);

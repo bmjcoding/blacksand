@@ -129,8 +129,7 @@ function cli(extra = {}) {
     requireBuilder: quiet, CURRENT: "current", LAST_FAILURE: "last-failure", RECEIPT: "receipt",
     readJson: () => ({}), readPending: () => null, readPin: () => pinPolicy,
     channelEntry: (_p, ch) => pinPolicy.channels[ch] ?? null,
-    policyFor: (ch) => pinPolicy.channels[ch] ?? null,
-    requirePinned: quiet, compareRefs: () => 0,
+    compareRefs: () => 0,
     appChannel: () => "nightly", blacksandDigest: () => "b".repeat(40),
     policyDigest: () => "p".repeat(64), repoHeadCommit: () => null,
     expectedBuild: () => null, isExpectedBuild: () => true,
@@ -148,10 +147,10 @@ function cli(extra = {}) {
   });
 }
 const fetchBody = section("async function fetchUpstream({ verifiedHead = null } = {})", "/** Reads `pnpm-lock.yaml`");
-const targetBody = section("function target(opts, current)", "/** Downloads the pricing");
+const targetBody = section("function target(", "/** Downloads the pricing");
 const authBody = section("function authorizePolicy({ channel, ref = null, requireClean = true })", "/** Single eligibility predicate");
 const updateBody = section("async function buildStageVerifyAndActivate(build, current, opts, { lockText = null, verifiedHead = null } = {})", "/**\n * Single owner command");
-const choose = async (context, current = {}) => vm.runInContext(`${targetBody}\ntarget({}, ${JSON.stringify(current)})`, context);
+const choose = async (context, current = {}) => vm.runInContext(`${targetBody}\ntarget({}, ${JSON.stringify(current)}, "nightly", readPin()).newest`, context);
 
 after(() => {
   if (prevT3bHome === undefined) delete process.env.BLACKSAND_T3_HOME;
@@ -201,8 +200,8 @@ test("tag, version, soak time, previous release and change details use the produ
   assert.equal(upstream.revParse(pin.sha), sha);
   assert.equal(upstream.commitTime(sha), 1577836800);
   assert.deepEqual(upstream.mirrorTags().sort(), [oldTag, tag].sort());
-  assert.equal(upstream.resolveRef("nightly"), tag);
-  assert.throws(() => upstream.resolveRef("nightly", { soakHours: 1e9 }), /no nightly release/);
+  assert.equal(upstream.soakedTags("nightly")[0], tag);
+  assert.throws(() => upstream.soakedTags("nightly", { soakHours: 1e9 }), /no nightly release/);
   assert.equal(upstream.versionOf("main", sha), tag.slice(1));
   assert.equal(upstream.previousTag(sha), oldTag);
   assert.deepEqual(upstream.releaseNotes(before, sha, "v"), [{ version: "v", note: "- After release (#42)" }]);
@@ -216,7 +215,7 @@ test("offline poll and check target selection cross the boundary; offline reads 
   const events = [];
   const startFetches = workerFetches;
   const context = cli({
-    pollOffer, emit: (event) => events.push(event),
+    verification: () => ({}), pollOffer, emit: (event) => events.push(event),
     chooseTarget: async () => ({ ...await choose(context), held: [], verdict: null }),
   });
   vm.runInContext(section("function notesFor(", "async function cmdPoll(opts)"), context);

@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { applyRules, findHosts, hostsIn, insideRoot, scanForbidden } from "../lib/strip-engine.mjs";
 import { isReservedHost } from "../lib/build.mjs";
 import loopback from "../lib/files/loopback.cjs";
-import { makeRules } from "../lib/rules.mjs";
+import { forbiddenInBuild, makeRules } from "../lib/rules.mjs";
 
 const scratch = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3b-build-strip-")));
 const quiet = (fn) => {
@@ -155,4 +155,23 @@ test("the forbidden scan reads unpacked node_modules, binaries, any case, UTF-16
     "Resources/big.bin: ingest.t3.codes",
     "Resources/sidecar: us.i.posthog.com (UTF-16)",
   ]);
+});
+
+test("the fast scan preserves overlapping literals, binary offsets and every production label", (t) => {
+  const dir = scratch();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const needles = [...forbiddenInBuild, "a[b]+(c)?|.*", "b]+(c)", "a.b", "absent"];
+  const big = Buffer.alloc((8 << 20) + 100, 0xff);
+  big.write("A[B]+(C)?|.*", (8 << 20) - 7, "utf16le");
+  fs.writeFileSync(path.join(dir, "cross"), big);
+  fs.writeFileSync(path.join(dir, "similar"), "axb");
+  for (const encoding of ["latin1", "utf16le"]) {
+    const bytes = Buffer.from(needles.slice(0, -1).join(" ").toUpperCase(), encoding);
+    fs.writeFileSync(path.join(dir, encoding), Buffer.concat([Buffer.from([255]), bytes, bytes]));
+  }
+  const expected = ["cross: a[b]+(c)?|.* (UTF-16)", "cross: b]+(c) (UTF-16)"];
+  for (const needle of needles.slice(0, -1)) {
+    expected.push("latin1: " + needle, "utf16le: " + needle + " (UTF-16)");
+  }
+  assert.deepEqual(scanForbidden([dir], needles).map((hit) => hit.slice(dir.length + 1)).sort(), expected.sort());
 });

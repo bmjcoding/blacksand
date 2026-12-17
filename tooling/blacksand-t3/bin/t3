@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // blacksand: build upstream T3 Code with every phone-home stripped.
 //
-//   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--skip-age-gate] [--no-install] [--stage-only] [--force] [--allow-downgrade]
+//   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--skip-age-gate] [--no-install [--if-stranded --expect-sha <sha>]] [--stage-only] [--force] [--allow-downgrade]
 //                                      owner: verify age/integrity, build, scan, tripwire, install, and update pin.json (or floating floor)
 //   blacksand t3 update [--ref <tag|branch|sha>] [--channel nightly|preview|stable] [--allow-downgrade] [--force] [--stage-only] [--unpinned]
 //                                      build and install the approved release (pinned or floating policy)
-//   blacksand t3 check  [--ref ...] [--build] [--json] | check --floor [--channel ...] [--json]
+//   blacksand t3 check  [--ref ...] [--typecheck | --build] [--no-cache] [--json] | check --floor [--channel ...] [--json]
 //                                      apply strip rules + host allowlist (--build: build to isolated out-check, scan, packaged tripwire;
 //                                      --floor: at every signed floor in pin.json, exit 3 if one fails)
 //   blacksand t3 drift [show [id] [--level L0|L1] | rule <id> <rule_id> | file <id> <path> [--source] [--offset N] [--length M]] [--json]
@@ -35,6 +35,7 @@ import { parseArgs } from "node:util";
 import { installConfig, installConfigError } from "../lib/load-install-config.mjs";
 import { UNISOLATED_ENV, buildAsYouProblem, saveInstallConfig } from "../lib/install-config.mjs";
 import { writeFileAtomic, writeJsonAtomic } from "../lib/atomic-file.mjs";
+import { compileSession } from "../lib/compile-cache.mjs";
 import { HANDED_ENV, HANDED_FD, adoptLock, runHoldingLock, tryLock as takeFileLock } from "../lib/lock.mjs";
 import { holdCheckout } from "../lib/checkout-lock.mjs";
 import { installBuild, recoverActivation, rollBackBuild } from "../lib/platform/app.mjs";
@@ -49,6 +50,7 @@ import {
   readDriftCapsule,
   readNeedsState,
   saveDriftCapsule,
+  sanitizeGuest,
   uiEvaluationProjection,
   writeNeedsState,
 } from "../lib/capsule.mjs";
@@ -56,6 +58,7 @@ import { MIN_AGE_DAYS, ageText, clockProblem, dependencyAgeGate, heldDependencie
 import {
   checkLedgerCandidate,
   computePolicyDigest,
+  computeCompilerDigest,
   hashArtifact,
   hashLockfile,
   readActivationReceipt,
@@ -71,18 +74,19 @@ import { emitOsc7501 } from "../lib/osc7501.mjs";
 import { channelEntry, compareRefs, emptyPin, isReleaseTag, pinReleaseOf, readPin, unreleasedPin, upgradeProblem, upgradedEntry, upstreamTagCommit, writePin } from "../lib/pin.mjs";
 import { PROVIDER_MIN_AGE_HOURS, PROVIDER_VERSIONS_FILE, refreshProviderVersions, writeProviderVersions } from "../lib/providers.mjs";
 import { builderHomeProblem, builderReachable, runAsBuilder } from "../lib/builder.mjs";
-import { channelPolicy, checkFloors, floorLine, unpinnedProblem } from "../lib/channels.mjs";
+import { channelPolicy, checkFloors, floorLine, needsFloorRaise, unpinnedProblem } from "../lib/channels.mjs";
 import { emptyDrift, renderDriftReport, upstreamSource } from "../lib/drift.mjs";
 import { emit, enableEvents, progress, relayProgress } from "../lib/events.mjs";
 import { buildStateLine, expectedBuild, trustLine, isExpectedBuild, pollOffer, staleRulesProblem, unexpectedBuildMessage } from "../lib/expect.mjs";
 import { featureByName, features } from "../lib/features.mjs";
-import { networkCheck, packagedEgress } from "../lib/looks.mjs";
+import { buildGates, networkFailure, typecheckGates, verification } from "../lib/verification.mjs";
+import { networkCheck } from "../lib/looks.mjs";
 import { makeRules } from "../lib/rules.mjs";
 import { selfUpdate, verifyBuildCheckout, verifyHead } from "../lib/selfupdate.mjs";
 import { RECORD, verifiedHere } from "../../../src/trust/check.ts";
 import { localGit } from "../../../src/trust/git.ts";
 import { smokeTest } from "../lib/smoke.mjs";
-import { SOAK_HOURS, cliChannel, commitDetails, commitTime, fetchUpstreamHere, hasMirror, mirrorTags, previousTag, releaseNotes, resolveRef, revParse, soakedTags, upstreamWebUrl, versionOf } from "../lib/upstream.mjs";
+import { SOAK_HOURS, cliChannel, commitDetails, commitTime, fetchUpstreamHere, hasMirror, mirrorTags, previousTag, releaseNotes, revParse, soakedTags, upstreamWebUrl, versionOf } from "../lib/upstream.mjs";
 import {
   BUILDER_MARKER,
   BUILDER_USER,
@@ -201,7 +205,8 @@ async function readUpstreamLockfile(sha, { verifiedHead = null } = {}) {
   return text;
 }
 
-async function buildUpstream(sha, version, current, { checkOnly = false, verifiedHead = null } = {}) {
+async function buildUpstream(sha, version, current, { checkOnly = false, verifiedHead = null, typecheckOnly = false, compileRequest = null } = {}) {
+  if (typecheckOnly && !checkOnly) throw new Error("typecheck-only runs cannot produce an installable artifact");
   const baselines = { baseline: current.sha ?? null, features: current.baselines ?? {} };
   const expectedOut = checkOnly ? OUT_CHECK : OUT;
   let drift = null;
@@ -215,6 +220,7 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
         baseline: baselines.baseline,
         baselines: baselines.features,
         outDir: expectedOut,
+        typecheckOnly,
         onDrift: (found) => (drift = found),
       });
       return { ...result, drift };
@@ -229,6 +235,8 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
       "--baselines",
       JSON.stringify(baselines),
       ...(checkOnly ? ["--check-only"] : []),
+      ...(checkOnly && compileRequest ? ["--compile-request", JSON.stringify(compileRequest)] : []),
+      ...(typecheckOnly ? ["--typecheck"] : []),
     ];
     await runAsBuilder(args, {
       verifiedHead,
@@ -236,9 +244,14 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
         if (event.type === "progress") relayProgress(event);
         else if (event.type === "drift") drift = event.drift;
         else if (event.type === "build-failure") failureMeta = event;
-        else if (event.type === "artifact") result = { artifact: event.artifact, skipped: event.skipped ?? [] };
+        else if (typecheckOnly && event.type === "typechecked" && event.sha === sha) result = { typechecked: true, skipped: event.skipped ?? [] };
+        else if (event.type === "artifact") result = { artifact: event.artifact, skipped: event.skipped ?? [], compilation: event.compilation };
       },
     });
+    if (typecheckOnly) {
+      if (!result?.typechecked) throw new Error("the build account did not confirm the typecheck");
+      return { ...result, drift };
+    }
     if (!result?.artifact) throw new Error("the build account finished without an app");
     assertArtifactInDir(result.artifact, expectedOut);
     return { ...result, drift };
@@ -253,6 +266,8 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
       if (!error.ruleIds && Array.isArray(failureMeta.ruleIds)) error.ruleIds = failureMeta.ruleIds;
       if (!error.errors && Array.isArray(failureMeta.errors)) error.errors = failureMeta.errors;
       if (!error.hosts && Array.isArray(failureMeta.hosts)) error.hosts = failureMeta.hosts;
+      if (failureMeta.gates) error.gates = verification(failureMeta.gates);
+      if (Array.isArray(failureMeta.diagnostics)) error.diagnostics = failureMeta.diagnostics;
     }
     throw error;
   }
@@ -314,14 +329,21 @@ function saveDriftReport(drift, { check = false } = {}) {
   fs.writeFileSync(file, html);
   fs.copyFileSync(file, path.join(DRIFT_DIR, "latest.html"));
   if (!check) fs.writeFileSync(path.join(DRIFT_DIR, `${stem}.json`), JSON.stringify(drift, null, 2));
-  const versionOfEntry = (name) => name.replace(/(\.check|\.review)?\.(html|json)$/, "");
-  const versions = [...new Set(fs.readdirSync(DRIFT_DIR).filter((name) => name !== "latest.html").map(versionOfEntry))];
-  const newest = (version) =>
-    Math.max(...fs.readdirSync(DRIFT_DIR).filter((name) => versionOfEntry(name) === version).map((name) => fs.statSync(path.join(DRIFT_DIR, name)).mtimeMs));
-  for (const stale of versions.sort((a, b) => newest(b) - newest(a)).slice(20)) {
-    for (const name of fs.readdirSync(DRIFT_DIR).filter((entry) => versionOfEntry(entry) === stale)) {
-      fs.rmSync(path.join(DRIFT_DIR, name), { recursive: true, force: true });
-    }
+  // Keep the last 20 versions, counting checks and reviews with their build.
+  const versions = new Map();
+  for (const entry of fs.readdirSync(DRIFT_DIR, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const version = /^(.+?)(?:\.check|\.review)?\.(?:html|json)$/.exec(entry.name)?.[1];
+    // Shared state can also contain latest.json and independently retained drift capsules.
+    if (!version || version === "latest" || version.startsWith("dr_")) continue;
+    const report = path.join(DRIFT_DIR, entry.name);
+    const group = versions.get(version) ?? { newest: 0, files: [] };
+    group.newest = Math.max(group.newest, fs.statSync(report).mtimeMs);
+    group.files.push(report);
+    versions.set(version, group);
+  }
+  for (const group of [...versions.values()].sort((a, b) => b.newest - a.newest).slice(20)) {
+    for (const report of group.files) fs.rmSync(report, { force: true });
   }
   log(`what upstream changed: ${file} (blacksand t3 drift)`);
 }
@@ -403,6 +425,8 @@ function recordCapsuleAndNeeds({
   drift = null,
   typeErrors = [],
   unfamiliarHosts = [],
+  diagnostics = [],
+  gates = null,
   summary = "",
   existingDriftId = null,
   markNotified = true,
@@ -429,6 +453,8 @@ function recordCapsuleAndNeeds({
       drift,
       typeErrors,
       unfamiliarHosts,
+      diagnostics,
+      gates,
       summary,
     });
     saveDriftCapsule(capsule, { preserveExistingEvidence: true });
@@ -527,11 +553,12 @@ function recordVerdict(sha, digest, verdict) {
   writeJsonAtomic(VERDICTS, Object.fromEntries([...kept, [key, { ...verdict, checkedAt: new Date().toISOString() }]]));
 }
 
-async function verdictFor(ref, sha, current, mayCheck, { channel = "nightly", policyHead = null, verifiedHead = null } = {}) {
-  const digest = blacksandDigest();
+async function verdictFor(ref, sha, current, { digest, mayCheck, force, channel, verifiedHead }) {
   const key = `${sha}:${digest.slice(0, 16)}`;
-  const verdicts = readJson(VERDICTS, {});
-  if (verdicts[key]) return verdicts[key];
+  if (!force || !mayCheck) {
+    const cached = readJson(VERDICTS, {})[key];
+    if (cached) return cached;
+  }
   if (!mayCheck) return null;
   const result = await runCheck(ref, current, { verifiedHead });
   if (!result.ok && result.drift) saveDriftReport(result.drift, { check: true });
@@ -550,11 +577,12 @@ async function verdictFor(ref, sha, current, mayCheck, { channel = "nightly", po
         toSha: sha,
         toVersion: versionOf(ref, sha),
         blacksandDigest: digest,
-        policyHead,
+        policyHead: verifiedHead,
         knownRuleIds: localRuleIds(),
         brokenRuleIds: result.ruleIds ?? [],
         drift: result.drift ?? null,
         unfamiliarHosts: result.unfamiliarHosts ?? [],
+        gates: result.gates,
         summary: result.message ?? "",
       });
       saveDriftCapsule(capsule);
@@ -569,23 +597,9 @@ async function verdictFor(ref, sha, current, mayCheck, { channel = "nightly", po
     ruleIds: result.ruleIds ?? [],
     driftId,
     skipped: result.skipped ?? [],
-    checkedAt: new Date().toISOString(),
   };
   recordVerdict(sha, digest, verdict);
   return verdict;
-}
-
-/** Normalized signed policy entry for `channel` (v1 or v2), or null. */
-const policyFor = (channel) => channelEntry(readPin(), cliChannel(channel));
-/** Backward-compatible helper: exact pinned release entry for `channel`, or null. */
-const pinnedFor = (channel) => {
-  const entry = policyFor(channel);
-  return entry?.mode === "pinned" ? entry : null;
-};
-
-function requirePinned(opts, channel) {
-  const problem = unpinnedProblem(readPin(), cliChannel(channel), { unpinned: opts.unpinned, soakHours: SOAK_HOURS });
-  if (problem) throw new Error(problem);
 }
 
 /** Reads the SHA-keyed verified baseline lockfile for `dependencyAgeGate` (last activated SHA, else current/floor commit). */
@@ -660,10 +674,10 @@ function readSelection() {
   return readJson(SELECTION, null);
 }
 
-async function chooseTarget(opts, current, { mayCheck, preferredRef = null, policyHead = null, verifiedHead = null, persistSelection = true }) {
-  const channel = cliChannel(opts.channel ?? appChannel());
-  const entry = policyFor(channel);
-  const newest = target(opts, current);
+async function chooseTarget(opts, current, {
+  channel, pin, digest, pDigest, mayCheck, preferredRef = null, verifiedHead = null, persistSelection = true,
+}) {
+  let { entry, newest, tags } = target(opts, current, channel, pin);
 
   // Explicit --ref, exact pinned release, or held policy (floor-only): no floating scan.
   if (opts.ref || entry?.mode === "pinned") {
@@ -679,26 +693,9 @@ async function chooseTarget(opts, current, { mayCheck, preferredRef = null, poli
       driftId: null,
       message: `channel ${channel} is held by signed policy: ${entry.reason}`,
     };
-    if (!current.sha && entry.floor) {
-      return { ref: entry.floor.ref, sha: revParse(entry.floor.sha), verdict: null, held: [heldEntry], lockText: null, isFloorFallback: true };
-    }
-    return { ref: current.ref ?? newest.ref, sha: current.sha ?? newest.sha, verdict: null, held: [heldEntry], lockText: null, isFloorFallback: false };
+    return { ...newest, verdict: null, held: [heldEntry], lockText: null, isFloorFallback: !current.sha && Boolean(entry.floor) };
   }
 
-  const soakHours =
-    opts["soak-hours"] !== undefined
-      ? Number(opts["soak-hours"])
-      : entry?.mode === "floating" && entry.soakHours !== undefined
-        ? entry.soakHours
-        : SOAK_HOURS;
-  let tags = soakedTags(channel, { soakHours });
-  if (entry?.mode === "floating" && entry.floor) {
-    tags = tags.filter((tag) => compareRefs(tag, entry.floor.ref) >= 0);
-    if (!tags.length) tags = [entry.floor.ref];
-  }
-
-  const digest = blacksandDigest();
-  const pDigest = policyDigest();
   const ledger = readLedger(LEDGER);
 
   // Offline poll on a floating channel: reuse the last online verified selection
@@ -780,6 +777,10 @@ async function chooseTarget(opts, current, { mayCheck, preferredRef = null, poli
     let sha = null;
     try {
       sha = revParse(ref);
+      // On first install the ledger is empty, but the signed floor already binds its tag.
+      if (entry?.mode === "floating" && ref === entry.floor?.ref && sha !== entry.floor.sha) {
+        throw makeRoutedError(`upstream tag ${ref} moved from its signed floor commit`, "maintainer", "tag_rewrite");
+      }
       // Check monotonic ledger (including currentRef when unseeded) before evaluating any candidate.
       const ledgerCheck = checkLedgerCandidate(ledger, {
         channel,
@@ -806,17 +807,10 @@ async function chooseTarget(opts, current, { mayCheck, preferredRef = null, poli
       if (i > 0 && current.sha && (sha === current.sha || commitTime(sha) <= commitTime(current.sha))) break;
       if (sha === current.sha) return finish({ ref, sha, verdict: null, held, lockText: baseline?.text ?? null, isFloorFallback: false });
 
-      const verdict = await verdictFor(ref, sha, current, mayCheck, { channel, policyHead, verifiedHead });
+      const verdict = await verdictFor(ref, sha, current, { digest, mayCheck, force: opts.force, channel, verifiedHead });
       if (verdict && !verdict.ok) {
-        held.push({
-          ref,
-          sha,
-          needs: verdict.needs ?? "fix",
-          reasonClass: verdict.reasonClass ?? "strict_rule_drift",
-          ruleIds: verdict.ruleIds ?? [],
-          driftId: verdict.driftId ?? null,
-          message: verdict.message ?? "the strict rules don't apply",
-        });
+        const { needs, reasonClass, ruleIds, driftId } = verdict;
+        held.push({ ref, sha, needs, reasonClass, ruleIds, driftId, message: verdict.message ?? "the strict rules don't apply" });
         log(`passing over ${ref}: ${held.at(-1).message.split("\n")[0]}`);
         continue;
       }
@@ -892,32 +886,32 @@ function appChannel() {
   return !installed || installed === "nightly" ? "nightly" : "stable";
 }
 
-const soakOf = (opts, entry = null) =>
-  opts["soak-hours"] !== undefined
-    ? { soakHours: Number(opts["soak-hours"]) }
-    : entry?.mode === "floating" && entry.soakHours !== undefined
-      ? { soakHours: entry.soakHours }
-      : {};
-
-function target(opts, current) {
-  if (opts.ref) return { ref: opts.ref, sha: revParse(opts.ref) };
-  const channel = cliChannel(opts.channel ?? appChannel());
-  const entry = policyFor(channel);
-  if (entry?.mode === "pinned") return { ref: entry.ref, sha: revParse(entry.sha) };
-  requirePinned(opts, channel);
+/** Resolve the first choice and its fallbacks from one policy and one ordered tag list. */
+function target(opts, current, channel, pin = readPin()) {
+  if (opts.ref) return { newest: { ref: opts.ref, sha: revParse(opts.ref) } };
+  const entry = channelEntry(pin, channel);
+  if (entry?.mode === "pinned") return { entry, newest: { ref: entry.ref, sha: revParse(entry.sha) } };
+  const problem = unpinnedProblem(pin, channel, { unpinned: opts.unpinned, soakHours: SOAK_HOURS });
+  if (problem) throw new Error(problem);
   if (entry?.mode === "held" && entry.floor) {
-    return current.sha ? { ref: current.ref, sha: current.sha } : { ref: entry.floor.ref, sha: revParse(entry.floor.sha) };
+    const newest = current.sha ? { ref: current.ref, sha: current.sha } : { ref: entry.floor.ref, sha: revParse(entry.floor.sha) };
+    return { entry, newest };
   }
-  const ref = resolveRef(channel, soakOf(opts, entry));
+  const soakHours = opts["soak-hours"] !== undefined ? Number(opts["soak-hours"]) : entry?.soakHours;
+  const soaked = soakedTags(channel, { soakHours });
+  const ref = soaked[0];
   const sha = revParse(ref);
+  const floor = entry?.mode === "floating" ? entry.floor : null;
+  const tags = floor ? soaked.filter((tag) => compareRefs(tag, floor.ref) >= 0) : soaked;
+  if (!tags.length) tags.push(floor.ref);
   const switching = channel !== channelOfRef(current.ref);
+  let newest = { ref, sha };
   if (current.sha && sha !== current.sha && !(opts["allow-downgrade"] && switching) && commitTime(sha) < commitTime(current.sha)) {
-    return { ref: current.ref, sha: current.sha };
+    newest = { ref: current.ref, sha: current.sha };
+  } else if (floor && compareRefs(ref, floor.ref) <= 0) {
+    newest = { ref: floor.ref, sha: revParse(floor.sha) };
   }
-  if (entry?.mode === "floating" && entry.floor && compareRefs(ref, entry.floor.ref) < 0) {
-    return { ref: entry.floor.ref, sha: revParse(entry.floor.sha) };
-  }
-  return { ref, sha };
+  return { entry, newest, tags };
 }
 
 /** Downloads the pricing table post-activation (best-effort, capped 10 s timeout). */
@@ -1184,25 +1178,29 @@ async function cmdUpdate(opts) {
   }
 }
 
-/** Copies a staged bundle into an owner-only disposable directory for the packaged network tripwire (Opus M3). */
-function cloneForTripwire(staged) {
+/** The packaged server runs on a disposable copy. Clean up even a partial copy. */
+async function inspectStaged(staged) {
   const tmpDir = fs.mkdtempSync(path.join(STATE, "tripwire-"));
-  fs.chmodSync(tmpDir, 0o700);
-  const copy = path.join(tmpDir, path.basename(staged));
-  if (process.platform === "darwin") {
-    const cow = spawnSync("/bin/cp", ["-cRp", staged, copy], { stdio: "ignore" });
-    if (cow.status === 0) return { tmpDir, copy };
-    fs.rmSync(copy, { recursive: true, force: true });
+  try {
+    fs.chmodSync(tmpDir, 0o700);
+    const copy = path.join(tmpDir, path.basename(staged));
+    const cloned = process.platform === "darwin" && spawnSync("/bin/cp", ["-cRp", staged, copy], { stdio: "ignore" }).status === 0;
+    if (!cloned) {
+      fs.rmSync(copy, { recursive: true, force: true });
+      fs.cpSync(staged, copy, { recursive: true, verbatimSymlinks: true });
+    }
+    return await networkCheck(platform.serverOf(copy));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-  fs.cpSync(staged, copy, { recursive: true, verbatimSymlinks: true });
-  return { tmpDir, copy };
 }
 
 async function buildStageVerifyAndActivate(build, current, opts, { lockText = null, verifiedHead = null } = {}) {
-  const stageOnly = () => opts["stage-only"] || platform.isRunning();
   let staged = null;
+  let gates;
   try {
     const { artifact, skipped, drift } = await buildUpstream(build.sha, build.version, current, { verifiedHead });
+    gates = buildGates();
     build.skipped = skipped;
     build.baselines = nextBaselines(current, build.sha, skipped);
     const leftOut = skipped.length ? ` Left out: ${labelsOf(skipped).join(", ")} (blacksand t3 drift shows why).` : "";
@@ -1210,18 +1208,10 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
     // Run the tripwire against a disposable copy and re-verify the staged digest before signing (Opus M3).
     staged = platform.stage(artifact);
     const preTripwireDigest = hashArtifact(staged);
-    progress("scanning for forbidden endpoints");
-    scanArtifact(platform, staged);
-    saveDriftReport(drift ?? emptyDrift({ version: build.version, sha: build.sha, repo: upstreamWebUrl() }));
-    progress("checking the app for network calls");
-    const tripwire = cloneForTripwire(staged);
-    let egress;
-    try {
-      egress = packagedEgress(await networkCheck(platform.serverOf(tripwire.copy)));
-    } finally {
-      fs.rmSync(tripwire.tmpDir, { recursive: true, force: true });
-    }
-    if (egress) throw makeRoutedError(egress, "maintainer", "tripwire_egress");
+    await verifyArtifact(staged, gates, {
+      staged: true,
+      drift: drift ?? emptyDrift({ version: build.version, sha: build.sha, repo: upstreamWebUrl() }),
+    });
     if (hashArtifact(staged) !== preTripwireDigest) {
       throw makeRoutedError("staged artifact changed during verification; refusing to sign", "maintainer", "integrity_mismatch");
     }
@@ -1231,8 +1221,9 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
     }
     build.artifactDigest = hashArtifact(staged);
     build.lockDigest = hashLockfile(lockText);
-    progress(stageOnly() ? "staging" : "installing");
-    if (stageOnly()) {
+    const stageOnly = opts["stage-only"] || platform.isRunning();
+    progress(stageOnly ? "staging" : "installing");
+    if (stageOnly) {
       keepPending(staged, build, { lockText });
       if (!opts.json) {
         platform.notify("T3 Code (blacksand) update ready", `${build.version} is built. Restart T3 Code (blacksand) from the update button in its sidebar.${leftOut}`);
@@ -1257,7 +1248,10 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
     // Post-activation best-effort pricing & 4h-gated provider advisory refreshes.
     await seedPricing();
     await refreshProviders({ force: Boolean(opts.force) });
-    return { skipped, staged: stageOnly() };
+    return { skipped, staged: stageOnly };
+  } catch (error) {
+    error.gates ??= gates;
+    throw error;
   } finally {
     if (staged) fs.rmSync(staged, { recursive: true, force: true });
   }
@@ -1306,9 +1300,9 @@ async function update(opts) {
     await fetchUpstream({ verifiedHead: auth.head });
     progress("verifying the pin");
     chosen = await chooseTarget(opts, current, {
+      channel, pin: auth.pin, digest, pDigest,
       mayCheck: true,
       preferredRef: opts._preferredRef ?? null,
-      policyHead: auth.head,
       verifiedHead: auth.head,
     });
   } catch (error) {
@@ -1396,7 +1390,6 @@ async function update(opts) {
 
   const pending = readPending();
   const isBuild = (record) => record?.sha === sha && record.blacksand === build.blacksand;
-  const stageOnly = () => opts["stage-only"] || platform.isRunning();
   if (isBuild(current) && !opts.force) {
     log(`already on ${ref} (${sha.slice(0, 10)}); nothing to do`);
     if (!newestHeld) {
@@ -1420,7 +1413,7 @@ async function update(opts) {
       ? verifyActivationReceipt(receipt, { pending, stagedPath: platform.pendingPath, blacksand: digest, policyDigest: pDigest })
       : { ok: false, message: "staged build is missing its activation receipt" };
     if (checked.ok) {
-      if (stageOnly()) {
+      if (opts["stage-only"] || platform.isRunning()) {
         log(`${ref} is already built and waiting for T3 Code (blacksand) to restart`);
         announceStaged(pending);
         publishHostStatus({ needs: newestHeld ? newestHeld.needs : "staged", driftId: newestHeldDriftId, targetVersion: build.version, policyHead: auth.head });
@@ -1473,19 +1466,15 @@ async function update(opts) {
         drift: error.drift ?? null,
         typeErrors: error.errors ?? [],
         unfamiliarHosts: error.hosts ?? [],
+        gates: error.gates,
+        diagnostics: error.diagnostics ?? [],
         summary: error.message,
       });
       driftId = recorded.driftId;
-      // Cache build-time deterministic failures so fallback passes over this release on the next run!
-      recordVerdict(sha, digest, {
-        ok: false,
-        message: headline,
-        needs,
-        reasonClass,
-        ruleIds: error.ruleIds ?? [],
-        driftId,
-        skipped: [],
-      });
+      // Local packaging failures belong in last-failure.json, not the release verdict cache.
+      if (reasonClass !== "packaging_failure") {
+        recordVerdict(sha, digest, { ok: false, message: headline, needs, reasonClass, ruleIds: error.ruleIds ?? [], driftId, skipped: [] });
+      }
       if (canFloorFallback) {
         log(`newest ${channel} release failed during build (${reasonClass}); falling back to signed floor ${auth.entry.floor.ref} for initial install`);
         try {
@@ -1541,11 +1530,17 @@ async function update(opts) {
 async function cmdUpgrade(opts) {
   const started = performance.now();
   const channel = cliChannel(opts.channel ?? "nightly");
+  const repair = opts["if-stranded"];
+  if (repair && (!opts["no-install"] || !opts.ref || !opts.channel || !/^[0-9a-f]{40}$/.test(opts["expect-sha"]) ||
+      opts["skip-age-gate"] || opts["allow-downgrade"] || opts["stage-only"])) {
+    throw new Error("--if-stranded requires --no-install, --channel, --ref and --expect-sha without overrides");
+  }
   if (!opts["no-install"]) platform.checkSigningReady?.();
   const release = await acquireLock();
   try {
     progress("fetching upstream");
     await fetchUpstream();
+    const initialPolicy = repair ? policyDigest() : null;
     const pin = readPin() ?? emptyPin(2);
     const prevEntry = channelEntry(pin, channel);
     const prev = pinReleaseOf(prevEntry);
@@ -1561,6 +1556,7 @@ async function cmdUpgrade(opts) {
     const problem = upgradeProblem(channel, prevEntry, ref, { named: opts.channel !== undefined, allowDowngrade: Boolean(opts["allow-downgrade"]) });
     if (problem) throw new Error(problem);
     const sha = revParse(ref);
+    if (repair && sha !== opts["expect-sha"]) throw makeRoutedError("release differs from the capsule SHA", "maintainer", "tag_rewrite");
     const upstreamSha = upstreamTagCommit(ref);
     if (upstreamSha !== sha) {
       throw new Error(`mirror tag ${ref} (${sha.slice(0, 10)}) does not match upstream (${upstreamSha?.slice(0, 10) ?? "missing"})`);
@@ -1598,14 +1594,36 @@ async function cmdUpgrade(opts) {
     };
     let skipped = [];
     if (opts["no-install"]) {
-      const built = await buildUpstream(sha, build.version, current, { checkOnly: true });
+      // One lock, one candidate, one checked artifact. Never trust a previous process's output.
+      let raise = true;
+      if (repair) {
+        const { reports } = await checkFloors(pin, { check: (floor) => runCheck(floor, current) });
+        for (const report of reports) log(floorLine(report));
+        raise = needsFloorRaise(reports, channel, sha);
+      }
+      const gates = verification();
+      let built;
+      try {
+        built = await checkedBuild(sha, build.version, current, gates, repair);
+        if (repair && upstreamTagCommit(ref) !== sha) {
+          throw makeRoutedError("upstream tag moved during verification", "maintainer", "tag_rewrite");
+        }
+        if (repair && (hashArtifact(artifactDir(built.artifact)) !== built.digest || initialPolicy !== policyDigest())) {
+          throw makeRoutedError("verification inputs or artifact changed during the check", "maintainer", "integrity_mismatch");
+        }
+      } catch (error) {
+        reportCheckFailure({ error, ref, sha, current, channel, gates, build: true });
+        process.exitCode = 1;
+        return;
+      }
       skipped = built.skipped;
-      progress("scanning for forbidden endpoints");
-      scanArtifact(platform, built.artifact);
-      progress("checking the app for network calls");
-      const egress = packagedEgress(await networkCheck(platform.serverOf(artifactDir(built.artifact))));
-      if (egress) throw new Error(egress);
+      emit({ type: "check", ref, sha, ok: true, built: true, gates, skipped });
       progress("done");
+      if (!raise) {
+        emit({ type: "floor", channel, ref, sha, raised: false });
+        log("verified " + ref + " with all floors passing, leaving pin.json unchanged");
+        return;
+      }
     } else {
       ({ skipped } = await buildStageVerifyAndActivate(build, current, opts, { lockText: newLock }));
     }
@@ -1618,6 +1636,7 @@ async function cmdUpgrade(opts) {
       nextPin = { version: 1, channels: { ...pin.channels, [channel]: releaseRecord } };
     }
     writePin(nextPin);
+    if (repair) emit({ type: "floor", channel, ref, sha, raised: true });
     const secs = ((performance.now() - started) / 1000).toFixed(1);
     log(`upgrade complete in ${secs} s: pin.json updated to ${ref} (${sha.slice(0, 10)})${skipped.length ? `; left out: ${skipped.join(", ")}` : ""}`);
     log("review `git diff tooling/blacksand-t3/pin.json`, then commit and land on main with your YubiKey.");
@@ -1660,7 +1679,7 @@ async function cmdPoll(opts) {
     const channel = cliChannel(opts.channel ?? appChannel());
     const configured = installConfig !== null;
     const chosen = hasMirror()
-      ? await chooseTarget(opts, current, { mayCheck: Boolean(release), persistSelection: configured })
+      ? await chooseTarget(opts, current, { channel, digest, pDigest, mayCheck: Boolean(release), persistSelection: configured })
       : null;
     const offer = pollOffer({ current, pending, target: chosen, rules: digest });
     let available = null;
@@ -1810,7 +1829,7 @@ async function cmdCheckFloors(opts, current) {
   for (const report of reports) {
     const { channel, entry, result, error } = report;
     if (opts.json) {
-      emit({ type: "check", floor: true, channel, mode: entry.mode, ref: entry.floor.ref, sha: entry.floor.sha, ok: Boolean(result?.ok), needs: result?.needs ?? null, reasonClass: result?.reasonClass ?? null, ruleIds: result?.ruleIds ?? [], error: error ? String(error.message).split("\n")[0] : null });
+      emit({ type: "check", floor: true, channel, gates: result?.ok ? verification({ strip: "passed", sourceHosts: "passed" }) : verification(result?.gates), mode: entry.mode, ref: entry.floor.ref, sha: entry.floor.sha, ok: Boolean(result?.ok), needs: result?.needs ?? null, reasonClass: result?.reasonClass ?? null, ruleIds: result?.ruleIds ?? [], error: error ? String(error.message).split("\n")[0] : null });
     } else {
       console.log(floorLine(report));
     }
@@ -1818,55 +1837,131 @@ async function cmdCheckFloors(opts, current) {
   process.exitCode = exitCode;
 }
 
-async function cmdCheck(opts) {
-  if (opts.floor && (opts.ref || opts.build)) throw new Error("check --floor takes only --channel and --json");
-  const release = await acquireLock();
+/** Checks, upgrades and updates share the same owner-side gates before signing or publishing. */
+async function verifyArtifact(artifact, gates, { staged = false, drift } = {}) {
+  progress("scanning for forbidden endpoints");
+  gates.endpoints = "failed";
+  scanArtifact(platform, artifact);
+  gates.endpoints = "passed";
+  if (staged) saveDriftReport(drift);
+  progress("checking the app for network calls");
+  gates.network = "failed";
+  let check;
   try {
-    await fetchUpstream();
-    const current = readJson(CURRENT, {});
+    check = staged ? await inspectStaged(artifact) : await networkCheck(platform.serverOf(artifactDir(artifact)));
+  } catch {
+    throw networkFailure({ failure: "observation failed" });
+  }
+  gates.screens = check?.screens ?? "not_run";
+  const failure = networkFailure(check);
+  if (failure) throw failure;
+  gates.network = "passed";
+}
+
+async function checkedBuild(sha, version, current, gates, bindArtifact = false, compileRequest = null) {
+  const built = await buildUpstream(sha, version, current, { checkOnly: true, compileRequest });
+  Object.assign(gates, buildGates());
+  const digest = bindArtifact ? hashArtifact(artifactDir(built.artifact)) : undefined;
+  await verifyArtifact(built.artifact, gates);
+  return { ...built, digest };
+}
+
+// A local check writes evidence, never the updater's needs, notification or verdict state.
+function reportCheckFailure({ error, ref, sha, current, channel, gates, build }) {
+  const { needs, reasonClass } = classifyError(error);
+  const message = sanitizeGuest(error.message, 1024).text;
+  const ruleIds = error.ruleIds ?? [];
+  const observed = verification(error.gates ?? gates);
+  let driftId = null;
+  if (/^[0-9a-f]{40}$/.test(sha) && ["fix", "maintainer"].includes(needs)) {
+    try {
+      const capsule = buildDriftCapsule({
+        needs, reasonClass, channel: cliChannel(channel), toRef: ref, toSha: sha, toVersion: ref?.startsWith("v") ? ref.slice(1) : null,
+        fromRef: current.ref, fromSha: current.sha, policyHead: repoHeadCommit(),
+        blacksandDigest: blacksandDigest(), knownRuleIds: localRuleIds(), brokenRuleIds: ruleIds,
+        drift: error.drift, typeErrors: error.errors, unfamiliarHosts: error.unfamiliarHosts ?? error.hosts,
+        gates: observed, diagnostics: error.diagnostics, summary: message,
+      });
+      saveDriftCapsule(capsule);
+      driftId = capsule.host.driftId;
+    } catch (cause) {
+      log("Could not save drift evidence: " + sanitizeGuest(cause.message, 240).text);
+    }
+  }
+  log(message + (driftId ? "\nDrift evidence: " + driftId : ""));
+  emit({ type: "check", ok: false, ref, sha, build, needs, reasonClass, ruleIds, gates: observed, driftId, message, skipped: error.skipped ?? [] });
+}
+
+async function cmdCheck(opts) {
+  if (opts.build && opts.typecheck) throw new Error("choose --typecheck or --build");
+  if (opts.floor && (opts.ref || opts.build || opts.typecheck || opts["no-cache"])) throw new Error("check --floor takes only --channel and --json");
+  let release;
+  let ref = opts.ref ?? null;
+  let sha = null;
+  let current = {};
+  const gates = verification();
+  try {
+    release = await acquireLock();
+    // A full commit with an exact local release tag needs no network lookup.
+    // Moving refs, untagged commits, floors and independent checks still fetch.
+    let version;
+    if (USE_BUILDER && !opts["no-cache"] && /^[0-9a-f]{40}$/.test(ref)) {
+      requireBuilder();
+      try {
+        const tag = "v" + versionOf(ref, ref);
+        if (isReleaseTag(tag) && revParse("refs/tags/" + tag) === ref) version = tag.slice(1);
+      } catch { /* the mirror or commit may not exist yet */ }
+    }
+    if (!version) await fetchUpstream();
+    current = readJson(CURRENT, {});
     if (opts.floor) return await cmdCheckFloors(opts, current);
-    const ref = opts.ref ?? target(opts, current).sha;
+    ref ??= target(opts, current, cliChannel(opts.channel ?? appChannel())).newest.sha;
+    if (opts.typecheck || opts.build) {
+      sha = version ? ref : revParse(ref);
+      version ??= versionOf(ref, sha);
+    }
+    if (opts.typecheck) {
+      const { typechecked, skipped } = await buildUpstream(sha, version, current, { checkOnly: true, typecheckOnly: true });
+      if (!typechecked) throw new Error("missing typecheck result");
+      if (opts.json) emit({ type: "check", ok: true, ref, sha, skipped, typechecked, built: false, gates: typecheckGates() });
+      else console.log("typechecked " + ref + " (packaging and runtime checks not run)" + (skipped.length ? ", leaving out: " + labelsOf(skipped).join(", ") : ""));
+      return;
+    }
     if (opts.build) {
-      const sha = revParse(ref);
-      const { artifact, skipped } = await buildUpstream(sha, versionOf(ref, sha), current, { checkOnly: true });
-      scanArtifact(platform, artifact);
-      const egress = packagedEgress(await networkCheck(platform.serverOf(artifactDir(artifact))));
-      if (egress) throw makeRoutedError(egress, "maintainer", "tripwire_egress");
-      if (opts.json) emit({ type: "check", ok: true, ref, sha, skipped, built: true });
-      else console.log(`built ${ref}${skipped.length ? `, leaving out: ${labelsOf(skipped).join(", ")}` : ""}`);
-      emitOsc7501({ segment: "check", state: "ok", title: `check --build ok (${sha.slice(0, 7)})` });
+      const session = USE_BUILDER && !opts["no-cache"] ? compileSession({
+        file: path.join(SHARED_STATE, "compile-check.json"), sha, version, policy: policyDigest,
+        compilerPolicy: () => computeCompilerDigest({ componentRoot: ROOT }),
+      }) : null;
+      const { skipped, compilation } = await checkedBuild(sha, version, current, gates, false, session?.request);
+      const cache = session && !skipped.length ? session.finish(compilation, gates) : null;
+      if (opts.json) emit({ type: "check", ok: true, ref, sha, skipped, built: true, gates, cache });
+      else console.log("built " + ref + (skipped.length ? ", leaving out: " + labelsOf(skipped).join(", ") : ""));
+      emitOsc7501({ segment: "check", state: "ok", title: "check --build ok (" + sha.slice(0, 7) + ")" });
       return;
     }
     const result = await runCheck(ref, current);
+    sha = result.sha;
     if (result.drift) saveDriftReport(result.drift, { check: true });
-    if (opts.json) {
-      emit({
-        type: "check",
-        ok: result.ok,
-        ref,
-        sha: result.sha,
-        needs: result.needs ?? null,
-        reasonClass: result.reasonClass ?? null,
-        ruleIds: result.ruleIds ?? [],
-        skipped: result.skipped ?? [],
-        message: result.message ?? null,
-      });
-    } else if (result.ok && result.skipped.length) {
-      console.log(`would leave out: ${labelsOf(result.skipped).join(", ")}`);
+    if (!result.ok) {
+      reportCheckFailure({ error: result, ref, sha, current, channel: opts.channel ?? "nightly", gates, build: false });
+      process.exitCode = 1;
+    } else if (opts.json) {
+      emit({ type: "check", ok: true, ref, sha, needs: null, reasonClass: null, ruleIds: [], skipped: result.skipped,
+        gates: { ...gates, strip: "passed", sourceHosts: "passed" }, message: null });
+    } else if (result.skipped.length) {
+      console.log("would leave out: " + labelsOf(result.skipped).join(", "));
     }
     emitOsc7501({
       segment: "check",
       state: result.ok ? "ok" : result.needs === "fix" ? "needs_fix" : "held",
       needs: result.needs ?? null,
-      title: result.ok ? `check ok` : `check failed (${result.reasonClass ?? "drift"})`,
+      title: result.ok ? "check ok" : "check failed (" + (result.reasonClass ?? "drift") + ")",
     });
-    if (!result.ok) process.exitCode = 1;
   } catch (error) {
-    log(error.message);
-    emit({ type: "error", message: String(error.message).split("\n")[0] });
+    reportCheckFailure({ error, ref, sha, current, channel: opts.channel ?? "nightly", gates, build: Boolean(opts.build) });
     process.exitCode = 1;
   } finally {
-    await release();
+    await release?.();
   }
 }
 
@@ -2162,6 +2257,7 @@ const { positionals, values } = parseArgs({
     force: { type: "boolean", default: false },
     "stage-only": { type: "boolean", default: false },
     "no-install": { type: "boolean", default: false },
+    "if-stranded": { type: "boolean", default: false },
     "skip-age-gate": { type: "boolean", default: false },
     "expect-sha": { type: "string" },
     "expect-blacksand": { type: "string" },
@@ -2173,6 +2269,8 @@ const { positionals, values } = parseArgs({
     baseline: { type: "string" },
     baselines: { type: "string" },
     "check-only": { type: "boolean", default: false },
+    "compile-request": { type: "string" },
+    "no-cache": { type: "boolean", default: false },
     json: { type: "boolean", default: false },
     level: { type: "string" },
     offset: { type: "string" },
@@ -2185,6 +2283,7 @@ const { positionals, values } = parseArgs({
     vault: { type: "string" },
     installed: { type: "boolean", default: false },
     build: { type: "boolean", default: false },
+    typecheck: { type: "boolean", default: false },
     floor: { type: "boolean", default: false },
     source: { type: "boolean", default: false },
     unpinned: { type: "boolean", default: false },
@@ -2202,18 +2301,21 @@ const builderCommands = {
   "build-artifact": async (opts) => {
     const baselines = opts.baselines ? JSON.parse(opts.baselines) : {};
     try {
-      const { artifact, skipped } = await buildArtifact({
+      const { artifact, skipped, typechecked, compilation } = await buildArtifact({
         sha: opts.ref,
         version: opts["build-version"],
         platform,
         baseline: baselines.baseline ?? null,
         baselines: baselines.features ?? {},
         outDir: opts["check-only"] ? OUT_CHECK : OUT,
+        typecheckOnly: opts.typecheck,
+        compileRequest: opts["compile-request"] ? JSON.parse(opts["compile-request"]) : null,
         onDrift: (drift) => emit({ type: "drift", drift }),
       });
-      emit({ type: "artifact", artifact, skipped });
+      if (typechecked) emit({ type: "typechecked", sha: opts.ref, skipped });
+      else emit({ type: "artifact", artifact, skipped, compilation });
     } catch (error) {
-      if (error?.needs || error?.reasonClass) {
+      if (error?.needs || error?.reasonClass || error?.gates) {
         emit({
           type: "build-failure",
           needs: error.needs ?? null,
@@ -2221,6 +2323,8 @@ const builderCommands = {
           ruleIds: error.ruleIds ?? [],
           errors: error.errors ?? [],
           hosts: error.hosts ?? [],
+          gates: error.gates,
+          diagnostics: error.diagnostics,
         });
       }
       throw error;
@@ -2251,6 +2355,18 @@ const commands = IS_BUILDER
       "pin-check": cmdPinCheck,
     };
 
+if (values["compile-request"] !== undefined && !(IS_BUILDER && positionals[0] === "build-artifact" && values["check-only"] && !values.typecheck)) {
+  console.error("--compile-request is internal to isolated build checks");
+  process.exit(2);
+}
+if (values["no-cache"] && (IS_BUILDER || positionals[0] !== "check" || values.floor)) {
+  console.error("--no-cache requires check without --floor");
+  process.exit(2);
+}
+if (values.typecheck && !(IS_BUILDER ? positionals[0] === "build-artifact" && values["check-only"] : positionals[0] === "check")) {
+  console.error("--typecheck is only available with check");
+  process.exit(2);
+}
 const command = commands[positionals[0] ?? "status"];
 if (!command) {
   console.error(`unknown command: ${positionals[0]}\ncommands: ${Object.keys(commands).join(", ")}`);

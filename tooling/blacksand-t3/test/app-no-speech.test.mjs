@@ -43,7 +43,15 @@ test("the packager stages no native speech package, and the build refuses a stag
   fs.writeFileSync(path.join(stage.root, "verified.yaml"), lockfile(["koffi@3.3.6"]));
   fs.writeFileSync(path.join(stage.app, "package.json"), '{"name":"blacksand-t3","dependencies":{"koffi":"3.3.6"}}\n');
   await stage.install();
-  assert.throws(() => verifyStageInstalls(stage.stages, stage.env.BLACKSAND_T3_STAGE_RECORD), /native speech packages T3 Code \(blacksand\) leaves out: koffi@3\.3\.6/);
+  assert.throws(() => verifyStageInstalls(stage.stages, stage.env.BLACKSAND_T3_STAGE_RECORD), (error) => {
+    assert.match(error.message, /native speech packages T3 Code \(blacksand\) leaves out: koffi@3\.3\.6/);
+    assert.equal(error.needs, "maintainer");
+    assert.equal(error.reasonClass, "forbidden_package");
+    assert.deepEqual(error.diagnostics, [{
+      kind: "forbidden_package", target: "koffi@3.3.6", direct: true, installed: true, inStageLock: true, added: false,
+    }]);
+    return true;
+  });
   const ok = fakeStage();
   await ok.install();
   verifyStageInstalls(ok.stages, ok.env.BLACKSAND_T3_STAGE_RECORD);

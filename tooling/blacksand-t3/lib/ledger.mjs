@@ -153,13 +153,12 @@ export function readVerifiedLock(locksDir, sha) {
 }
 
 /** Streams a regular file into a SHA-256 hash in fixed chunks (never holds large asars in RAM). */
-function updateFileHash(hash, label, file) {
+function updateFileHash(hash, label, file, buf) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error(`${file} isn't a regular file`);
     hash.update(`F\0${label}\0${stat.size}\0`);
-    const buf = Buffer.allocUnsafe(1 << 20);
     for (let pos = 0; ; ) {
       const read = fs.readSync(fd, buf, 0, buf.length, pos);
       if (read === 0) break;
@@ -197,7 +196,7 @@ function checkAndHashSymlink(hash, bundleReal, full, rel) {
 }
 
 /** Walks a directory inside a staged bundle, hashing every regular file and validating every symlink stays inside. */
-function walkBundleTree(hash, bundleReal, dir, prefix, counts) {
+function walkBundleTree(hash, bundleReal, dir, prefix, counts, buf) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     const full = path.join(dir, entry.name);
@@ -205,9 +204,9 @@ function walkBundleTree(hash, bundleReal, dir, prefix, counts) {
       checkAndHashSymlink(hash, bundleReal, full, rel);
       counts.links++;
     } else if (entry.isDirectory()) {
-      walkBundleTree(hash, bundleReal, full, rel, counts);
+      walkBundleTree(hash, bundleReal, full, rel, counts, buf);
     } else if (entry.isFile()) {
-      updateFileHash(hash, rel, full);
+      updateFileHash(hash, rel, full, buf);
       counts.files++;
     } else {
       throw new Error(`staged bundle contains unsupported entry ${rel}`);
@@ -241,34 +240,35 @@ export function hashArtifact(stagedPath) {
   const hash = createHash("sha256");
   hash.update("blacksand.artifact/2\0");
   const counts = { files: 0, links: 0 };
+  const buf = Buffer.allocUnsafe(1 << 20);
 
   if (fs.existsSync(path.join(stagedPath, "Contents"))) {
     // macOS .app bundle: require critical files as real regular files, then walk
     // MacOS/, Resources/, Frameworks/, and _CodeSignature/ thoroughly.
-    updateFileHash(hash, "Contents/Info.plist", requireRegularFile(stagedPath, "Contents/Info.plist"));
+    updateFileHash(hash, "Contents/Info.plist", requireRegularFile(stagedPath, "Contents/Info.plist"), buf);
     counts.files++;
     requireRegularFile(stagedPath, "Contents/Resources/app.asar");
     const macosDir = path.join(stagedPath, "Contents/MacOS");
     if (fs.existsSync(macosDir)) {
       const before = counts.files;
-      walkBundleTree(hash, bundleReal, macosDir, "Contents/MacOS", counts);
+      walkBundleTree(hash, bundleReal, macosDir, "Contents/MacOS", counts, buf);
       if (counts.files === before) throw new Error("staged macOS bundle has no regular executable in Contents/MacOS");
     }
     for (const sub of ["Contents/Resources", "Contents/Frameworks", "Contents/_CodeSignature"]) {
       const dir = path.join(stagedPath, sub);
       if (fs.existsSync(dir)) {
         if (!fs.lstatSync(dir).isDirectory()) throw new Error(`staged bundle ${sub} isn't a directory`);
-        walkBundleTree(hash, bundleReal, dir, sub, counts);
+        walkBundleTree(hash, bundleReal, dir, sub, counts, buf);
       }
     }
   } else if (fs.existsSync(path.join(stagedPath, "t3code")) || fs.existsSync(path.join(stagedPath, "resources"))) {
     // Linux unpacked app: require critical regular files and walk the whole tree.
     requireRegularFile(stagedPath, "t3code");
     requireRegularFile(stagedPath, "resources/app.asar");
-    walkBundleTree(hash, bundleReal, stagedPath, "", counts);
+    walkBundleTree(hash, bundleReal, stagedPath, "", counts, buf);
   } else {
     // Lightweight test fixture directory: walk entire tree, still rejecting escaping symlinks.
-    walkBundleTree(hash, bundleReal, stagedPath, "", counts);
+    walkBundleTree(hash, bundleReal, stagedPath, "", counts, buf);
   }
 
   if (counts.files === 0) throw new Error(`${stagedPath} contains no regular files to digest`);
@@ -284,7 +284,19 @@ export const hashLockfile = (text) => (typeof text === "string" ? createHash("sh
  * Unrelated commits on `main` (docs, gateway, CI) leave this digest unchanged
  * so staged builds are never stranded by unrelated merges (Opus H2 / Astra M2).
  */
-export function computePolicyDigest({ componentRoot, repoRoot = path.resolve(componentRoot, "..", "..") }) {
+export function computePolicyDigest(roots) {
+  return digestPolicyFiles(roots);
+}
+
+// Only check-only intermediates can use this narrower compatibility boundary.
+// Strip recipes and injected sources are accounted for by the actual post-strip
+// bytes. Gate implementations, trust roots, pin and tool policy stay mandatory.
+export function computeCompilerDigest(roots) {
+  return digestPolicyFiles(roots, (label) =>
+    label === "lib/rules.mjs" || /^lib\/files\/[^/]+\.(?:tsx?|css)$/.test(label));
+}
+
+function digestPolicyFiles({ componentRoot, repoRoot = path.resolve(componentRoot, "..", "..") }, omit = () => false) {
   const hash = createHash("sha256");
   hash.update("blacksand.policy/1\0");
   const addFile = (label, file) => {
@@ -302,7 +314,7 @@ export function computePolicyDigest({ componentRoot, repoRoot = path.resolve(com
       const full = path.join(base, entry.name);
       const rel = `${relPrefix}/${entry.name}`;
       if (entry.isDirectory()) walk(full, rel);
-      else if (entry.isFile()) addFile(rel, full);
+      else if (entry.isFile() && !omit(rel)) addFile(rel, full);
     }
   };
   addFile(".allowed_signers", path.join(repoRoot, ".allowed_signers"));

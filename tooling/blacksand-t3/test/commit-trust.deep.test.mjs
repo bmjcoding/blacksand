@@ -25,12 +25,12 @@ const list = (entries) => entries.map(([principal, key]) => `${principal} namesp
 const treeOf = (f, rev = "HEAD") => run(f.origin, ["rev-parse", `${rev}^{tree}`]);
 
 /** bin/t3's update(), run with build/install stubbed, a staged build of the pinned release waiting. */
-async function updateBody({ verdict, scheduled, role = "host", unisolatedBuild = false, opts = {}, receiptOk = true, pinDoc = { version: 1, channels: { nightly: { ref: NIGHTLY(3917), sha: "a".repeat(40), evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } } } }) {
+async function updateBody({ verdict, scheduled, buildFailure, role = "host", unisolatedBuild = false, opts = {}, receiptOk = true, pinDoc = { version: 1, channels: { nightly: { ref: NIGHTLY(3917), sha: "a".repeat(40), evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } } } }) {
   const src = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
   const authFn = src.slice(src.indexOf("function authorizePolicy("), src.indexOf("// --------------------------------------------------------------- commands"));
   const body = src.slice(src.indexOf("async function update(opts)"), src.indexOf("/**\n * Single owner command"));
   const chosen = { ref: NIGHTLY(3917), sha: "a".repeat(40) };
-  const seen = { build: 0, install: 0, events: [], process: { exitCode: 0 } };
+  const seen = { build: 0, install: 0, verdicts: [], failures: [], events: [], process: { exitCode: 0 } };
   const quiet = () => {};
   const context = vm.createContext({
     fetchUpstream: async () => {}, progress: quiet, CURRENT: "", LAST_FAILURE: "", RECEIPT: "", readJson: () => ({}),
@@ -43,8 +43,8 @@ async function updateBody({ verdict, scheduled, role = "host", unisolatedBuild =
     installConfig: role ? { role, unisolatedBuild } : null, readPin: () => pinDoc, channelEntry, cliChannel: (c) => c, appChannel: () => "nightly",
     repoHeadCommit: () => "c".repeat(40), verifyBuildCheckout: () => ({ ...verdict, head: "c".repeat(40) }), verifyHead: () => verdict,
     recordCapsuleAndNeeds: () => ({ driftId: null, shouldNotify: false }), clearNeedsState: quiet, publishHostStatus: quiet, emitOsc7501: quiet,
-    refreshProviders: async () => {}, classifyError: () => ({ needs: "owner", reasonClass: "build_error" }), recordVerdict: quiet,
-    log: quiet, emit: (event) => seen.events.push(event), process: seen.process, recordFailure: quiet, clearFailure: quiet,
+    refreshProviders: async () => {}, classifyError: () => buildFailure ?? { needs: "owner", reasonClass: "build_error" }, recordVerdict: (_, __, v) => seen.verdicts.push(v.reasonClass),
+    log: quiet, emit: (event) => seen.events.push(event), process: seen.process, recordFailure: (_, __, failure) => seen.failures.push(failure.reasonClass), clearFailure: quiet,
     buildStageVerifyAndActivate: async () => { seen.build++; throw new Error("scratch build boundary"); },
     install: () => seen.install++, fs: { rmSync: quiet },
   });
@@ -79,6 +79,17 @@ test("update builds and installs nothing until HEAD & working tree are verified 
   const install = fs.readFileSync(new URL("../install.sh", import.meta.url), "utf8");
   assert.match(install, /^set -euo pipefail$/m);
   assert.ok(install.indexOf("\n  bin/t3 update\n") < install.indexOf("bin/t3 schedule --hour"));
+});
+
+test("local packaging failures block automatic retries without marking the release itself bad", async () => {
+  for (const reasonClass of ["packaging_failure", "forbidden_package"]) {
+    const seen = await updateBody({
+      verdict: { result: "verified" }, opts: { force: true }, buildFailure: { needs: "maintainer", reasonClass },
+    });
+    assert.deepEqual(seen.failures, [reasonClass]);
+    assert.deepEqual(seen.verdicts, reasonClass === "packaging_failure" ? [] : [reasonClass]);
+    assert.equal(seen.install, 0);
+  }
 });
 
 test("verifyBuildCheckout refuses modified, untracked, or gitignored edits in build/policy paths (B3)", () => {
@@ -141,10 +152,8 @@ async function updateWithPin(file) {
     return src.slice(start, end);
   };
   const body = [
-    between("const policyFor = ", "function requirePinned"),
-    between("function requirePinned(", "/** Reads the SHA-keyed"),
     between("async function chooseTarget(", "const heldLine"),
-    between("const soakOf = ", "/** Downloads the pricing"),
+    between("function target(", "/** Downloads the pricing"),
     between("function authorizePolicy(", "// --------------------------------------------------------------- commands"),
     between("async function update(opts) {", "/**\n * Single owner command"),
   ].join("\n");
@@ -153,7 +162,7 @@ async function updateWithPin(file) {
   const quiet = () => {};
   const context = vm.createContext({
     readPin: () => readPin(file), channelEntry, unpinnedProblem, SOAK_HOURS: 3, cliChannel: (channel) => channel, appChannel: () => "nightly",
-    resolveRef: () => NEWEST, revParse: (ref) => (ref === NEWEST ? "b".repeat(40) : ref), channelOfRef: () => "nightly", commitTime: () => 0,
+    revParse: (ref) => (ref === NEWEST ? "b".repeat(40) : ref), channelOfRef: () => "nightly", commitTime: () => 0,
     soakedTags: () => [NEWEST], MAX_FALLBACK: 5, verdictFor: async () => ({ ok: true }), heldLine: () => "",
     readLedger: () => ({ version: 1, channels: {} }), checkLedgerCandidate: () => ({ ok: true }), recordObservedTag: quiet, LEDGER: "", RECEIPT: "",
     baselineLockfileFor: async () => null, checkFloatingDependencies: async () => ({ ok: true, lockText: null, clockChecked: true }),

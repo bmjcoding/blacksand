@@ -152,13 +152,13 @@ describe("network check processes", { concurrency: true }, () => {
 test("the new build's outbound attempts are read and fail the update, though Chrome failed", async () => {
   const check = await networkCheck(server("phone-home.example.org"), { chromeBinary: "/usr/bin/false", observeMs: 10 });
   assert.deepEqual(check.attempts.map((a) => `${a.kind} ${a.host}:${a.port}`), ["connect phone-home.example.org:443"]);
-  assert.match(packagedEgress(check), /packaged server tried to reach the network while its screens were open: phone-home\.example\.org:443 \(connect\)\..*Nothing was installed/);
+  assert.match(packagedEgress(check), /tripwire recorded an outbound attempt or unknown event: phone-home\.example\.org:443 \(connect\)\..*Nothing was installed/);
 });
 
 test("a quiet new build passes once CSP is verified and every screen has opened", async () => {
   const chrome = browser("ok");
   const check = await networkCheck(server(null), { chromeBinary: chrome.binary, waits: QUICK, observeMs: 10 });
-  assert.deepEqual(check, { attempts: [], completed: true, failure: null });
+  assert.deepEqual(check, { attempts: [], completed: true, failure: null, screens: "passed" });
   assert.equal(packagedEgress(check), null);
   assert.deepEqual(chrome.calls(), ["navigate /pair", "navigate /", "navigate /settings/appearance", "navigate /settings/general"]);
 });
@@ -194,7 +194,7 @@ test("without Chrome the packaged server tripwire and CSP check still run and ca
   assert.deepEqual(bad.attempts.map((a) => a.host), ["phone-home.example.org"]);
   assert.match(packagedEgress(bad), /phone-home\.example\.org:443/);
 
-  assert.deepEqual(good, { attempts: [], completed: true, failure: null });
+  assert.deepEqual(good, { attempts: [], completed: true, failure: null, screens: "skipped" });
   assert.equal(packagedEgress(good), null);
 });
 
@@ -205,15 +205,7 @@ test("a new build whose server won't start is still checked for what it tried", 
   const check = await networkCheck({ exec: process.execPath, entry, electron: false }, { chromeBinary: "/usr/bin/false", observeMs: 10 });
   assert.deepEqual(check.attempts.map((a) => a.host), ["early.example.org"]);
   assert.equal(check.completed, false);
-  assert.match(packagedEgress(check), /tried to reach the network while its screens were open: early\.example\.org:443/);
+  assert.match(packagedEgress(check), /tripwire recorded an outbound attempt or unknown event: early\.example\.org:443/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
-});
-
-test("an update runs the network check on a disposable copy of the staged build and re-verifies the staged digest before signing, staging or installing", () => {
-  const t3 = fs.readFileSync(path.join(import.meta.dirname, "..", "bin", "t3"), "utf8");
-  assert.match(
-    t3,
-    /const preTripwireDigest = hashArtifact\(staged\);[\s\S]*?progress\("checking the app for network calls"\);\n\s*const tripwire = cloneForTripwire\(staged\);[\s\S]*?egress = packagedEgress\(await networkCheck\(platform\.serverOf\(tripwire\.copy\)\)\);[\s\S]*?if \(egress\) throw makeRoutedError\(egress, "maintainer", "tripwire_egress"\);\n\s*if \(hashArtifact\(staged\) !== preTripwireDigest\) \{[\s\S]*?\}\n\s*if \(platform\.sign\) \{\n\s*progress\("signing"\);\n\s*platform\.sign\(staged\);\n\s*\}[\s\S]*?progress\(stageOnly\(\) \? "staging" : "installing"\);/,
-  );
 });

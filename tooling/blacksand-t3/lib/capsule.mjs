@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { writeJsonAtomic } from "./atomic-file.mjs";
+import { verification } from "./verification.mjs";
 import { SHARED_STATE } from "./util.mjs";
 
 export const DRIFT_SCHEMA = "blacksand.drift/0.1";
@@ -33,6 +34,11 @@ export const REASON_CLASSES = Object.freeze([
   "unisolated_floating",
   "forbidden_endpoint",
   "tripwire_egress",
+  "tripwire_unreadable_exec",
+  "tripwire_client",
+  "network_check_incomplete",
+  "packaging_failure",
+  "forbidden_package",
   "unfamiliar_host",
   "integrity_mismatch",
   "unknown_publish_time",
@@ -155,6 +161,8 @@ export function buildDriftCapsule({
   typeErrors = [],
   summary = "",
   unfamiliarHosts = [],
+  diagnostics = [],
+  gates = null,
   now = new Date().toISOString(),
 }) {
   if (!NEEDS_CLASSES.includes(needs)) throw new Error(`invalid needs class: ${JSON.stringify(needs)}`);
@@ -183,6 +191,7 @@ export function buildDriftCapsule({
     optionalSkipped: validSkipped,
     fallbackVersion: CANONICAL_VER.test(String(fallbackVersion ?? "")) ? fallbackVersion : null,
     notBefore: typeof notBefore === "string" && !Number.isNaN(Date.parse(notBefore)) ? notBefore : null,
+    ...(gates ? { gates: verification(gates) } : {}),
     createdAt: now,
   };
 
@@ -240,6 +249,15 @@ export function buildDriftCapsule({
       line: Number(e.line) || 0,
       message: sanitizeGuest(e.message ?? "", 400).text,
     })),
+    diagnostics: diagnostics.slice(0, 30).map((entry) => ({
+      kind: sanitizeGuest(entry.kind, 48).text,
+      target: sanitizeGuest(entry.target, 200).text,
+      port: safeLineNum(entry.port),
+      ...(typeof entry.direct === "boolean" ? {
+        direct: entry.direct, installed: Boolean(entry.installed),
+        inStageLock: Boolean(entry.inStageLock), added: Boolean(entry.added),
+      } : {}),
+    })),
     unfamiliarHosts: (unfamiliarHosts ?? []).slice(0, 30).map((h) => ({
       host: sanitizeGuest(h.host ?? "", 255).text,
       where: sanitizeGuest(h.where ?? "", 256).text,
@@ -252,7 +270,7 @@ export function buildDriftCapsule({
 function hasDetailedEvidence(capsule) {
   const g = capsule?.guest;
   if (!g) return false;
-  return Boolean(g.rules?.length || g.files?.length || g.typeErrors?.length || g.unfamiliarHosts?.length);
+  return Boolean(g.rules?.length || g.files?.length || g.typeErrors?.length || g.unfamiliarHosts?.length || g.diagnostics?.length);
 }
 
 /**
@@ -366,7 +384,8 @@ function guestBudget(maxBytes) {
 export function projectCapsule(capsule, { level = "L1", ruleId = null, filePath = null, source = null, offset = 0, length = 65536, currentDigest = null, currentSha = null } = {}) {
   if (!["L0", "L1", "L2", "L3"].includes(level)) throw new Error(`invalid disclosure level ${JSON.stringify(level)}`);
   const superseded = isCapsuleSuperseded(capsule, { currentDigest, currentSha });
-  const host = { ...capsule.host, superseded, typecheck: typecheckState(capsule.host?.reasonClass) };
+  const typecheck = capsule.host.gates?.typecheck ?? typecheckState(capsule.host?.reasonClass);
+  const host = { ...capsule.host, superseded, typecheck };
 
   if (level === "L0") {
     return { schema: DRIFT_SCHEMA, level: "L0", host, guest: null };
@@ -378,6 +397,24 @@ export function projectCapsule(capsule, { level = "L1", ruleId = null, filePath 
 
   if (level === "L1") {
     const summary = budget.take(capsule.guest?.summary ?? "", 512);
+    const diagnostics = [];
+    for (const entry of capsule.guest?.diagnostics ?? []) {
+      if (!budget.remaining()) break;
+      diagnostics.push({
+        kind: budget.take(entry.kind, 48), target: budget.take(entry.target, 200), port: safeLineNum(entry.port),
+        ...(typeof entry.direct === "boolean" ? {
+          direct: entry.direct, installed: Boolean(entry.installed), inStageLock: Boolean(entry.inStageLock), added: Boolean(entry.added),
+        } : {}),
+      });
+    }
+    const unfamiliarHosts = [];
+    for (const h of capsule.guest?.unfamiliarHosts ?? []) {
+      if (budget.remaining() <= 0) break;
+      unfamiliarHosts.push({
+        host: budget.take(h.host, 128),
+        where: budget.take(h.where, 160),
+      });
+    }
     const rules = [];
     for (const r of capsule.guest?.rules ?? []) {
       if (budget.remaining() <= 0) break;
@@ -397,24 +434,17 @@ export function projectCapsule(capsule, { level = "L1", ruleId = null, filePath 
         message: budget.take(e.message, 200),
       });
     }
-    const unfamiliarHosts = [];
-    for (const h of capsule.guest?.unfamiliarHosts ?? []) {
-      if (budget.remaining() <= 0) break;
-      unfamiliarHosts.push({
-        host: budget.take(h.host, 128),
-        where: budget.take(h.where, 160),
-      });
-    }
     guestPayload = {
       tainted: true,
       maxBytes,
-      bytes: budget.used(),
-      truncated: budget.truncated(),
       summary,
+      diagnostics,
       rules,
       typeErrors,
       unfamiliarHosts,
       files: (capsule.guest?.files ?? []).map((f) => ({ path: budget.take(f.path, 160), exists: f.exists, hunkCount: f.hunks?.length ?? 0 })),
+      bytes: budget.used(),
+      truncated: budget.truncated(),
     };
   } else if (level === "L2") {
     if (!ruleId || !RULE_ID.test(ruleId)) throw new Error(`L2 requires a valid rule_id, got ${JSON.stringify(ruleId)}`);

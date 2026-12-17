@@ -9,11 +9,32 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { SNAPSHOT_COMPONENT, SNAPSHOT_FILE, snapshotArchive, verifySnapshot } from "../lib/builder.mjs";
-import { prepareOutputForHandoff } from "../lib/build.mjs";
+import { buildEnv, prepareOutputForHandoff } from "../lib/build.mjs";
 import { capture, redact, run, trackStageDirs } from "../lib/util.mjs";
 
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const SHA = "97e35bcf23e4dcf34c2dcffadd37c08db0e01e52";
+
+test("the packager omits web source maps and leaves the server compiler's maps enabled", () => {
+  const env = buildEnv();
+  assert.equal(env.VP_REMOTE_CACHE, "off");
+  assert.equal(env.VP_REMOTE_CACHE_URL, "");
+  assert.equal(env.T3CODE_WEB_SOURCEMAP, "0");
+  assert.deepEqual(Object.keys(env).filter((key) => key.includes("SOURCEMAP")), ["T3CODE_WEB_SOURCEMAP"]);
+});
+
+test("the build cannot inherit selective compiler reuse from the shell", () => {
+  for (const key of ["BLACKSAND_T3_REUSE_WEB", "BLACKSAND_T3_REUSE_SERVER", "BLACKSAND_T3_REUSE_DESKTOP", "T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR"]) {
+    const original = process.env[key];
+    try {
+      process.env[key] = "1";
+      assert.equal(buildEnv()[key], undefined);
+    } finally {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    }
+  }
+});
 
 test("the finished export is readable across accounts without opening private sibling paths or symlink targets", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-handoff-"));
