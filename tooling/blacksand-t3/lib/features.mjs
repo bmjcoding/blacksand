@@ -82,6 +82,12 @@ export const features = [
     rules: ["provider/blacksand-provider-versions-*"],
   },
   {
+    name: "download-progress",
+    label: "Detailed download progress",
+    description: "Shows build steps and package counts while preparing an update",
+    rules: ["contracts/download-progress", "desktop/download-progress", "web/download-progress"],
+  },
+  {
     name: "update-drift-handoff",
     label: "Theme green ready button and amber rule-drift handoff",
     description: "Colors ready updates in theme green and adds an amber rule-drift confirmation popover that opens a worktree evaluation thread",

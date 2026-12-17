@@ -292,7 +292,13 @@ export const make = ElectronUpdater.ElectronUpdater.of({
             if (event.type === "progress") {
               const step = buildStepOf(event.step);
               if (step) lastStep = step;
-              emitter.emit("download-progress", { percent: event.percent, step });
+              const { completed, total } = event;
+              const label = step === "verifying dependencies" &&
+                typeof completed === "number" && Number.isSafeInteger(completed) &&
+                typeof total === "number" && Number.isSafeInteger(total) && completed >= 0 && completed <= total && total > 0
+                ? `Verifying dependencies (${completed} of ${total})`
+                : step;
+              emitter.emit("download-progress", { percent: event.percent, step: label });
             }
             if (event.type === "staged" && event.sha === target.sha) {
               staged.build = { sha: target.sha, blacksand: typeof event.blacksand === "string" ? event.blacksand : null, version: target.version };

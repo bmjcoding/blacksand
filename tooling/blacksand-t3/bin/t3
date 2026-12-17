@@ -3,7 +3,7 @@
 //
 //   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--skip-age-gate] [--no-install [--if-stranded --expect-sha <sha>]] [--stage-only] [--force] [--allow-downgrade]
 //                                      owner: verify age/integrity, build, scan, tripwire, install, and update pin.json (or floating floor)
-//   blacksand t3 update [--ref <tag|branch|sha>] [--channel nightly|preview|stable] [--allow-downgrade] [--force] [--stage-only] [--unpinned]
+//   blacksand t3 update [--ref <tag|branch|sha>] [--channel nightly|preview|stable] [--allow-downgrade] [--force] [--no-cache] [--stage-only] [--unpinned]
 //                                      build and install the approved release (pinned or floating policy)
 //   blacksand t3 check  [--ref ...] [--typecheck | --build] [--no-cache] [--json] | check --floor [--channel ...] [--json]
 //                                      apply strip rules + host allowlist (--build: build to isolated out-check, scan, packaged tripwire;
@@ -235,7 +235,7 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
       "--baselines",
       JSON.stringify(baselines),
       ...(checkOnly ? ["--check-only"] : []),
-      ...(checkOnly && compileRequest ? ["--compile-request", JSON.stringify(compileRequest)] : []),
+      ...(compileRequest && !typecheckOnly ? ["--compile-request", JSON.stringify(compileRequest)] : []),
       ...(typecheckOnly ? ["--typecheck"] : []),
     ];
     await runAsBuilder(args, {
@@ -614,14 +614,19 @@ async function baselineLockfileFor(current, floor, { verifiedHead = null } = {})
 }
 
 /** Runs the 24h dependency age and integrity gate for a floating candidate. */
-async function checkFloatingDependencies(ref, sha, baseline, { clockChecked, verifiedHead = null }) {
+async function checkFloatingDependencies(ref, sha, baseline, { clockChecked, verifiedHead = null, noCache }) {
   if (!baseline || baseline.sha === sha) return { ok: true, lockText: baseline?.text ?? null, clockChecked };
   if (!clockChecked) {
+    if (verifiedHead) progress("checking registry clock");
     const skew = await clockProblem();
     if (skew) throw makeRoutedError(skew, "owner", "clock_skew");
   }
+  if (verifiedHead) progress("reading dependency lockfile");
   const newLock = await readUpstreamLockfile(sha, { verifiedHead });
-  const gate = await dependencyAgeGate(baseline.text, newLock);
+  const gate = await dependencyAgeGate(baseline.text, newLock, {
+    cacheFile: noCache ? null : path.join(STATE, "dependency-metadata.json"),
+    onProgress: verifiedHead ? (counts) => progress("verifying dependencies", counts) : undefined,
+  });
   if (gate.ok) return { ok: true, lockText: newLock, clockChecked: true };
   const details = heldDependencies(gate);
   if (gate.substituted.length) {
@@ -816,7 +821,9 @@ async function chooseTarget(opts, current, {
       }
 
       if (mayCheck && entry?.mode === "floating" && !opts["skip-age-gate"]) {
-        const depCheck = await checkFloatingDependencies(ref, sha, baseline, { clockChecked, verifiedHead });
+        const depCheck = await checkFloatingDependencies(ref, sha, baseline, {
+          clockChecked, verifiedHead, noCache: opts["no-cache"] || opts.force,
+        });
         clockChecked = depCheck.clockChecked;
         if (!depCheck.ok) {
           held.push({
@@ -1199,7 +1206,13 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
   let staged = null;
   let gates;
   try {
-    const { artifact, skipped, drift } = await buildUpstream(build.sha, build.version, current, { verifiedHead });
+    // Only authorized updates can consume a receipt. Upgrades and overrides compile independently.
+    const session = verifiedHead && verifiedHead === build.policyHead && !build.explicitRef &&
+      !opts.unpinned && !opts["skip-age-gate"] && opts["soak-hours"] === undefined && !opts.force && !opts["no-cache"]
+      ? compilationFor(build.sha, build.version, true) : null;
+    const { artifact, skipped, drift, compilation } = await buildUpstream(build.sha, build.version, current, {
+      verifiedHead, compileRequest: session?.request,
+    });
     gates = buildGates();
     build.skipped = skipped;
     build.baselines = nextBaselines(current, build.sha, skipped);
@@ -1214,6 +1227,9 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
     });
     if (hashArtifact(staged) !== preTripwireDigest) {
       throw makeRoutedError("staged artifact changed during verification; refusing to sign", "maintainer", "integrity_mismatch");
+    }
+    if (session && policyDigest() !== build.policyDigest) {
+      throw makeRoutedError("build policy changed during verification; refusing to sign", "maintainer", "integrity_mismatch");
     }
     if (platform.sign) {
       progress("signing");
@@ -1243,6 +1259,7 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
       if (!opts.json) platform.notify("T3 Code (blacksand) updated", `${build.version} installed.${leftOut}`);
     }
     staged = null;
+    if (session && !skipped.length) emit({ type: "compilation", cache: session.finish(compilation, gates) });
     clearFailure();
     progress("done");
     // Post-activation best-effort pricing & 4h-gated provider advisory refreshes.
@@ -1858,6 +1875,14 @@ async function verifyArtifact(artifact, gates, { staged = false, drift } = {}) {
   gates.network = "passed";
 }
 
+function compilationFor(sha, version, download = false) {
+  if (!USE_BUILDER) return null;
+  return compileSession({
+    file: path.join(SHARED_STATE, "compile-check.json"), sha, version, policy: policyDigest, download,
+    compilerPolicy: () => computeCompilerDigest({ componentRoot: ROOT }),
+  });
+}
+
 async function checkedBuild(sha, version, current, gates, bindArtifact = false, compileRequest = null) {
   const built = await buildUpstream(sha, version, current, { checkOnly: true, compileRequest });
   Object.assign(gates, buildGates());
@@ -1928,10 +1953,7 @@ async function cmdCheck(opts) {
       return;
     }
     if (opts.build) {
-      const session = USE_BUILDER && !opts["no-cache"] ? compileSession({
-        file: path.join(SHARED_STATE, "compile-check.json"), sha, version, policy: policyDigest,
-        compilerPolicy: () => computeCompilerDigest({ componentRoot: ROOT }),
-      }) : null;
+      const session = opts["no-cache"] ? null : compilationFor(sha, version);
       const { skipped, compilation } = await checkedBuild(sha, version, current, gates, false, session?.request);
       const cache = session && !skipped.length ? session.finish(compilation, gates) : null;
       if (opts.json) emit({ type: "check", ok: true, ref, sha, skipped, built: true, gates, cache });
@@ -2355,12 +2377,12 @@ const commands = IS_BUILDER
       "pin-check": cmdPinCheck,
     };
 
-if (values["compile-request"] !== undefined && !(IS_BUILDER && positionals[0] === "build-artifact" && values["check-only"] && !values.typecheck)) {
-  console.error("--compile-request is internal to isolated build checks");
+if (values["compile-request"] !== undefined && !(IS_BUILDER && positionals[0] === "build-artifact" && !values.typecheck)) {
+  console.error("--compile-request is internal to isolated builds");
   process.exit(2);
 }
-if (values["no-cache"] && (IS_BUILDER || positionals[0] !== "check" || values.floor)) {
-  console.error("--no-cache requires check without --floor");
+if (values["no-cache"] && (IS_BUILDER || !["check", "update"].includes(positionals[0]) || values.floor)) {
+  console.error("--no-cache requires update or check without --floor");
   process.exit(2);
 }
 if (values.typecheck && !(IS_BUILDER ? positionals[0] === "build-artifact" && values["check-only"] : positionals[0] === "check")) {

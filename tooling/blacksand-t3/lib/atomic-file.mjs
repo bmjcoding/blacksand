@@ -39,3 +39,17 @@ export function writeFileAtomic(file, content, { mode = 0o600 } = {}) {
 
 /** `value` as the CLI's JSON records are written (two-space indent), atomically. */
 export const writeJsonAtomic = (file, value, options) => writeFileAtomic(file, `${JSON.stringify(value, null, 2)}\n`, options);
+
+/** Optional owner cache. Foreign, shared, linked and malformed files are misses. */
+export function readPrivateJson(file, maxBytes) {
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid() && !(stat.mode & 0o077) && stat.size <= maxBytes) {
+      return JSON.parse(fs.readFileSync(fd, "utf8"));
+    }
+  } catch { /* optional */ }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+  return null;
+}

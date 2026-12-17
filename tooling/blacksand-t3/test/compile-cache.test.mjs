@@ -387,3 +387,25 @@ test("only fixed fields from the builder report can reach the shared receipt", (
   const second = f.start();
   assert.deepEqual(second.owner.finish(second.compile(), passed), { web: "hit", desktop: "hit", server: "hit", monitor: "hit", recorded: true });
 });
+
+test("downloads require the original verified release and policy, even after intervening checks", (t) => {
+  const f = fixture(t);
+  f.seed();
+  const download = (options) => f.start({ owner: f.session({ download: true, ...options }) });
+  const other = { sha: "b".repeat(40) };
+  assert.deepEqual(download().job.hits, all);
+  for (const change of [other, { version: "2" }, { policy: () => "changed", compilerPolicy: () => "policy" }]) {
+    assert.deepEqual(download(change).job.hits, {});
+  }
+  const check = f.start({ owner: f.session(other) });
+  assert.deepEqual(check.job.hits, all);
+  assert.ok(check.owner.finish(check.compile(), passed).recorded);
+  assert.deepEqual(download(other).job.hits, {});
+  const same = download();
+  assert.deepEqual(same.job.hits, all);
+  assert.equal(same.owner.finish(same.compile(), { ...passed, network: "failed" }).recorded, false);
+  assert.deepEqual(download(other).job.hits, {});
+  assert.ok(same.owner.finish(same.compile(), passed).recorded);
+  assert.deepEqual(download({ ...other, version: "2" }).job.hits, { monitor: true });
+  assert.deepEqual(download({ policy: () => "changed", compilerPolicy: () => "policy" }).job.hits, {});
+});
