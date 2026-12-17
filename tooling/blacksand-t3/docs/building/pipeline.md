@@ -29,20 +29,87 @@ stops and the installed build stays.
    added or edited leaves that feature out. Any other type error stops the update.
 5. **Package.** The build packages the app, with the staged production install
    guarded ([dependencies](dependencies.md#the-staged-production-install)).
+   The optional `parallel-build` rules compile the Rust resource monitor in
+   parallel with the desktop, server and web bundles. The server copies the web
+   client only after both compilers succeed. The monitor goes into a separate
+   directory under the current stage and moves into place after the desktop
+   resources are copied. Packaging requires all the outputs. If a rule in this
+   group stops matching, the build starts over with upstream's task order.
+   A compiler or packaging failure still stops the build. The web build omits
+   source maps that Electron excludes from the app. Server source maps remain
+   available for the packager's native dependency checks.
 6. **Forbidden-endpoint scan.** The build scans its output for known telemetry
    endpoints and keys. It scans the packaged app the same way, right after collecting
    it. The scan reads unpacked `node_modules` and binaries, matches any letter case,
-   and also reads UTF-16.
-7. **Smoke test.** See [the smoke test](#the-smoke-test) below.
-8. **Sign.** The build account hands back an unsigned app. You scan it again and
-   sign it, on macOS only. The build writes its report
-   ([build report](../updates/upstream-rules.md#the-build-report)).
-9. **Network check.** On a machine with Chrome, the packaged app is checked for
-   network calls ([the network check](#the-network-check)).
-10. **Stage or install.** An update the app starts is staged until the app restarts.
-    Any other update installs it now.
+   and also reads UTF-16. A single case-insensitive search for the encoded byte
+   strings filters out clean chunks. Potential hits get an exact byte check for
+   every label, including overlapping ones. Adjacent chunks overlap by the
+   longest encoded pattern minus one byte.
+7. **Packaged network check.** The server runs under the [tripwire](#the-network-check)
+   with an empty profile. For an install, this uses a disposable copy of the staged
+   app. The updater checks the staged digest again before signing.
+8. **Sign.** On macOS the owner signs the verified artifact.
+9. **Stage or install.** An update the app starts is staged until the app restarts.
+   Any other update installs it now.
 
 `blacksand t3 check --build` runs steps 1 to 7 without installing.
+The standalone smoke command exercises startup separately.
+
+## Incremental compilation
+
+An isolated `check --ref <full SHA>` can use the existing mirror when a
+canonical release tag resolves to that exact commit. Missing or mismatched
+tags, moving refs, floor checks and `--no-cache` still trigger a fetch.
+Upgrades always refresh and verify the release independently.
+
+Only an isolated `check --build` can reuse compiler output. The web client,
+server, Electron desktop and native resource monitor have independent slots.
+After the final host scan, the builder restores matching outputs into a clean
+checkout. The server slot excludes `dist/client`. The CLI always copies the
+current web output into the current server and the packager applies branding.
+When all three JavaScript units hit, the packager invokes that CLI directly
+and avoids starting the workspace task runner.
+Production dependency checks, packaging, artifact scanning, network observation
+and screen checks run every time.
+
+The owner keeps a private `compile-check.json` receipt in the shared state
+directory under the update lock. Each run is tied to the exact upstream commit,
+version and full local policy digest. A previous run can supply candidates
+when the builder code, pin, trust roots and gate files are compatible. For
+strip recipes and injected TypeScript and CSS, the actual post-strip files
+determine whether each output can be reused. Every gate uses current policy.
+
+- Each JavaScript key covers its app source and transitive workspace sources.
+  The graph uses package manifests and scans for literal sibling imports. The
+  server's build-order dependency on the web client is handled by the fresh
+  copy. Web licensing also reads the server's device tool versions.
+- Manifests, lockfiles, installed resolution, task runner, shared configuration
+  and unclassified files are common inputs. The root `.repos` reference trees
+  sit outside the build. A detected import from them disables bundle reuse.
+  A version change rebuilds all three JavaScript units because packaging
+  rewrites release manifests.
+  A different commit with the same version and inputs can reuse them.
+- The monitor key covers the crate, Cargo configuration, toolchain, target
+  and relevant packager functions. It can survive a nightly version change.
+  Missing or ambiguous monitor functions disable native reuse.
+
+The build account keeps two slots per unit under its own `state/compile-v2`.
+Receipts from the earlier combined cache cause a cold build.
+On restore, the builder copies through private scratch space, hashing relative paths, modes
+and bytes with SHA-256. A mismatch, unsupported entry or missing receipt
+causes a rebuild. The owner accepts only fixed unit names, slots and digests,
+and atomically replaces its receipt only after all gates including Chrome
+pass, with no features omitted and the same policy still in effect.
+
+This detects changed cache contents relative to the last successful check.
+The dependency graph cannot infer every dynamic filesystem read. When a new
+generator reads another package directly, include that input in its key.
+The builder still runs untrusted code and can misreport what it compiled.
+Use `check --build --no-cache` for an independent rebuild. Upgrades (including
+floor repairs), installs and unisolated builds always bypass this cache.
+The `check --json` result reports `cache.web`, `cache.server`, `cache.desktop` and `cache.monitor` as
+`hit`, `rebuilt` or `disabled`, with `recorded` indicating receipt publication.
+The cache field is null when bypassed.
 
 ## The smoke test
 
@@ -75,7 +142,7 @@ empty `HOME`, so it has no harness credentials.
 
 ## The network check
 
-After signing, the update boots the new build's packaged server under the same
+Before signing, the update boots the new build's packaged server under the same
 tripwire, offline and with an empty profile (`tooling/blacksand-t3/lib/looks.mjs`).
 Headless Chrome pairs with it and opens the home screen, with the version card
 hovered, and two Settings pages, a few seconds each. Nothing is photographed. If the
@@ -100,10 +167,42 @@ The app's update button shows this step as "checking the app for network calls".
   follows the forms it knows and refuses a line it can't read. So a new upstream shell
   line can hold an update until the tripwire supports that form. It doesn't read a
   script file run without `-c`, or a login shell's startup files.
-- **The packaged server boots only where Chrome is installed.** It boots for the
-  [network check](#the-network-check). On a machine without Chrome, which is usually a host,
-  the update doesn't boot the packaged server before installing it, and logs
-  `network check SKIPPED`. CI never boots it.
+- **Screen coverage depends on Chrome.** Without Chrome the server still boots
+  and the tripwire and CSP checks run. Browser interactions are skipped.
 - **The scans read literal text.** They can't see a name assembled at runtime. For
   `${region}.example.org`, the host scan checks only the domain written after the
   expression. They also can't see content inside compressed files.
+
+## Diagnosing a failed verification
+
+For intermediate type fixes, use `check --ref <sha> --typecheck --json` in
+the worktree CLI. This stops after the final host scan, produces no artifact
+and cannot update a floor. Use `check --ref <sha> --build --json` for a full check. The terminal
+`check` event reports gate outcomes as `passed`, `failed`, `skipped` or
+`not_run`. The separate `skipped` list names omitted optional features.
+Without Chrome, the packaged server and CSP checks still run and the screen
+check is marked skipped. A rule failure also triggers a static host scan of
+the partially stripped tree. Findings there need review against the final
+tree. No code from that partial tree runs.
+
+A failed check can return a drift ID. Inspect it with
+`drift show <id> --level L1 --json`. Guest diagnostics include package names
+and their presence in the staged manifest, installation and lockfile.
+`added` refers to the delta against the verified workspace lockfile.
+Command diagnostics retain the program name and omit arguments. Every
+tripwire failure blocks verification.
+
+| Reason | Evidence to review |
+| --- | --- |
+| `tripwire_unreadable_exec` | Shell or wrapper syntax the parser could not establish |
+| `tripwire_client` | A recognized client blocked before execution |
+| `tripwire_egress` | Connection, DNS, UDP or unrecognized event |
+| `network_check_incomplete` | Server startup, CSP, browser or observation failure |
+
+For a floating release use `upgrade --no-install --if-stranded --channel <channel> --ref <tag> --expect-sha <sha> --json`
+in place of a separate build and floor upgrade. The CLI checks the old
+floors, verifies the candidate once under the update lock and rechecks the
+tag, policy and artifact digest. Only a fixable failure of that channel's
+floating floor permits a write. Run `check --floor --json` afterward.
+No token, executable or cached verdict from a prior invocation substitutes
+for a verification step. Signing and installation remain separate.

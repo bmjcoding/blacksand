@@ -93,3 +93,12 @@ test("networkCheck timeout failure modes: silent server, unpaired browser, blank
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("an early server exit after serving CSP fails the packaged observation", async (t) => {
+  const app = server();
+  t.after(() => fs.rmSync(path.dirname(app.entry), { recursive: true, force: true }));
+  fs.appendFileSync(app.entry, 'srv.on("request", () => setTimeout(() => process.exit(7), 50));\n');
+  const check = await networkCheck(app, { chromeBinary: null, observeMs: 5000 });
+  assert.equal(check.completed, false);
+  assert.match(check.failure, /server exited with 7/);
+});

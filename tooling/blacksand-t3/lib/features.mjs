@@ -8,6 +8,12 @@
 
 export const features = [
   {
+    name: "parallel-build",
+    label: "Parallel desktop build",
+    description: "Builds the resource monitor and independent desktop bundles concurrently",
+    rules: ["build/parallel-*"],
+  },
+  {
     name: "styles",
     label: "Blacksand styles",
     description: "blacksand.css for the desert night fade behind the sidebar header",

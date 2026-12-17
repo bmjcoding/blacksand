@@ -187,7 +187,7 @@ test("no build path finds pnpm by name: lockfile resolution, installs, store pru
   assert.match(build, /real: \{ pnpm: verifiedPnpm\(\) \}/, "the packager's pnpm shim runs the verified file");
   assert.match(stage, /export async function guardedInstall\(dir, env = process\.env, \{ installer = \(\) => verifiedPnpm\(\) \} = \{\}\)/);
   // A release asking for another pnpm is held like a strict rule that stopped matching.
-  assert.match(build, /const pnpm = pnpmPinProblemIn\(WORK\);[\s\S]*if \(strict\.length \|\| pnpm\) \{\n\s+throw new StrictDrift\(stopMessage\(\{ strict, pnpm \}\)/);
+  assert.match(build, /const pnpm = pnpmPinProblemIn\(WORK\);[\s\S]*if \(strict\.length \|\| pnpm\) \{\n\s+const failure = new StrictDrift\(stopMessage\(\{ strict, pnpm \}\)[\s\S]*?throw failure;/);
 });
 
 test("the stage guard and the packager's pnpm shim run only the verified file, whatever the environment says", async () => {

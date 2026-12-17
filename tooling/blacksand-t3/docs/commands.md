@@ -10,7 +10,7 @@ This page is a reference, not a block to paste.
 | Command | Purpose |
 |---|---|
 | `blacksand t3 update` | build the pinned release on your track, then strip, build, verify, smoke-test and install it |
-| `blacksand t3 update --force` | rebuild even when nothing changed |
+| `blacksand t3 update --force` | recheck cached release verdicts and rebuild even when nothing changed. All gates still apply |
 | `blacksand t3 update --channel nightly` | build a given track: nightly, preview or stable. It refuses a track that `pin.json` doesn't pin |
 | `blacksand t3 upgrade --channel nightly --ref TAG --no-install` | build and verify TAG without installing, then write it into `pin.json`: a floating or held channel's floor (keeping its soak or hold reason), else its pin. It refuses a held channel unless `--channel` names it, and a floor older than the current one unless `--allow-downgrade` |
 | `blacksand t3 update --channel stable --allow-downgrade` | switch to a track whose release is older than the one installed. Without this flag, it keeps the installed one |
@@ -20,7 +20,10 @@ This page is a reference, not a block to paste.
 | `blacksand t3 poll` | take any newer signed pin, then check whether there's a newer release |
 | `blacksand t3 poll --offline` | the same check, from local state only. The app's automatic checks run this |
 | `blacksand t3 check` | dry-run the rules against the pinned release, or any release with `--ref`, without building |
-| `blacksand t3 check --build` | also build, scan and smoke-test it, without installing |
+| `blacksand t3 check --typecheck` | Run the strip rules, dependency install, typechecks and both source host scans for intermediate edits. Packaging and runtime verification still require a full build. |
+| `blacksand t3 check --build` | Build, scan and exercise the app without installing. Isolated checks can reuse [compiler outputs](building/pipeline.md#incremental-compilation). |
+| `blacksand t3 check --no-cache` | Refresh the mirror for plain, typecheck and build checks, even for an exact local tag. With `--build`, recompile without reading or writing the check's compiler cache. The ordinary pnpm store still applies. |
+| `blacksand t3 upgrade --no-install --if-stranded --channel C --ref TAG --expect-sha SHA --json` | Verify once and raise only a stranded floating floor. See [verification](building/pipeline.md#diagnosing-a-failed-verification). |
 | `blacksand t3 check --floor` | dry-run the rules at every signed floor in `pin.json` (or one track's, with `--channel`). It checks every floor even if one can't be checked, then exits 3 if a floor fails, or 1 if none failed but one couldn't be checked. A floating floor that needs a rule fix is raised in the same PR with `upgrade --channel C --ref TAG --no-install`; a held channel's floor, or a security failure, is a maintainer's. The pre-push hook runs it when a push changes what `check` evaluates |
 | `blacksand t3 drift` | open what upstream changed under the features a build left out |
 | `blacksand t3 drift show ID --json` | show a held update's drift capsule: the trusted `host` fields, including `typecheck` (`failed`, or `not_run` when the final stripped configuration wasn't typechecked), and a short tainted `guest` excerpt |

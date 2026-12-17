@@ -521,7 +521,12 @@ export function scanForbidden(dirs, forbidden) {
     { needle, bytes: Buffer.from(needle.toLowerCase(), "latin1"), label: needle },
     { needle, bytes: Buffer.from(needle.toLowerCase(), "utf16le"), label: `${needle} (UTF-16)` },
   ]);
-  const overlap = Math.max(0, ...needles.map((n) => n.bytes.length)) - 1;
+  // Latin-1 maps each byte to one code unit, including NUL and unaligned UTF-16LE.
+  // One case-insensitive literal search can rule out a clean window. On a possible
+  // match retain the exact ASCII fold and report every label, including overlaps.
+  const literals = needles.map(({ bytes }) => Array.from(bytes, (b) => "\\x" + b.toString(16).padStart(2, "0")).join(""));
+  const possible = new RegExp(literals.join("|"), "i");
+  const overlap = Math.max(1, ...needles.map((n) => n.bytes.length)) - 1;
   const buffer = Buffer.alloc(CHUNK + overlap);
   const hits = [];
   const scanFile = (file) => {
@@ -532,9 +537,11 @@ export function scanForbidden(dirs, forbidden) {
       for (let position = 0; ; ) {
         const read = fs.readSync(fd, buffer, carried, CHUNK, position);
         const length = carried + read;
-        lowerAscii(buffer.subarray(carried), read);
         const window = buffer.subarray(0, length);
-        for (const n of needles) if (!found.has(n.label) && window.indexOf(n.bytes) !== -1) found.add(n.label);
+        if (possible.test(window.toString("latin1"))) {
+          lowerAscii(window, length);
+          for (const n of needles) if (!found.has(n.label) && window.indexOf(n.bytes) !== -1) found.add(n.label);
+        }
         if (read === 0) break;
         position += read;
         carried = Math.min(overlap, length);

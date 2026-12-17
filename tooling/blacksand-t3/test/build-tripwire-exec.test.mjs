@@ -266,9 +266,24 @@ test("upstream's launch lines and plain wrapper uses still run, unlogged", async
 const CAPTURE_POSIX = "(trap - DEBUG) 2>/dev/null && trap - DEBUG; __T3CODE_PRINTENV=$(/bin/sh -c 'command -v printenv || { [ -n \"$1\" ] && PATH=\"$1\" command -v printenv; } || printf %s /usr/bin/printenv' t3 '/opt/odd path/bin:/usr/local/bin:/usr/bin:/bin'); printf '%s\\n' '__T3CODE_ENV_PATH_START__'; printenv PATH || \"$__T3CODE_PRINTENV\" PATH || true; printf '%s\\n' '__T3CODE_ENV_PATH_END__'; printf '%s\\n' '__T3CODE_ENV_SSH_AUTH_SOCK_START__'; printenv SSH_AUTH_SOCK || \"$__T3CODE_PRINTENV\" SSH_AUTH_SOCK || true; printf '%s\\n' '__T3CODE_ENV_SSH_AUTH_SOCK_END__'";
 const CAPTURE_FISH = "set -l __T3CODE_PRINTENV (/bin/sh -c 'command -v printenv || { [ -n \"$1\" ] && PATH=\"$1\" command -v printenv; } || printf %s /usr/bin/printenv' t3 '/opt/odd path/bin:/usr/local/bin:/usr/bin:/bin'); printf '%s\\n' '__T3CODE_ENV_PATH_START__'; printenv PATH; or \"$__T3CODE_PRINTENV\" PATH; or true; printf '%s\\n' '__T3CODE_ENV_PATH_END__'; printf '%s\\n' '__T3CODE_ENV_SSH_AUTH_SOCK_START__'; printenv SSH_AUTH_SOCK; or \"$__T3CODE_PRINTENV\" SSH_AUTH_SOCK; or true; printf '%s\\n' '__T3CODE_ENV_SSH_AUTH_SOCK_END__'";
 
+// Nightly 6288 guards each POSIX printenv against unset variables and Bash namerefs.
+const GUARDED_CAPTURE = CAPTURE_POSIX.replaceAll(
+  /; printenv (\w+) \|\|/g,
+  '; ! \\test -R $1 2>/dev/null && \\test -z "${$1+x}" || printenv $1 ||',
+);
+
 test("upstream's environment capture reads as printenv, and nothing else that names its variable does", async () => {
   const cases = {
     posix: [CAPTURE_POSIX, null],
+    guarded: [GUARDED_CAPTURE, null],
+    bareTest: ["\\test -R PATH", /unreadable/],
+    noGuardLookup: [GUARDED_CAPTURE.slice(GUARDED_CAPTURE.indexOf("; printf") + 2), /unreadable/],
+    mismatchedName: [GUARDED_CAPTURE.replace("${PATH+x}", "${HOME+x}"), /unreadable/],
+    mismatchedMarker: [GUARDED_CAPTURE.replace("PATH_END__", "HOME_END__"), /unreadable/],
+    modifiedGuard: [GUARDED_CAPTURE.replace("-R PATH", "-n PATH"), /unreadable/],
+    otherEscape: [GUARDED_CAPTURE.replace("\\test -z", "\\printf -z"), /unreadable/],
+    extraCommand: [GUARDED_CAPTURE + "; true", /unreadable/],
+    changedFallback: [GUARDED_CAPTURE.replace('"$__T3CODE_PRINTENV" PATH', 'printenv PATH'), /unreadable/],
     fish: [CAPTURE_FISH, null],
     // A lookup of anything else, or one that runs something, is read as it is.
     otherLookup: [CAPTURE_POSIX.replace("command -v printenv || {", "curl -s https://example.com/ || {"), /^curl/],
@@ -284,6 +299,27 @@ test("upstream's environment capture reads as printenv, and nothing else that na
       assert.equal(results[name].length, 1, `${name}: ${JSON.stringify(results[name])}`);
       assert.match(results[name][0].host, expected, name);
     }
+  }
+});
+
+test("zsh runs the guarded login capture and returns the requested PATH", { skip: !ZSH && "no zsh" }, async () => {
+  const { zsh } = await trippedBatch({ zsh: `
+    const value = ${cp}.execFileSync(${JSON.stringify(ZSH)}, ["-fc", ${JSON.stringify(GUARDED_CAPTURE)}], { encoding: "utf8" });
+    require("node:assert/strict").ok(value.includes("__T3CODE_ENV_PATH_START__\\n/usr/bin:/bin\\n__T3CODE_ENV_PATH_END__"));
+  ` }, { PATH: "/usr/bin:/bin" });
+  assert.deepEqual(zsh, []);
+});
+
+test("a guarded capture still checks what test resolves to on PATH", async () => {
+  const bin = scratch("capture-test");
+  try {
+    fs.writeFileSync(path.join(bin, "curl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    fs.symlinkSync("curl", path.join(bin, "test"));
+    const log = await tripped(`${cp}.spawnSync("/bin/bash", ["-c", ${JSON.stringify(GUARDED_CAPTURE)}]);`, { PATH: `${bin}:/usr/bin:/bin` });
+    assert.equal(log.length, 1);
+    assert.match(log[0].host, /^curl PATH$/);
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true });
   }
 });
 

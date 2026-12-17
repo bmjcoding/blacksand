@@ -151,6 +151,12 @@ doesn't hold.
 
 ## Fixing a rule
 
+For a worktree, use its own CLI and follow the [drift playbook](../../../../.agents/skills/t3-rule-drift/SKILL.md).
+Follow the changed code through its callers, background actions and fallbacks before
+selecting an anchor. Use a [single verification](../building/pipeline.md#diagnosing-a-failed-verification)
+for a floating release with a known tag and SHA. The individual commands below
+remain available for diagnosis and manual review.
+
 1. Run `blacksand t3 drift` to see what upstream changed.
 2. Update the anchor in `tooling/blacksand-t3/lib/rules.mjs`. `blacksand t3 check` dry-runs
    the rules against the pinned release, or against any release with `--ref`, so you

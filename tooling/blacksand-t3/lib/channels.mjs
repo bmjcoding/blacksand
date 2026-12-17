@@ -97,3 +97,23 @@ export function floorLine({ channel, entry, result, error }) {
   if (result.needs !== "fix") return `${at}: fails (${why}); this needs a maintainer: don't change the rules, allowlists or floor for it`;
   return `${at}: fails (${why}); raise it in the same PR: ./tooling/blacksand-t3/bin/t3 upgrade --channel ${channel} --ref <verified tag> --no-install`;
 }
+
+/** A single locked no-install verification may repair only its own broken floating floor. */
+export function needsFloorRaise(reports, channel, sha) {
+  const target = reports.find((report) => report.channel === channel);
+  if (target?.entry.mode !== "floating") throw new Error("a floating floor is required for " + channel);
+  for (const report of reports) {
+    if (report.error) throw report.error;
+    if (!report.result || report.result.sha !== report.entry.floor.sha) {
+      throw Object.assign(new Error("floor result did not match its signed SHA"), { needs: "maintainer", reasonClass: "integrity_mismatch" });
+    }
+    if (report.result.ok === true) continue;
+    if (report !== target || report.result.needs !== "fix" || report.result.ok !== false ||
+        !["strict_rule_drift", "pnpm_pin_drift"].includes(report.result.reasonClass) || report.entry.floor.sha === sha) {
+      throw Object.assign(new Error(floorLine(report)), {
+        needs: report.result?.needs ?? "maintainer", reasonClass: report.result?.reasonClass ?? "build_error",
+      });
+    }
+  }
+  return !target.result.ok;
+}

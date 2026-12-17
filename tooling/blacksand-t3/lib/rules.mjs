@@ -280,6 +280,17 @@ export const makeRules = ({ updater }) => [
     ],
   },
   {
+    id: "server/wire-benchmark-tailnet-fixture",
+    why: "Use a reserved hostname of the same byte length for the wire benchmark's mock tailnet endpoint",
+    file: "apps/server/benchmarks/WireTransferBenchmarkLayers.integration.ts",
+    edits: [
+      {
+        find: '              { kind: "tailnet" as const, httpBaseUrl: "https://bench.ts.net/" },\n',
+        replace: '              { kind: "tailnet" as const, httpBaseUrl: "https://wire.invalid/" },\n',
+      },
+    ],
+  },
+  {
     id: "server/model-manifest-bundled-only",
     why: "Fetches model-manifest.json from raw.githubusercontent.com/pingdotgg; each rebuild ships the bundled copy",
     file: "apps/server/src/server.ts",
@@ -559,8 +570,8 @@ export const makeRules = ({ updater }) => [
           "  return config.environment.capabilities.npmReleaseLookup === true\n" +
           "    ? null\n" +
           "    : new ServerNpmReleaseError({\n" +
-          "        reason: m(\n" +
-          '          msg("This server does not support registry lookups. Update it before switching tracks."),\n' +
+          "        reason: msg(\n" +
+          '          "This server does not support registry lookups. Update it before switching tracks.",\n' +
           "        ),\n" +
           "      });\n",
         replace:
@@ -866,8 +877,8 @@ export const makeRules = ({ updater }) => [
         replace: "  void baseUrl;\n  return `${CLI_RELEASE_DEFAULT_BASE_URL}/v${version}`;",
       },
       {
-        find: "  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=100&page=${page}`;",
-        replace: "  return `${CLI_RELEASE_DEFAULT_BASE_URL}/releases?per_page=100&page=${page}`;",
+        find: "  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=${pageSize}&page=${page}`;",
+        replace: "  return `${CLI_RELEASE_DEFAULT_BASE_URL}/releases?per_page=${pageSize}&page=${page}`;",
       },
     ],
   },
@@ -1472,7 +1483,6 @@ export const makeRules = ({ updater }) => [
       {
         find:
           "    allowDowngrade: boolean,\n  ) {\n" +
-          "    yield* Ref.set(downloadCheckRef, null);\n" +
           "    const restoreDowngrade = yield* electronUpdater.allowDowngrade;\n" +
           "    if (allowDowngrade && !manualInstall) yield* electronUpdater.setAllowDowngrade(true);\n" +
           "    return yield* electronUpdater\n" +
@@ -1482,7 +1492,6 @@ export const makeRules = ({ updater }) => [
           "    allowDowngrade: boolean,\n" +
           "    reason?: string,\n" +
           "  ) {\n" +
-          "    yield* Ref.set(downloadCheckRef, null);\n" +
           "    const restoreDowngrade = yield* electronUpdater.allowDowngrade;\n" +
           "    if (allowDowngrade && !manualInstall) yield* electronUpdater.setAllowDowngrade(true);\n" +
           "    return yield* (\n" +
@@ -1498,6 +1507,22 @@ export const makeRules = ({ updater }) => [
       {
         find: /checkForUpdates\(\s*"channel-change",\s*"held"/,
         replace: (call) => call,
+      },
+      // An offline poll can still find a local offer. Downloading it would run a networked build.
+      {
+        find:
+          "    const state = yield* Ref.get(updateStateRef);\n" +
+          '    if (state.status === "available" && state.availableVersion !== previousInstallTarget) {\n' +
+          "      yield* downloadAvailableUpdate(false);\n" +
+          "    }\n",
+        replace: "",
+      },
+      { find: "  let previousInstallTarget: string | undefined;\n", replace: "" },
+      {
+        find:
+          "      // During the install grace period the old app may still be running.\n" +
+          "      previousInstallTarget = Option.getOrUndefined(notAppliedInstall.version);\n",
+        replace: "",
       },
     ],
   },
@@ -1600,6 +1625,33 @@ export const makeRules = ({ updater }) => [
         replace: '{ current: "blacksand-t3", legacy: "blacksand-t3-legacy" }',
       },
     ],
+  },
+
+  {
+    id: "desktop/no-windows-path-reader",
+    why: "Use the default absent registry reader on macOS and Linux so the desktop bundle never imports koffi",
+    file: "apps/desktop/src/main.ts",
+    edits: [
+      { find: 'import { WindowsPathRegistry, makeWindowsPathReader } from "@t3tools/shared/shell";\n', replace: "" },
+      {
+        find:
+          "const layerDesktopShellEnvironment = DesktopShellEnvironment.layer.pipe(\n" +
+          "  Layer.provide(\n" +
+          "    Layer.succeed(\n" +
+          "      WindowsPathRegistry,\n" +
+          '      makeWindowsPathReader(() => import("koffi")),\n' +
+          "    ),\n" +
+          "  ),\n" +
+          ");\n",
+        replace: "const layerDesktopShellEnvironment = DesktopShellEnvironment.layer;\n",
+      },
+    ],
+  },
+  {
+    id: "desktop/no-koffi-packages",
+    why: "Keep the Windows registry reader's native packages out of the desktop stage",
+    file: "scripts/lib/desktop-external-packages.ts",
+    edits: [{ find: '  "koffi",\n  "@koromix/",\n', replace: "" }],
   },
 
   // ----------------------------------------- speech (server & packager only) --
@@ -1760,6 +1812,134 @@ export const makeRules = ({ updater }) => [
   },
 
   // ----------------------------------------- optional functional features --
+  {
+    id: "build/parallel-targets",
+    why: "Only remove the desktop task's server prerequisite if the root command still requests both builds",
+    file: "package.json",
+    edits: [
+      {
+        find: '"build:desktop": "vp run --filter @t3tools/desktop --filter t3 build"',
+        replace: '"build:desktop": "vp run --filter @t3tools/desktop --filter t3 build"',
+      },
+    ],
+  },
+  {
+    id: "build/parallel-monitor",
+    why: "Compile the locked Rust monitor while building the JS bundles, outside the app resource copy",
+    file: "scripts/build-desktop-artifact.ts",
+    edits: [
+      {
+        find: `  const spawnCommand = yield* resolveSpawnCommand("vp", ["run", "build:desktop"]);`,
+        replace: `  const desktopReady = process.env.BLACKSAND_T3_REUSE_DESKTOP === "1";
+  const joinOnly = desktopReady && process.env.BLACKSAND_T3_REUSE_SERVER === "1" && process.env.BLACKSAND_T3_REUSE_WEB === "1";
+  const spawnCommand = joinOnly
+    ? yield* resolveSpawnCommand("node", ["apps/server/scripts/cli.ts", "build", "--bundle-ready"])
+    : yield* resolveSpawnCommand("vp", desktopReady ? ["run", "--filter", "t3", "build"] : ["run", "build:desktop"]);`,
+      },
+      {
+        find: `  if (!options.skipBuild) {
+    yield* Effect.log("[desktop-artifact] Building desktop/server/web artifacts...");
+    yield* buildDesktopBundlesUnlocked(repoRoot, appVersion, options.verbose);
+  }`,
+        replace: `  const monitorRoot = path.join(stageRoot, "blacksand-native");
+  yield* Effect.log("[desktop-artifact] Building desktop/server/web artifacts and resource monitor...");
+  yield* Effect.all([
+    options.skipBuild ? Effect.void : buildDesktopBundlesUnlocked(repoRoot, appVersion, options.verbose),
+    stageResourceMonitor({
+      repoRoot,
+      stageResourcesDir: monitorRoot,
+      platform: options.platform,
+      arch: options.arch,
+      verbose: options.verbose,
+    }),
+  ], { concurrency: 2 });`,
+      },
+      {
+        find: `  yield* stageResourceMonitor({
+    repoRoot,
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });`,
+        replace: `  const monitorDestination = path.join(stageResourcesDir, "resource-monitor");
+  yield* fs.remove(monitorDestination, { recursive: true, force: true });
+  yield* fs.rename(path.join(monitorRoot, "resource-monitor"), monitorDestination);`,
+      },
+    ],
+  },
+  {
+    id: "build/parallel-desktop",
+    why: "The desktop compiler reads source and writes dist-electron independently of the server and web outputs",
+    file: "apps/desktop/vite.config.ts",
+    edits: [
+      {
+        find: `"node scripts/build-browser-secret.mjs && node scripts/build-preview-annotation-css.mjs && vp pack",
+        dependsOn: ["t3#build"],
+        cache: false,`,
+        replace: `"node scripts/build-browser-secret.mjs && node scripts/build-preview-annotation-css.mjs && vp pack",
+        cache: false,`,
+      },
+    ],
+  },
+  {
+    id: "build/parallel-server",
+    why: "Join fresh server and web builds before the server CLI copies the web client into dist",
+    file: "apps/server/vite.config.ts",
+    edits: [
+      {
+        find: `        build: {
+          command: "node scripts/cli.ts build",
+          dependsOn: ["@t3tools/web#build"],
+          cache: false,`,
+        replace: `        "blacksand-server": {
+          command: "node --run build:bundle",
+          cache: false,
+        },
+        build: {
+          command: "node scripts/cli.ts build --bundle-ready",
+          dependsOn: [
+            ...(process.env.BLACKSAND_T3_REUSE_WEB === "1" ? [] : ["@t3tools/web#build"]),
+            ...(process.env.BLACKSAND_T3_REUSE_SERVER === "1" ? [] : ["blacksand-server"]),
+          ],
+          cache: false,`,
+      },
+    ],
+  },
+  {
+    id: "build/parallel-client-copy",
+    why: "The desktop task graph runs the same server compiler as a prerequisite, keep standalone CLI builds intact",
+    file: "apps/server/scripts/cli.ts",
+    edits: [
+      {
+        find: `const buildCmd = Command.make(
+  "build",
+  {`,
+        replace: `const buildCmd = Command.make(
+  "build",
+  {
+    bundleReady: Flag.Boolean("bundle-ready").pipe(Flag.withDefault(false)),`,
+      },
+      {
+        find: `      yield* Effect.log("[cli] Running tsdown...");
+      yield* runCommand(
+        ChildProcess.make(process.execPath, ["--run", "build:bundle"], {`,
+        replace: `      if (!config.bundleReady) yield* runCommand(
+        ChildProcess.make(process.execPath, ["--run", "build:bundle"], {`,
+      },
+    ],
+  },
+  {
+    id: "build/parallel-web",
+    why: "Avoid computing gzip size estimates for local bundles during parallel compilation",
+    file: "apps/web/vite.config.ts",
+    edits: [
+      {
+        find: '    build: {\n      outDir: "dist",\n      emptyOutDir: true,',
+        replace: '    build: {\n      reportCompressedSize: false,\n      outDir: "dist",\n      emptyOutDir: true,',
+      },
+    ],
+  },
   {
     id: "desktop/stage-pin-patched",
     why: "Pin patched dependencies in the lockfile-free stage install",

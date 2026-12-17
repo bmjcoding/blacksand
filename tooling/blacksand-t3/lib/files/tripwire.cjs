@@ -528,6 +528,21 @@ const SHELL_VARIABLES = new Set(["export", "declare", "typeset", "local", "reado
 const PRINTENV_LOOKUP =
   /^((?:\(trap - DEBUG\) 2>\/dev\/null && trap - DEBUG; )?)(?:__T3CODE_PRINTENV=\$\(|set -l __T3CODE_PRINTENV \()\/bin\/sh -c 'command -v printenv \|\| \{ \[ -n "\$1" \] && PATH="\$1" command -v printenv; \} \|\| printf %s \/usr\/bin\/printenv' t3 '((?:[^']|'\\'')*)'\); /;
 
+// Nightly 6288 escapes test to suppress aliases. Only read it as test inside
+// complete, matching POSIX capture blocks. The normal command checks still
+// inspect both tests and both printenv calls. Never change what the shell runs.
+function readCaptureGuards(body) {
+  const commands = body.split("; ");
+  if (commands.length % 3 !== 0) return body;
+  for (let i = 0; i < commands.length; i += 3) {
+    const name = /^printf '%s\\n' '__T3CODE_ENV_([A-Za-z_][A-Za-z0-9_]*)_START__'$/.exec(commands[i])?.[1];
+    if (!name || commands[i + 2] !== `printf '%s\\n' '__T3CODE_ENV_${name}_END__'`) return body;
+    const guard = `! \\test -R ${name} 2>/dev/null && \\test -z "\${${name}+x}" || `;
+    if (commands[i + 1] !== `${guard}printenv ${name} || "$__T3CODE_PRINTENV" ${name} || true`) return body;
+  }
+  return body.replaceAll("\\test ", "test ");
+}
+
 /** `line` with upstream's printenv lookup read as what it runs, or `line` as it is. */
 function printenvLookupRead(line, ctx) {
   const match = PRINTENV_LOOKUP.exec(line);
@@ -535,7 +550,9 @@ function printenvLookupRead(line, ctx) {
   const fallback = match[2].replaceAll("'\\''", "'");
   if (networkCommand(["printenv", "PATH"], { ...ctx, lookup: undefined, env: { ...(ctx.env ?? process.env), PATH: fallback } }) ||
       networkCommand(["/usr/bin/printenv", "PATH"], ctx)) return line;
-  const rest = line.slice(match[0].length).replaceAll('"$__T3CODE_PRINTENV" ', "printenv ");
+  const body = line.slice(match[0].length);
+  const posix = match[0].startsWith("__T3CODE_PRINTENV=$(", match[1].length) && /^(bash|zsh|sh|ksh|dash|ash)$/.test(ctx.shell);
+  const rest = (posix ? readCaptureGuards(body) : body).replaceAll('"$__T3CODE_PRINTENV" ', "printenv ");
   return rest.includes("__T3CODE_PRINTENV") ? line : match[1] + rest;
 }
 
