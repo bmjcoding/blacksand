@@ -26,7 +26,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { MIN_AGE_DAYS, ageText, lockPackages } from "./gates.mjs";
+import { addOverrides, readOverrides } from "./overrides.mjs";
+import { planRepairs } from "./repairs.mjs";
+import { decodeIndex, requireSafe } from "./protection.mjs";
+import { MIN_AGE_DAYS, ageText, lockPackages, lockIdentities } from "./gates.mjs";
 import { parseLockfile } from "./lockfile.mjs";
 import { verifiedPnpm } from "./pnpm.mjs";
 import { checkResolution, localSources } from "./resolution.mjs";
@@ -215,24 +218,47 @@ export async function guardedInstall(dir, env = process.env, { installer = () =>
   const yaml = path.join(dir, "pnpm-workspace.yaml");
   const config = fs.existsSync(yaml) ? fs.readFileSync(yaml, "utf8") : "";
   // Settings that would loosen the check: upstream setting them itself means it changed how it stages.
-  const loosening = /^(?:minimumReleaseAge\w*|trustLockfile|ignoreScripts|dangerouslyAllowAllBuilds|registry|registries)\s*:/m.exec(config);
+  const loosening = /^(?:minimumReleaseAge\w*|trustLockfile|ignoreScripts|dangerouslyAllowAllBuilds|registry|registries|pnpmfile|globalPnpmfile|ignorePnpmfile)\s*:/m.exec(config);
   if (loosening) throw new Error(`upstream's staged pnpm-workspace.yaml now sets ${loosening[0].replace(/\s*:$/, "")}; update lib/stage-install.mjs`);
   const widened = widenedBuilds(config);
   if (widened.length) throw new Error(`upstream's staged pnpm-workspace.yaml lets ${widened.join(", ")} run install scripts, outside the desktop build's (lib/rules.mjs DESKTOP_BUILD_SCRIPTS); update lib/stage-install.mjs`);
   const verified = fs.readFileSync(env.BLACKSAND_T3_VERIFIED_LOCK, "utf8");
-  fs.writeFileSync(yaml, `${config.replace(/\n*$/, "\n")}${releaseAgeConfig(lockPackages(verified))}`);
+  const hook = fileURLToPath(new URL("./stage-preferences.mjs", import.meta.url));
+  fs.writeFileSync(yaml, `${config.replace(/\n*$/, "\n")}pnpmfile: ${JSON.stringify(hook)}\n${releaseAgeConfig(lockPackages(verified))}`);
   // The pinned pnpm, and whatever it runs, without these shims in the way.
   const childEnv = { ...env, PATH: (env.PATH ?? "").split(":").filter((p) => path.resolve(p) !== path.resolve(env.BLACKSAND_T3_SHIM_DIR)).join(":") };
   const step = (args, what) => {
     const result = runReal("pnpm", installer(), args, { cwd: dir, env: childEnv });
     if (result.status !== 0) throw new Error(`${what} failed (${result.status ?? result.signal})`);
   };
-  step(["install", "--prod", "--lockfile-only", "--ignore-scripts"], "resolving the staged production install");
-  const lock = fs.readFileSync(path.join(dir, "pnpm-lock.yaml"), "utf8");
-  const { packages, added } = await checkResolution(verified, lock, { what: "the staged production install" });
-  // The stage is the packager's scratch folder, no commit's tree: nothing may install from it.
-  const local = localSources(parseLockfile(lock)).filter(({ where }) => where !== ".");
-  if (local.length) throw new Error(`the staged production install would install ${local.map(({ what }) => what).join(", ")} from the stage itself, which no check covers`);
+  const index = decodeIndex(fs.readFileSync(path.join(path.dirname(env.BLACKSAND_T3_VERIFIED_LOCK), "advisories.gz")));
+  const resolve = async (repairs = []) => {
+    step(["install", "--prod", "--lockfile-only", "--ignore-scripts"], "resolving the staged production install");
+    const lock = fs.readFileSync(path.join(dir, "pnpm-lock.yaml"), "utf8");
+    const { packages, added } = await checkResolution(verified, lock, {
+      overrides: [...readOverrides(), ...repairs], what: "the staged production install",
+    });
+    for (const pkg of JSON.parse(env.BLACKSAND_T3_REPAIRED ?? "[]")) {
+      if (packages.has(pkg)) throw new Error("Repaired dependency reappeared in staging: " + pkg);
+    }
+    // The stage is scratch space. No commit backs a local dependency here.
+    const local = localSources(parseLockfile(lock)).filter(({ where }) => where !== ".");
+    if (local.length) throw new Error(`the staged production install would install ${local.map(({ what }) => what).join(", ")} from the stage itself, which no check covers`);
+    return { lock, packages, added };
+  };
+  let resolved = await resolve();
+  // Only a production-only addition can require another resolution. Bound it
+  // to one scriptless pass and verify the resulting graph from scratch.
+  if (resolved.added.length) {
+    const { repairs } = await planRepairs(resolved.lock, index, { only: new Set(resolved.added) });
+    if (repairs.length) {
+      const settings = "\n" + fs.readFileSync(yaml, "utf8");
+      fs.writeFileSync(yaml, addOverrides(/^overrides:/m.test(settings) ? settings : settings + "\noverrides:\n", repairs));
+      resolved = await resolve(repairs);
+    }
+  }
+  const { lock, packages, added } = resolved;
+  requireSafe(lockIdentities(lock), index);
   step(["install", "--prod", "--frozen-lockfile"], "installing the checked staged lockfile");
   if (fs.readFileSync(path.join(dir, "pnpm-lock.yaml"), "utf8") !== lock) throw new Error(`installing ${dir} changed the lockfile it checked`);
   const digest = stageDigest(dir);

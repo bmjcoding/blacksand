@@ -11,7 +11,8 @@ export const EVENT_PREFIX = "blacksand:event ";
 // The owner reports release and registry checks. Only the four steps marked
 // build can come from the isolated worker. The app embeds these step names.
 export const STEPS = [
-  { step: "fetching upstream", percent: 0 },
+  { step: "checking security advisories", percent: 0 },
+  { step: "fetching upstream", percent: 4 },
   { step: "verifying the pin", percent: 5 },
   { step: "checking registry clock", percent: 6 },
   { step: "reading dependency lockfile", percent: 7 },
@@ -97,6 +98,10 @@ export function progress(step, counts) {
   if (!event) throw new Error(`not an update step: ${step}`);
   if (step === "fetching upstream") reached = -1;
   let detail = "";
+  if (step === "checking security advisories" && counts) {
+    Object.assign(event, counts, { percent: Math.floor(4 * counts.completed / counts.total) });
+    detail = " " + counts.completed + "/" + counts.total;
+  }
   if (step === "verifying dependencies" && counts) {
     const { completed, total, cached } = counts;
     const span = PERCENT.get("applying strip rules") - event.percent - 1;

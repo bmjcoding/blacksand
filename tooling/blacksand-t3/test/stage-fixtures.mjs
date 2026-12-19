@@ -1,3 +1,4 @@
+import { gzipSync as gzipIndex } from "node:zlib";
 // Shared by the staged-install tests: a stage folder with a fake vp, the lockfiles it
 // resolves, and a way to run the guard quietly.
 import * as fs from "node:fs";
@@ -42,6 +43,7 @@ export function lockfile(packages) {
  */
 export function fakeStage(resolved = lockfile(["is-number@7.0.0"]), installed = { "is-number": "7.0.0" }) {
   const root = scratch("root");
+  fs.writeFileSync(path.join(root, "advisories.gz"), gzipIndex("[]"));
   const app = path.join(root, "t3code-desktop-mac-stage-x", "app");
   fs.mkdirSync(app, { recursive: true });
   fs.writeFileSync(path.join(app, "package.json"), '{"name":"blacksand-t3","dependencies":{"is-number":"^7.0.0"}}\n');

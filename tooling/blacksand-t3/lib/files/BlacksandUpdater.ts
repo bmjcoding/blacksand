@@ -293,10 +293,10 @@ export const make = ElectronUpdater.ElectronUpdater.of({
               const step = buildStepOf(event.step);
               if (step) lastStep = step;
               const { completed, total } = event;
-              const label = step === "verifying dependencies" &&
+              const label = (step === "verifying dependencies" || step === "checking security advisories") &&
                 typeof completed === "number" && Number.isSafeInteger(completed) &&
                 typeof total === "number" && Number.isSafeInteger(total) && completed >= 0 && completed <= total && total > 0
-                ? `Verifying dependencies (${completed} of ${total})`
+                ? `${step === "checking security advisories" ? "Downloading advisories" : "Verifying dependencies"} (${completed} of ${total})`
                 : step;
               emitter.emit("download-progress", { percent: event.percent, step: label });
             }

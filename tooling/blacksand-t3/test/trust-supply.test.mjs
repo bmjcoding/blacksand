@@ -96,7 +96,7 @@ test("dependency ages: invalid or missing publish times are unknown, never old",
   await assert.rejects(dependencyAgeGate([], [], { minDays: Number.NaN }), /non-negative number/);
 });
 
-test("a dependency under a commented packages header is still age-checked, and publisher changes emit soft advisories without blocking", async (t) => {
+test("a dependency under a commented packages header is still age-checked, and publisher changes require review", async (t) => {
   const calls = mockFetch(t, {
     [registry("trust-fresh")]: () =>
       json({
@@ -117,7 +117,7 @@ test("a dependency under a commented packages header is still age-checked, and p
   assert.deepEqual(gate.young.map((y) => y.pkg), ["trust-fresh@1.0.0"]);
   assert.equal(calls.length, 1);
 
-  // Same package aged > 24 h passes, reporting the publisher change as a non-blocking advisory.
+  // Publisher changes still block after the minimum age.
   mockFetch(t, {
     [registry("trust-aged")]: () =>
       json({
@@ -133,7 +133,7 @@ test("a dependency under a commented packages header is still age-checked, and p
     lock(["  trust-aged@1.0.0: {resolution: {integrity: sha512-ok}}"]),
     { now: NOW },
   );
-  assert.equal(aged.ok, true);
+  assert.equal(aged.ok, false);
   assert.equal(aged.advisories.length, 1);
   assert.match(aged.advisories[0].notes.join(), /new publisher/);
 });

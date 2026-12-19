@@ -4,21 +4,20 @@
 // and starts the real CLI; the location rules themselves are checked in
 // install-config.test.mjs.
 import * as fs from "node:fs";
+import { copyRuntime } from "./copy-runtime.mjs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 
-const REPO = fs.realpathSync(path.dirname(path.dirname(new URL(import.meta.url).pathname)));
 
 /** A scratch clone (bin/ and lib/), a home, and every location in the scratch folder. */
 function clone() {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3b-config-")));
   const repo = path.join(dir, "repo/tooling/blacksand-t3");
   fs.mkdirSync(repo, { recursive: true });
-  fs.cpSync(new URL("../../../src/trust", import.meta.url), path.join(dir, "repo/src/trust"), { recursive: true });
-  for (const part of ["bin", "lib"]) fs.cpSync(path.join(REPO, part), path.join(repo, part), { recursive: true });
+  copyRuntime(repo);
   const home = path.join(dir, "home");
   fs.mkdirSync(home, { mode: 0o700 });
   const launcher = path.join(repo, "bin", "t3");

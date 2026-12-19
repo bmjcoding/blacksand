@@ -254,6 +254,12 @@ test("durable ledger rejects tag rewrites and silent downgrades; activation rece
     assert.equal(computePolicyDigest({ componentRoot: mockComp, repoRoot: mockRepo }), pd1);
     const roots = { componentRoot: mockComp, repoRoot: mockRepo };
     const compiler = computeCompilerDigest(roots);
+    const policy = path.join(mockRepo, "tooling/everblack/policy.mjs");
+    fs.mkdirSync(path.dirname(policy));
+    fs.writeFileSync(policy, "export const policy = 1;");
+    assert.notEqual(computePolicyDigest(roots), pd1);
+    assert.notEqual(computeCompilerDigest(roots), compiler);
+    fs.unlinkSync(policy);
     fs.mkdirSync(path.join(mockComp, "lib", "files"));
     fs.writeFileSync(path.join(mockComp, "lib", "rules.mjs"), "export const r = 2;\n");
     fs.writeFileSync(path.join(mockComp, "lib", "files", "blacksand.css"), "body {}\n");

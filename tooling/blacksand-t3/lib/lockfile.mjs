@@ -87,6 +87,7 @@ export function parseLockfile(text) {
   const deps = new Map();
   const edges = new Map();
   const importers = new Map();
+  const constraints = new Map(), patched = new Map();
   const links = [];
   for (const [index, doc] of docs.entries()) {
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("pnpm-lock.yaml: a document isn't a mapping");
@@ -96,6 +97,7 @@ export function parseLockfile(text) {
       if (typeof value !== "object" || Array.isArray(value)) throw new Error(`pnpm-lock.yaml: ${name} isn't a mapping`);
       return value;
     };
+    for (const [key, hash] of Object.entries(section("patchedDependencies"))) patched.set(key, hash);
     for (const [key, info] of Object.entries(section("packages"))) {
       splitPackage(key);
       if (resolutions.has(key) && JSON.stringify(resolutions.get(key)) !== JSON.stringify(info?.resolution ?? null)) {
@@ -105,6 +107,7 @@ export function parseLockfile(text) {
       resolutions.set(key, info?.resolution ?? null);
     }
     for (const [key, snapshot] of Object.entries(section("snapshots"))) {
+      if (key.includes("(patch_hash=") && !patched.has(withoutPeers(key))) patched.set(withoutPeers(key), null);
       const named = new Map();
       for (const field of DEP_FIELDS.filter((f) => f !== "devDependencies")) {
         for (const [name, ref] of Object.entries(snapshot?.[field] ?? {})) {
@@ -122,7 +125,14 @@ export function parseLockfile(text) {
         for (const [name, ref] of Object.entries(importer?.[field] ?? {})) {
           const target = snapshotKey(name, ref);
           named.set(`${field} ${name}`, target);
-          if (target) roots.push(target);
+          if (target) {
+            roots.push(target);
+            const pkg = withoutPeers(target);
+            let range = ref?.specifier;
+            if (range?.startsWith?.("catalog:")) range = doc.catalogs?.[range.slice(8) || "default"]?.[name]?.specifier;
+            if (!constraints.has(pkg)) constraints.set(pkg, []);
+            constraints.get(pkg).push(range);
+          }
           else links.push({ importer: where, name, target: linkTarget(where, ref, name) });
         }
       }
@@ -134,7 +144,7 @@ export function parseLockfile(text) {
     if (!deps.has(key)) throw new Error(`pnpm-lock.yaml refers to ${key}, which it has no snapshot of`);
     if (!packages.has(withoutPeers(key))) throw new Error(`pnpm-lock.yaml refers to ${key}, which its packages don't list`);
   }
-  return { packages, roots, deps, resolutions, importers, edges, links };
+  return { packages, roots, deps, resolutions, importers, edges, links, constraints, patched };
 }
 
 /**

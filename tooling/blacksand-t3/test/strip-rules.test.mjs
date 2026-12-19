@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { checkSourceHosts } from "../lib/build.mjs";
 import { featureIndex } from "../lib/features.mjs";
 import { makeRules } from "../lib/rules.mjs";
 import { applyRules, findAbsentViolations } from "../lib/strip-engine.mjs";
@@ -146,6 +147,52 @@ test("packages/tailscale never mutates Tailscale Serve configuration", () => {
   assert.doesNotMatch(out, /runTailscaleCommand\(/);
   assert.match(out, /blacksandRefuseTailscaleServe/);
   assert.equal(index.get("server/no-tailscale-serve-config"), undefined);
+});
+
+test("only reviewed client story URLs get reserved names and the host scan still blocks changes", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3-story-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const client = path.join(root, "packages/client-runtime");
+  for (const dir of ["apps/web", "apps/server", "apps/desktop", "packages/client-runtime/src"]) {
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+  }
+  const fixes = rules.filter((rule) => rule.id.startsWith("client/story-"));
+  const strip = () => assert.deepEqual(quiet(() => applyRules(root, fixes)), []);
+  strip(); // The signed floor predates these stories.
+  const examples = {
+    Authorization: ["http://100.101.102.90:3773", "ws://192.168.1.77:3773"],
+    ConnectionLifecycle: ["http://192.168.1.50:3773", "http://100.101.102.50:3773"],
+    Onboarding: ["http://192.168.1.40:3773", "ws://192.168.1.98:3773"],
+    RpcSession: ["http://192.168.1.99:3773"],
+    PullRequests: ["https://github.example.com/external/oss/pull/9"],
+    PullRequestsHelper: ["https://github.example.com/acme/web/pull/1", "https://github.example.com/external/oss/pull/9"],
+    ServerLifecycle: ["https://mcp.linear.app/v1", "https://mcp.linear.app/v2"],
+  };
+  fs.mkdirSync(path.join(client, "stories"));
+  fs.mkdirSync(path.join(client, "testkit/story"), { recursive: true });
+  const helper = path.join(client, "testkit/story/PullRequests.ts");
+  const file = (name) => name === "PullRequestsHelper" ? helper : path.join(client, "stories", name + ".story.ts");
+  for (const [name, urls] of Object.entries(examples)) fs.writeFileSync(file(name), JSON.stringify(urls));
+  strip();
+  for (const [name, urls] of Object.entries(examples)) {
+    const expected = urls.map((url) => url.replace(new URL(url).hostname, new URL(url).hostname + ".invalid"));
+    assert.deepEqual(JSON.parse(fs.readFileSync(file(name), "utf8")), expected);
+  }
+  assert.deepEqual(checkSourceHosts(root, new Set()), []);
+  const changed = '"https://github.example.com/acme/web/pull/10"';
+  fs.writeFileSync(helper, changed);
+  fs.writeFileSync(file("PullRequests"), '"https://github.example.com/acme/web/pull/1"');
+  fs.writeFileSync(file("ServerLifecycle"), '["https://mcp.linear.app/v3","https://other.dev/v1"]');
+  fs.writeFileSync(file("Other"), '"https://github.example.com/external/oss/pull/9"');
+  fs.writeFileSync(path.join(client, "src", "RpcSession.story.ts"), '"http://192.168.1.99:3773"');
+  strip();
+  assert.equal(fs.readFileSync(helper, "utf8"), changed);
+  assert.equal(fs.readFileSync(file("PullRequests"), "utf8"), '"https://github.example.com/acme/web/pull/1"');
+  assert.throws(() => checkSourceHosts(root, new Set()), (error) => {
+    assert.equal(error.needs, "maintainer");
+    assert.deepEqual(error.hosts.map(({ host }) => host), ["192.168.1.99", "github.example.com", "mcp.linear.app", "other.dev"]);
+    return true;
+  });
 });
 
 test("only the wire benchmark's mock tailnet endpoint gets a same-length reserved host", () => {

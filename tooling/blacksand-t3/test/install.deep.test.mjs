@@ -12,6 +12,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { copyRuntime } from "./copy-runtime.mjs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -182,8 +183,7 @@ function clone(extraEnv = {}) {
   const dir = tmp();
   const repo = path.join(dir, "repo/tooling/blacksand-t3");
   fs.mkdirSync(repo, { recursive: true });
-  fs.cpSync(new URL("../../../src/trust", import.meta.url), path.join(dir, "repo/src/trust"), { recursive: true });
-  for (const part of ["bin", "lib"]) fs.cpSync(path.join(ROOT, part), path.join(repo, part), { recursive: true });
+  copyRuntime(repo);
   const home = path.join(dir, "home");
   fs.mkdirSync(home, { mode: 0o700 });
   const tools = path.join(dir, "tools");
@@ -460,8 +460,7 @@ test("lib/builder.mjs starts every command as the build account in /, wherever t
   const l = layout();
   // A copy of bin/ and lib/, so nothing here writes the repository's state/.
   const repo = path.join(l.dir, "repo/tooling/blacksand-t3");
-  fs.cpSync(new URL("../../../src/trust", import.meta.url), path.join(l.dir, "repo/src/trust"), { recursive: true });
-  for (const part of ["bin", "lib"]) fs.cpSync(path.join(ROOT, part), path.join(repo, part), { recursive: true });
+  copyRuntime(repo);
   const helper = path.join(l.dir, "helper.mjs");
   fs.writeFileSync(
     helper,

@@ -37,7 +37,16 @@ export const unexpectedBuildMessage = (what, build, expected) =>
  * Returns { ref, sha, staged, from: "target" | "pending" }, or null.
  */
 export function pollOffer({ current, pending, target, rules }) {
+  // A rebuild of the currently installed SHA can itself be superseded.
+  const repaired = Boolean(current.installedAt && pending?.repairOf === current.installedAt && pending.sha === current.sha);
+  if (target?.awaitingCheck) return null;
+  if (pending?.repairOf && !repaired) pending = null;
+  if (target?.held?.length && target.sha === current.sha) {
+    if (!target.repair && !repaired) return null;
+    if (target.held.some(h => h.sha === current.sha || h.reasonClass === "policy_held")) return null;
+  }
   const built = (record, sha) => Boolean(rules) && record?.sha === sha && record.blacksand === rules;
+  if (target?.repair && !repaired) return { ref: target.ref, sha: target.sha, staged: false, from: "target" };
   if (target && target.sha !== current.sha) return { ref: target.ref, sha: target.sha, staged: built(pending, target.sha), from: "target" };
   if (!pending || !(pending.stagedAt > (current.installedAt ?? "")) || (target && pending.sha !== target.sha)) return null;
   const staged = built(pending, pending.sha);
@@ -66,7 +75,7 @@ export const staleRulesProblem = (pending, rules) =>
 export function buildStateLine({ current, pending, head }) {
   if (!current?.sha || !head || current.blacksand === head) return null;
   const from = current.blacksand ? `blacksand ${short(current.blacksand)}` : "an unrecorded blacksand commit";
-  const next = pending?.blacksand === head ? "a build from it is staged and installs when the app restarts" : "it isn't built yet; blacksand t3 update builds it";
+  const next = pending?.blacksand === head ? "a build from it is staged for recheck on restart" : "it isn't built yet; blacksand t3 update builds it";
   return `this clone: at ${short(head)}, but the installed build is from ${from}: ${next}`;
 }
 

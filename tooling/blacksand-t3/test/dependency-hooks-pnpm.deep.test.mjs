@@ -1,10 +1,7 @@
-// node --test test/*.test.mjs, with BLACKSAND_T3_REAL_PNPM=<the pinned pnpm
-// binary> (as test/pinned-pnpm.test.mjs takes it): the real pnpm against a local
-// registry, for the two ways an upstream release could let a package outside the
-// desktop build's script list (lib/rules.mjs DESKTOP_BUILD_SCRIPTS) run a hook its
-// tarball hides from npm's metadata. The gate reads every tarball, so WORK's
-// install never gets that far; the staged install refuses the wider list itself.
-// hidden-hook@1.1.0's preinstall only writes a marker under this test's temp folder.
+// Exercise the pinned pnpm against an isolated local registry. The tarball
+// includes an install script missing from registry metadata. Its only effect
+// is a marker in the fixture's temp directory.
+import { gzipSync as gzipIndex } from "node:zlib";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -14,7 +11,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
 
-import { dependencyAgeGate } from "../lib/gates.mjs";
+import { planRepairs } from "../lib/repairs.mjs";
+import { addOverrides } from "../lib/overrides.mjs";
+import { checkResolution } from "../lib/resolution.mjs";
+import { dependencyAgeGate, validateInventory, lockIdentities } from "../lib/gates.mjs";
 import { PNPM_ENV, verifiedPnpm } from "../lib/pnpm.mjs";
 import { DESKTOP_BUILD_SCRIPTS, desktopBuildsOnly } from "../lib/rules.mjs";
 import { guardedInstall } from "../lib/stage-install.mjs";
@@ -66,15 +66,6 @@ async function world() {
     worker.once("message", resolve);
     worker.once("error", reject);
   });
-  const fetch = globalThis.fetch;
-  const npm = "https://registry.npmjs.org";
-  globalThis.fetch = async (url) => {
-    const u = String(url);
-    if (u === `${npm}/${NAME}`) return new Response(JSON.stringify(meta(npm)));
-    if (u === `${npm}/${NAME}/-/${NAME}-1.0.0.tgz`) return new Response(old.bytes);
-    if (u === `${npm}/${NAME}/-/${NAME}-1.1.0.tgz`) return new Response(hidden.bytes);
-    return new Response("missing", { status: 404 });
-  };
   const pnpm = verifiedPnpm({ file: REAL, rootOwned: false });
   // pnpm's own home, store and caches stay in this test's temp folder, never the account's.
   fs.mkdirSync(path.join(dir, "home"));
@@ -89,11 +80,10 @@ async function world() {
       child.on("close", (status) => (clearTimeout(timer), resolve({ status, out })));
     });
   const close = async () => {
-    globalThis.fetch = fetch;
     await worker.terminate();
     fs.rmSync(dir, { recursive: true, force: true });
   };
-  return { dir, marker, registry, pnpm, env, run, close, base: `lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages:\n  ${NAME}@1.0.0: {resolution: {integrity: ${old.integrity}}}\n` };
+  return { dir, marker, registry, pnpm, env, run, close, meta: () => meta(registry) };
 }
 
 /** A project asking for hidden-hook@1.1.0, with the desktop build's allowBuilds rule applied. */
@@ -106,37 +96,33 @@ function project(w, name, files = {}) {
   return dir;
 }
 
-test("real pnpm: a pnpmfile's updateConfig that lets hidden-hook run scripts doesn't get its hidden preinstall past the gate", { skip }, async () => {
+test("real pnpm: workspace hooks cannot widen script permissions during resolution or installation", { skip }, async () => {
   assert.ok(!DESKTOP_BUILD_SCRIPTS.has(NAME));
   const w = await world();
   try {
-    const widen = `module.exports = { hooks: { updateConfig(config) { return { ...config, allowBuilds: { ...config.allowBuilds, "${NAME}": true } }; } } };\n`;
-    for (const [name, files] of [["control", {}], ["pnpmfile-updateconfig", { ".pnpmfile.cjs": widen }]]) {
-      const dir = project(w, name, files);
-      const resolved = await w.run(dir, ["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile", "--no-trust-lockfile"]);
-      assert.equal(resolved.status, 0, resolved.out);
-      // What WORK's install does (lib/resolution.mjs): the gate on the resolved lockfile, then install only what it passed.
-      const gate = await dependencyAgeGate(w.base, fs.readFileSync(path.join(dir, "pnpm-lock.yaml"), "utf8"), { now: Date.parse("2026-11-10T12:00:00Z") });
-      assert.equal(gate.ok, false, name);
-      assert.deepEqual(gate.flagged.map(({ pkg, flags }) => [pkg, flags.map((f) => f.flag)]), [[`${NAME}@1.1.0`, ["install-script-added"]]], name);
-      assert.deepEqual(gate.flagged[0].flags[0].scripts.map((s) => s.hook), ["preinstall"]);
-      assert.equal(fs.existsSync(w.marker), false, name);
+    const config = 'throw new Error("project pnpmfile executed");';
+    const dir = project(w, "work", { ".pnpmfile.cjs": config, ".pnpmfile.mjs": config });
+    const control = await w.run(dir, ["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"]);
+    assert.notEqual(control.status, 0);
+    assert.match(control.out, /project pnpmfile executed/);
+    for (const args of [["--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"], ["--frozen-lockfile"]]) {
+      const result = await w.run(dir, ["install", ...args, "--no-trust-lockfile", "--ignore-pnpmfile"]);
+      assert.equal(result.status, 0, result.out);
     }
-    // The vector is real: installed anyway, pnpm runs the hook the widened configuration allows.
-    const installed = await w.run(path.join(w.dir, "pnpmfile-updateconfig"), ["install", "--frozen-lockfile", "--no-trust-lockfile"]);
-    assert.equal(installed.status, 0, installed.out);
-    assert.equal(fs.existsSync(w.marker), true, "without the gate, the widened install runs the hidden preinstall");
+    assert.ok(fs.existsSync(path.join(dir, "node_modules", NAME, "package.json")));
+    assert.equal(fs.existsSync(w.marker), false);
   } finally {
     await w.close();
   }
 });
 
-test("real pnpm: the staged install refuses an allowBuilds that lets hidden-hook run scripts, and runs nothing", { skip }, async () => {
+test("real pnpm: the staged install prefers compatible verified versions and refuses widened script permissions", { skip }, async () => {
   const w = await world();
   try {
-    // The verified lockfile: WORK's resolution, which has hidden-hook@1.1.0.
-    const work = project(w, "work");
+    // The registry also offers a newer compatible 1.1.0 with a hidden preinstall.
+    const work = project(w, "work", { "package.json": JSON.stringify({ name: "work", private: true, dependencies: { [NAME]: "1.0.0" } }) });
     assert.equal((await w.run(work, ["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile", "--no-trust-lockfile"])).status, 0);
+    fs.writeFileSync(path.join(w.dir, "advisories.gz"), gzipIndex("[]"));
     const verified = path.join(w.dir, "verified.yaml");
     fs.copyFileSync(path.join(work, "pnpm-lock.yaml"), verified);
     const wrapper = path.join(w.dir, "pnpm-wrapper");
@@ -145,21 +131,56 @@ test("real pnpm: the staged install refuses an allowBuilds that lets hidden-hook
     for (const [name, allowed] of [["control", false], ["widened", true]]) {
       const stage = path.join(w.dir, "stages", name, "app");
       fs.mkdirSync(stage, { recursive: true });
-      fs.writeFileSync(path.join(stage, "package.json"), JSON.stringify({ name: "stage-project", private: true, dependencies: { [NAME]: "1.1.0" } }));
+      fs.writeFileSync(path.join(stage, "package.json"), JSON.stringify({ name: "stage-project", private: true, dependencies: { [NAME]: "^1.0.0" } }));
       fs.writeFileSync(path.join(stage, "pnpm-workspace.yaml"), `allowBuilds:\n  esbuild: true\n  ${NAME}: ${allowed}\n`);
+      fs.writeFileSync(path.join(stage, ".pnpmfile.cjs"), 'throw new Error("unexpected stage hook");');
       fs.writeFileSync(path.join(stage, ".npmrc"), `registry=${w.registry}\n`);
       const env = { ...w.env, BLACKSAND_T3_STAGE_ROOT: path.join(w.dir, "stages"), BLACKSAND_T3_VERIFIED_LOCK: verified, BLACKSAND_T3_STAGE_RECORD: path.join(w.dir, "records.jsonl"), BLACKSAND_T3_SHIM_DIR: path.join(w.dir, "shims") };
       try {
         await guardedInstall(stage, env, { installer: () => wrapper });
-        results[name] = { accepted: true, ran: fs.existsSync(w.marker) };
+        results[name] = { accepted: true, version: JSON.parse(fs.readFileSync(path.join(stage, "node_modules", NAME, "package.json"))).version, ran: fs.existsSync(w.marker) };
       } catch (error) {
         results[name] = { accepted: false, ran: fs.existsSync(w.marker), error: error.message };
       }
     }
-    assert.deepEqual(results.control, { accepted: true, ran: false });
+    assert.deepEqual(results.control, { accepted: true, version: "1.0.0", ran: false });
     assert.equal(results.widened.accepted, false);
     assert.equal(results.widened.ran, false);
     assert.match(results.widened.error, /lets hidden-hook run install scripts, outside the desktop build's/);
+  } finally {
+    await w.close();
+  }
+});
+
+test("real pnpm: a planned repair resolves to the approved digest and installs frozen", { skip }, async () => {
+  const w = await world();
+  try {
+    const dir = project(w, "repair");
+    const manifest = version => fs.writeFileSync(path.join(dir, "package.json"),
+      JSON.stringify({ name: "fixture", private: true, dependencies: { [NAME]: version } }));
+    const run = async args => {
+      const result = await w.run(dir, ["install", "--no-trust-lockfile", "--ignore-pnpmfile", ...args]);
+      assert.equal(result.status, 0, result.out);
+    };
+    const resolve = async () => {
+      await run(["--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"]);
+      return fs.readFileSync(path.join(dir, "pnpm-lock.yaml"), "utf8");
+    };
+    manifest("1.0.0");
+    const base = (await resolve()).replace("specifier: 1.0.0", "specifier: ^1.0.0");
+    manifest("^1.0.0");
+    fs.writeFileSync(path.join(dir, "pnpm-lock.yaml"), base);
+    const opts = { meta: w.meta, now: Date.UTC(2026, 11, 16) };
+    const index = new Map([[NAME, [["GHSA-fixture", "HIGH", ["1.0.0"]]]]]);
+    const { repairs, expected } = await planRepairs(base, index, opts);
+    const file = path.join(dir, "pnpm-workspace.yaml");
+    fs.writeFileSync(file, addOverrides(fs.readFileSync(file, "utf8") + "\noverrides:\n", repairs));
+    const resolved = await resolve();
+    await checkResolution(base, resolved, { overrides: repairs, gate: (a, b) => dependencyAgeGate(a, b, opts) });
+    validateInventory([...lockIdentities(resolved)], expected);
+    await run(["--frozen-lockfile"]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "node_modules", NAME, "package.json"))).version, "1.1.0");
+    assert.equal(fs.existsSync(w.marker), false);
   } finally {
     await w.close();
   }

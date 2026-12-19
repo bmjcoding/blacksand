@@ -2,6 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { runInNewContext } from "node:vm";
 
 import { featureByName, featureIndex } from "../lib/features.mjs";
 import { makeRules } from "../lib/rules.mjs";
@@ -103,7 +105,42 @@ test("drift handoff worktrees start from freshly fetched origin/main and run tha
   assert.doesNotMatch(popover, /startFromOrigin: false/);
   // `blacksand` on PATH runs the dev checkout, which can be older than the worktree.
   assert.match(popover, /`Read host metadata first with \\`\.\/tooling\/blacksand-t3\/bin\/t3 drift show \$\{driftId\} --level L1 --json\\`/);
+  const prompt = popover.slice(popover.indexOf("function buildBlacksandDriftPrompt"), popover.indexOf("function releaseLabel"));
+  const buildPrompt = runInNewContext(stripTypeScriptTypes(prompt) + "\nbuildBlacksandDriftPrompt");
+  const review = buildPrompt("dr_" + "a".repeat(26));
+  assert.match(review, /all broken rules together at host.toSha/);
+  assert.match(review, /explicit maintainer approval/);
+  assert.match(popover, /const canEvaluate =\s+evaluation.needs === "fix" &&/);
   const skill = fs.readFileSync(new URL("../../../.agents/skills/t3-rule-drift/SKILL.md", import.meta.url), "utf8");
   assert.doesNotMatch(skill, /^\s+blacksand t3 /m, "skill commands use the worktree's bin/t3");
   assert.match(skill, /git merge-base --is-ancestor <host\.policyHead> HEAD/, "a stale base is still caught when the fetch falls back offline");
+});
+
+test("only explicit acknowledgment reduces the current hold, across polls and restarts", () => {
+  const source = file("BlacksandDriftPopover.tsx");
+  const hook = source.slice(source.indexOf("function releaseLabel"), source.indexOf("export function BlacksandDriftPopover"));
+  const code = stripTypeScriptTypes(hook.replace("export function", "function")) + "\nuseDriftAcknowledgment";
+  const storage = new Map();
+  const render = (evaluation) => runInNewContext(code, {
+    Schema: { String },
+    useLocalStorage: (key, initial) => [storage.get(key) ?? initial, (value) => storage.set(key, value)],
+  })(evaluation);
+  const held = { needs: "maintainer", reasonClass: "unfamiliar_host", driftId: "dr_" + "a".repeat(26), toVersion: "0.1.17-nightly.20261216.6316" };
+  const first = render(held);
+  assert.match(first.title, /Nightly 6316 held for security review/);
+  assert.equal(first.acknowledged, false);
+  assert.equal(storage.size, 0);
+  first.toggle();
+  const restarted = render({ ...held, updatedAt: "later" });
+  assert.equal(restarted.acknowledged, true);
+  assert.match(restarted.tooltip, /6316 still held/);
+  assert.equal(render({ ...held, driftId: "dr_" + "b".repeat(26) }).acknowledged, false);
+  for (const change of [{ needs: "owner" }, { reasonClass: "policy_held" }, { driftId: null }]) {
+    const warning = render({ ...held, ...change });
+    assert.equal(warning.toggle, null);
+    assert.equal(warning.acknowledged, false);
+  }
+  restarted.toggle();
+  assert.equal(render(held).acknowledged, false);
+  assert.equal(render(null).toggle, null);
 });

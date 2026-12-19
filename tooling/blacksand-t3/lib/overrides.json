@@ -1,4 +1,14 @@
 {
   "note": "Security overrides applied when a release locks a vulnerable version upstream hasn't fixed yet (rule deps/security-overrides). Remove an entry once upstream moves past the fix.",
-  "overrides": []
+  "overrides": [
+    {
+      "selector": "cross-spawn@7.0.6",
+      "version": "7.1.2",
+      "advisories": [
+        "GHSA-ghv9-86vm-4v8m",
+        "GHSA-m6qr-m48x-3xhh",
+        "GHSA-w3gc-668g-rf8f"
+      ]
+    }
+  ]
 }

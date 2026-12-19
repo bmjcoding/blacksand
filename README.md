@@ -36,6 +36,8 @@ It works with Claude Code, Codex, or your own agents.
   and its keys are available outside GitHub at [verify.blacksand.run](https://verify.blacksand.run/).
   Use them to check a new clone before running its code.
 
+For dependency review in other repositories, [Everblack](tooling/everblack/README.md) checks local OSV-Scanner and Trivy reports against the policy shared with the T3 updater.
+
 ## Install
 
 You need Node.js 26 (not a later major) and git. Run Blacksand as your own user. It refuses to run as root.

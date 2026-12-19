@@ -2,61 +2,144 @@
 
 > **Applies to:** every role, macOS and Linux. Host updates apply to macOS.
 
-Every update is a full rebuild from upstream source through the
+Every update is built from upstream source through the
 [build pipeline](../building/pipeline.md). blacksand-t3 never downloads a prebuilt T3
 app or server. The build still downloads what upstream's build does, which is
 Electron's prebuilt runtime and npm packages. Some of those packages fetch prebuilt
 native binaries.
 
-## Which release: `pin.json`
+## Which release you get
 
-The maintainer pins the newest upstream nightly release that passes every gate, in a
-signed commit that changes `pin.json`. (At launch that's done by hand; an automated
-publisher, the operator's signer or the CI [evaluator](evaluator.md), is turned on
-separately, one at a time.) Every machine
-builds exactly the pinned release for its track, so a desktop and its hosts converge
-on the same version. Each machine installs on its own schedule, so for a while two
-machines can be a build apart. Upstream's protocol check refuses only versions that
-can't talk to each other, and tells you to update.
+The signed policy in `pin.json` makes nightly a floating channel. Each online
+check targets the newest canonical tag at least six hours old, subject to the
+signed floor. A pinned channel uses its exact signed release.
 
-CI is advisory. A machine takes a signed pin only after it works out the gates again
-itself ([self-update](self-update.md)). It also strips, typechecks, scans and
-smoke-tests the release before installing it.
+If you skip a week, the updater checks the newest eligible source tree against
+all rules and compares dependencies with your installed build. It skips
+intermediate releases. A clean target goes straight to verification. If the
+target is blocked, you keep your running build and get one review covering
+the problems still present. Issues already fixed upstream need no action.
+An earlier staged build stays on disk and cannot take the target's place.
+First installs retain their recovery path to the signed floor.
 
-## One rule for waiting
+The sidebar shows an amber warning until you choose **Acknowledge**. The small
+amber dot still opens the details. A different finding or release restores the
+warning. **Review in worktree** opens one prompt for all broken rules on that
+commit. Security holds require maintainer review. Acknowledging a warning
+never approves an update. **Check again** refreshes the target.
 
-Every upstream waits the same way: a new dependency or provider version must have been
-on npm for at least 24 hours (the [fast lane](fast-lane.md) takes vetted security fixes
-sooner, and a same-major Electron release that changes Chromium can pass sooner too), and show no red flag the maintainer hasn't approved against the version trusted
-before it ([dependency approvals](dependency-approvals.md)). That covers T3 Code's
-dependencies, the device tools, and the provider CLIs, whose exact versions `pin.json`
-pins too, in its `providers` section (the provider lane,
-[provider updates](provider-updates.md)). The evaluator proposes them nightly, and each
-machine re-derives them before it takes the commit. The build carries the pinned
-versions, so a provider update arrives with the night's build, and one restart takes
-the app and its CLIs together. Provenance never shortens the wait, and nothing makes
-it zero. The only exceptions are the [security fast lane](fast-lane.md) and **Update to
-latest** on a provider, which you press. The unpinned track's 48-hour soak, below, is
-the one other wait: that track is a fallback with no other gate.
+## Release and dependency checks
+
+The nightly tag and package waiting periods run concurrently. The updater
+uses the tag's Git creation time and npm's publication times. A new version
+of a package in the baseline waits 24 hours, even for a patch. A package name
+absent from the baseline waits 72 hours. If a dependency has already aged
+when the tag appears, only the release wait remains. The signed policy can
+specify a different tag wait. Provider tools have their [own policy](provider-updates.md).
+
+The updater checks registry integrity and compares publishers, declared repositories
+and provenance with earlier locked versions. Publisher changes, lost provenance,
+repository changes, unknown publication times and integrity mismatches stop
+an update for review. Each build also checks the workspace resolution after
+overrides and the packager's production resolution before frozen installation.
+
+The workspace ignores project pnpmfiles during resolution and frozen install
+so a hook cannot broaden install-script permissions. Production staging uses
+a trusted pnpm hook. For each dependency or optional dependency it prefers
+the same parent’s verified choice if the requested range still allows it.
+Otherwise it picks the newest compatible version in the verified workspace.
+Peer ranges, aliases and requirements without a provable match stay with
+pnpm. Every resolution still passes the staged checks before installation.
+This avoids a second upgrade during packaging while letting the next
+workspace update bring in new versions.
+
+## Continuous npm protection
+
+The scheduled updater and manual online checks reassess the installed version
+even when the upstream commit is unchanged. They compare direct and transitive
+npm versions locally with the [OSV npm export](https://google.github.io/osv.dev/data/#downloading-recent-changes).
+The advisory service sees requests for public data and advisory IDs. Registry
+checks still request npm metadata for changed packages. The first refresh
+downloads a full export. Later checks fetch changes, with a full refresh after a
+week or a gap in the change list. The owner cache in
+`~/.blacksand/t3/state/advisories.json` is shared across worktrees and separate
+from compiled output. Online checks can reuse a refresh for five minutes.
+
+The [Everblack policy](../../../everblack/README.md) classifies advisory matches.
+Malware, signed revocations and unknown severity block installation.
+Unreviewed high and critical findings also block. For high, critical and
+moderate findings, T3 looks for the smallest newer stable version on the same
+compatible release line that satisfies the workspace and every known parent
+range. It also tries low findings during builds. Optional repairs must be
+compatible with dependency versions already locked. Unresolved moderate and low
+findings stay visible. Registry requests can include affected packages and
+their direct parents so T3 can check their declared version ranges.
+
+T3 checks the candidate against OSV, publisher, origin, age and integrity rules.
+It passes the exact version and digest to the builder, resolves with scripts
+disabled, verifies the resulting graph, then installs frozen. A production-only
+addition can trigger one more checked resolution during staging. No automatic
+repair edits the signed overrides or approves an exception.
+
+When a safe version requires an incompatible API, a maintainer can review a
+migration in [protection.json](../../lib/protection.json). Verify the new
+tarball against its signed release provenance and test each consumer first.
+Record the old and new identities and digests, publishing accounts, repository,
+source commit, evidence and expiry. Bind each consumer to its exact version,
+digest, declared range and existing or reviewed pnpm patch. Keep adaptation
+patches under `lib/files/migrations`.
+
+T3 considers this review only for a flagged transitive dependency. It prefers
+a compatible fix, scopes the pnpm overrides to the reviewed parents and checks
+the resolved edges and patch hashes before installing. New consumers, changed
+bytes, expired reviews and new blocking advisories require another decision.
+Once upstream removes the affected version the review does nothing. Remove
+unused reviews and patches when the supported floors no longer need them.
+
+If the installed commit needs a repair, a scheduled update can rebuild that
+same commit, even while a newer nightly is held. A repair still goes through
+the full build, endpoint scan, tripwire and activation checks. The receipt
+binds the staged inventory to the install it repairs. A newer eligible release
+takes precedence.
+Run `blacksand t3 status` to see the installed version's last assessment.
+An installed finding raises a warning without closing the app or preventing
+a verified repair. Older installs have only an upstream lockfile until rebuilt.
+That fallback cannot reconstruct past overrides or stage-only dependencies.
+
+The activation receipt binds the inventory to the staged artifact. Restart
+rechecks the inventory against current local policy and advisory data.
+The explicit restart action can refresh the data. A normal launch stays
+offline and leaves the update staged when the snapshot is missing, corrupt or
+at least four hours old. Run an online check to refresh it. Rollback also
+requires current data. Offline polls never download an advisory export.
+
+## Maintainer actions
+
+Use the normal signed repository review for `lib/protection.json`. Revoke
+an exact 40-character commit in `revokedReleases` or an exact `name@version`
+in `revokedPackages`. To ship a repair before upstream does, use the existing
+`lib/overrides.json` mechanism. A replacement goes through the same checks.
+
+Each entry in `reviews` requires `pkg` (exact name and version), `integrity`
+(the registry SRI digest), `scope`, `reason` and `expires` (UTC timestamp ending
+in `Z`). An `age` review waives only the publication wait. A `publisher` review
+covers the identity change. For a confirmed inapplicable advisory, record
+its exact GHSA or CVE ID as the scope and include nonempty `evidence` explaining
+why the affected code cannot apply. No review clears malware, unknown severity, revocation
+or an integrity mismatch. Missing or expired approval leaves the check in place.
 
 ## Tracks
 
-Today the evaluator pins and evaluates only the nightly track. blacksand-t3 refuses a
-track that `pin.json` doesn't pin, such as preview or stable, unless you pass
-`--unpinned`. With `--unpinned`, it builds the track's newest release that is at least
-48 hours old, with none of the evaluator's gates. `--soak-hours` or
-`BLACKSAND_T3_SOAK_HOURS` changes that age. `--unpinned` never bypasses a pin, so a
-pinned track always builds its pinned release. `--ref` builds any release you name.
-**Settings → Update track** in the app doesn't switch tracks. It only explains how
-tracks work.
+The signed policy currently configures nightly. An unconfigured track requires
+`--unpinned`. Its release soak defaults to 24 hours and can be set with
+`--soak-hours` or `BLACKSAND_T3_SOAK_HOURS`. A pinned track always builds its
+signed release unless you explicitly select a tag or commit with `--ref`.
 
 ## The hourly check
 
-Each machine's updater runs hourly. It builds only when the pin moved or when this
-repository did. A build is the upstream commit plus the blacksand-t3 commit that
-stripped it. So any signed commit here, even one that changes only docs, rebuilds the
-same release with that commit. Before it builds, the updater takes new signed commits
-from `main` ([self-update](self-update.md)).
+Each machine's updater runs hourly. It takes new signed commits from `main`
+([self-update](self-update.md)) and checks for a new eligible release. A change
+to the updater or its rules can also trigger a rebuild of the same release.
 
 - If the app is closed, the new build installs right away.
 - If the app is open, the build waits, and the update button offers a restart into it.
@@ -64,8 +147,8 @@ from `main` ([self-update](self-update.md)).
   and `--hour`. `blacksand t3 unschedule` stops scheduled updates.
 
 The app checks for updates automatically at startup and every 4 minutes. These checks
-only read local state. They look for a build that the scheduled run left waiting, or a
-newer tag that run already fetched. Only checks you start use the network. Provider
+only read local state. They use the most recent online selection while it still
+matches the newest eligible tag in the local mirror. Only checks you start use the network. Provider
 CLIs are no exception: the server installs the versions `pin.json` pins, and asks no
 registry ([provider updates](provider-updates.md)).
 

@@ -1,3 +1,4 @@
+import { gzipSync as gzipIndex } from "node:zlib";
 // node --test test/: a build runs only the pinned pnpm (lib/pnpm.mjs): install.sh's
 // copy of it, by absolute path, its bytes checked right before each run, never a
 // `pnpm` PATH finds (upstream's node_modules/.bin, Corepack, a version manager).
@@ -168,7 +169,7 @@ test("a checkout's node_modules/.bin/pnpm or Corepack setup never runs: the buil
     fs.writeFileSync(path.join(work, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
     resolveLockfile({ cwd: work, env }, { pnpm: () => verifiedPnpm({ file: real.file, digests: real.digests }) });
     const calls = fs.readFileSync(log, "utf8").trim().split("\n");
-    assert.deepEqual(calls, ["pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile --no-trust-lockfile"]);
+    assert.deepEqual(calls, ["pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile --no-trust-lockfile --ignore-pnpmfile"]);
     assert.equal(calls.length, 1, "only the verified file ran");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -222,6 +223,7 @@ test("the stage guard checks pnpm again right before each run, so one run's code
     fs.mkdirSync(app, { recursive: true });
     fs.writeFileSync(path.join(app, "package.json"), manifest({ dependencies: { "is-number": "^7.0.0" } }));
     fs.writeFileSync(path.join(dir, "verified.yaml"), lockOf("is-number@7.0.0"));
+    fs.writeFileSync(path.join(dir, "advisories.gz"), gzipIndex("[]"));
     fs.writeFileSync(path.join(dir, "resolved.yaml"), lockOf("is-number@7.0.0"));
     // A stand-in whose resolution run replaces the binary, as a stage .pnpmfile.cjs hook did.
     const file = path.join(dir, "pnpm");
@@ -429,7 +431,7 @@ test("every build checks Vite+'s home before the install and after packaging; on
   assert.match(build, /const VITE_PLUS_HOME = vitePlusHome\(\{ data: path\.dirname\(WORK\) \}\);/, "root's for the build account (lib/pnpm.mjs vitePlusHome)");
   const body = build.slice(build.indexOf("export async function buildArtifact("));
   const at = (text) => body.indexOf(text);
-  const install = at("await installDependencies(opts, sha);");
+  const install = at("await installDependencies(");
   assert.ok(at("if (!runsAsBuilder()) seedVitePlusHome(VITE_PLUS_HOME);\n    checkVitePlusHome(VITE_PLUS_HOME);") !== -1, "seeded only for a build as you, checked either way");
   assert.ok(at("checkVitePlusHome(VITE_PLUS_HOME);") < install, "before the install");
   const after = body.indexOf("checkVitePlusHome(VITE_PLUS_HOME);", install);

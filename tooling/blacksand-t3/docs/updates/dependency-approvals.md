@@ -1,6 +1,10 @@
 # Dependency age, red flags and the owner's approvals
 
-> **Applies to:** the evaluator, pin-check, self-update, device tool reviews, the provider lane and every build. Code:
+> **Historical design.** The current updater uses [continuous npm protection](how-updates-arrive.md#continuous-npm-protection).
+> Its registry checks do not inspect every tarball for install hooks.
+> It restricts which packages can run scripts during installation.
+>
+> This older design covered the evaluator, pin-check, self-update, device tool reviews, the provider lane and every build. It referenced
 > `tooling/blacksand-t3/lib/gates.mjs` (`dependencyAgeGate`, `redFlags`, `providerGate`),
 > `tooling/blacksand-t3/lib/dependency-approvals.mjs`,
 > `tooling/blacksand-t3/lib/dependency-approvals.json`. Tests:

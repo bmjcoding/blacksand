@@ -1,7 +1,7 @@
 // Supply-chain gates for new dependency versions:
 //   - Hard holds: 24-hour minimum release age, clock sanity vs npm registry
 //     Date header, non-registry resolution refusal, and integrity substitution.
-//   - Advisory info (printed during `blacksand t3 upgrade`, never hard-blocking):
+//   - Require review for changes in the publishing identity:
 //     publisher change, dropped provenance, repository change.
 // Lifecycle scripts are mechanically blocked by DESKTOP_BUILD_SCRIPTS in
 // pnpm-workspace.yaml and lib/stage-install.mjs.
@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
 import { readPrivateJson, writeJsonAtomic } from "./atomic-file.mjs";
+import { policy, reviewed } from "./protection.mjs";
 import { request } from "./http.mjs";
 import { inTree, parseLockfile, splitPackage } from "./lockfile.mjs";
 import { compareVersions, parseVersion } from "./semver.mjs";
@@ -22,7 +23,7 @@ export function ageSetting(value, what = "minimum age") {
 }
 
 /** The minimum age of every new dependency version, in days (default: 1 = 24 hours). */
-export const MIN_AGE_DAYS = ageSetting(process.env.BLACKSAND_T3_MIN_AGE_DAYS ?? 1, "BLACKSAND_T3_MIN_AGE_DAYS");
+export const MIN_AGE_DAYS = Math.max(1, ageSetting(process.env.BLACKSAND_T3_MIN_AGE_DAYS ?? 1, "BLACKSAND_T3_MIN_AGE_DAYS"));
 
 /** A minimum age as messages say it: "24 hours" for 1 day, days when not whole hours. */
 export const ageText = (days = MIN_AGE_DAYS) => (Number.isInteger(days * 24) ? `${days * 24} hour${days * 24 === 1 ? "" : "s"}` : `${days} days`);
@@ -169,6 +170,7 @@ export function substitutions(base, next) {
 
 function inventory(lock) {
   if (typeof lock === "string") return lockIdentities(lock);
+  if (lock instanceof Map) return lock;
   const out = new Map([...lock].map((pkg) => [pkg, null]));
   for (const pkg of out.keys()) {
     const at = typeof pkg === "string" ? pkg.lastIndexOf("@") : -1;
@@ -194,7 +196,7 @@ export async function pool(items, limit, worker) {
 
 const isManifest = (info) => Boolean(info) && typeof info === "object" && !Array.isArray(info);
 
-/** Soft advisory notices for `version` vs `earlier` versions (never hard-blocking). */
+/** Publishing identity changes relative to earlier locked versions. */
 function advisoryNotes(version, earlier, meta) {
   const info = meta?.versions?.[version];
   if (!isManifest(info)) return [];
@@ -222,10 +224,10 @@ const checksum = (value) => createHash("sha256").update(JSON.stringify(value)).d
  * Checks package versions in `newLock` that `baseLock` doesn't have:
  *   - Hard holds: younger than `minDays`, missing/unreadable publish time, or
  *     integrity mismatch/substitution against `baseLock` or npm registry.
- *   - Soft advisories: publisher/provenance/repository changes (printed for review).
+ *   - Require review for: publisher/provenance/repository changes (printed for review).
  */
 export async function dependencyAgeGate(baseLock, newLock, {
-  minDays = MIN_AGE_DAYS, now = Date.now(), meta: fetchMeta = npmMeta, cacheFile, onProgress,
+  minDays = MIN_AGE_DAYS, now = Date.now(), meta: fetchMeta = npmMeta, cacheFile, onProgress, migrations = [],
 } = {}) {
   ageSetting(minDays);
   if (!Number.isFinite(now)) throw new Error("dependencyAgeGate needs a time to measure ages from");
@@ -258,7 +260,10 @@ export async function dependencyAgeGate(baseLock, newLock, {
   report();
   await pool(added, 12, async (pkg) => {
     const locked = next.get(pkg);
-    let fact = previous[pkg];
+    // A publisher transition belongs only to a planned, reviewed migration.
+    // Cached notes don't bind the source commit or the publishing identity.
+    const migration = migrations.find(m => m.pkg === pkg);
+    let fact = !migration && previous[pkg];
     if (locked && fact?.integrity === locked && Number.isSafeInteger(fact.checkedAt) &&
         fact.checkedAt <= now && now - fact.checkedAt < METADATA_TTL && publishedTime(fact.publishedAt) !== null &&
         Array.isArray(fact.notes) && fact.notes.every((note) => typeof note === "string")) {
@@ -273,16 +278,32 @@ export async function dependencyAgeGate(baseLock, newLock, {
         checkedAt: now, publishedAt: info ? meta.time?.[version] : null,
         integrity: registryIntegrity(info?.dist), notes: advisoryNotes(version, earlier.get(name) ?? [], meta),
       };
+      if (migration) {
+        const r = policy.reviews.find(r => r.scope === "migration" && r.source === migration.source && r.pkg === pkg);
+        const before = r && meta?.versions?.[splitPackage(r.source).version];
+        const attestation = info?.dist?.attestations;
+        if (!r || Date.parse(r.expires) <= now || locked !== r.integrity || base.get(r.source) !== r.sourceIntegrity ||
+            registryIntegrity(before?.dist) !== r.sourceIntegrity || before?._npmUser?.name !== r.previousPublisher ||
+            info?._npmUser?.name !== r.publisher || info?.gitHead !== r.commit ||
+            repoOf(before.repository) !== r.repository || repoOf(info.repository) !== r.repository ||
+            attestation?.url !== REGISTRY + "/-/npm/v1/attestations/" + pkg ||
+            attestation.provenance?.predicateType !== "https://slsa.dev/provenance/v1") {
+          substituted.push({ pkg, why: "migration review expired or provenance changed" });
+        } else {
+          fact.notes = fact.notes.filter(note => !note.startsWith("new publisher ("));
+        }
+      }
       if (info && locked !== null && fact.integrity !== locked) {
         substituted.push({ pkg, why: `locked as ${locked}, but the registry's tarball is ${fact.integrity ?? "unstated"}` });
       }
     }
     const { publishedAt, notes } = fact;
     const time = publishedTime(publishedAt);
-    if (time === null) unknown.push(pkg);
-    else if (ageDays(time, now) < minDays) young.push({ pkg, publishedAt });
-    else if (baseline && locked && locked === fact.integrity) facts[pkg] = fact;
-    if (notes.length) advisories.push({ pkg, notes });
+    const days = earlier.has(splitPackage(pkg).name) ? minDays : Math.max(3, minDays);
+    if (time === null || time > now) unknown.push(pkg);
+    else if (ageDays(time, now) < days && !reviewed(pkg, locked, "age", undefined, now)) young.push({ pkg, publishedAt, days });
+    else if (!migration && baseline && locked && locked === fact.integrity) facts[pkg] = fact;
+    if (notes.length && !reviewed(pkg, locked, "publisher", undefined, now)) advisories.push({ pkg, notes });
     completed++;
     report();
   });
@@ -296,15 +317,37 @@ export async function dependencyAgeGate(baseLock, newLock, {
   substituted.sort((a, b) => a.pkg.localeCompare(b.pkg));
   advisories.sort((a, b) => a.pkg.localeCompare(b.pkg));
   unknown.sort();
-  const ok = young.length === 0 && unknown.length === 0 && substituted.length === 0;
+  const ok = !advisories.length && young.length === 0 && unknown.length === 0 && substituted.length === 0;
   return { ok, added: added.length, young, unknown, substituted, advisories };
 }
 
 /** Human-readable lines for every hard-held dependency from dependencyAgeGate. */
-export function heldDependencies({ young = [], unknown = [], substituted = [] }) {
+export function heldDependencies({ young = [], unknown = [], substituted = [], advisories = [] }) {
   return [
     ...substituted.map(({ pkg, why }) => `${pkg} (${why})`),
-    ...young.map(({ pkg, publishedAt }) => `${pkg} (published ${publishedAt})`),
+    ...advisories.map(({ pkg, notes }) => `${pkg} (${notes.join(", ")})`),
+    ...young.map(({ pkg, publishedAt, days }) => `${pkg} (published ${publishedAt}, requires ${ageText(days)})`),
     ...unknown.map((pkg) => `${pkg} (publish time unknown)`),
   ];
+}
+
+// A build account may report extra registry packages from the production
+// install. It cannot omit or change an expected dependency.
+export function validateInventory(rows, expected = [], repairs = [], prunable = new Set()) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 50_000) throw new Error("Missing or oversized dependency inventory");
+  const found = new Map();
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
+        typeof row[1] !== "string" || row[1].length > 256 || !INTEGRITY.test(row[1])) throw new Error("Malformed dependency inventory");
+    const [pkg, integrity] = row;
+    const { name, version } = splitPackage(pkg);
+    if (pkg.length > 512 || !NPM_NAME.test(name) || !parseVersion(version) || found.has(pkg)) throw new Error("Invalid dependency identity");
+    found.set(pkg, integrity);
+  }
+  for (const { selector } of repairs) if (found.has(selector)) throw new Error("Repaired dependency reappeared: " + selector);
+  for (const [pkg, integrity] of expected) {
+    if (!found.has(pkg) && prunable.has(pkg)) continue;
+    if (!found.has(pkg) || (integrity && found.get(pkg) !== integrity)) throw new Error("Dependency inventory mismatch for " + pkg);
+  }
+  return found;
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // blacksand: build upstream T3 Code with every phone-home stripped.
 //
-//   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--skip-age-gate] [--no-install [--if-stranded --expect-sha <sha>]] [--stage-only] [--force] [--allow-downgrade]
+//   blacksand t3 upgrade [--ref <tag>] [--channel nightly|preview|stable] [--no-install [--if-stranded --expect-sha <sha>]] [--stage-only] [--force] [--allow-downgrade]
 //                                      owner: verify age/integrity, build, scan, tripwire, install, and update pin.json (or floating floor)
 //   blacksand t3 update [--ref <tag|branch|sha>] [--channel nightly|preview|stable] [--allow-downgrade] [--force] [--no-cache] [--stage-only] [--unpinned]
 //                                      build and install the approved release (pinned or floating policy)
@@ -43,6 +43,7 @@ import { WEEKDAYS, cliShim, parseSchedule } from "../lib/platform/jobs.mjs";
 import { consumeRequests } from "../lib/shared-dir.mjs";
 import { ForbiddenArtifactError, StrictDrift, TypecheckDrift, UnfamiliarHostsError, buildArtifact, checkRules, scanArtifact } from "../lib/build.mjs";
 import {
+  DRIFT_SCHEMA,
   buildDriftCapsule,
   clearNeedsState,
   isCapsuleSuperseded,
@@ -54,7 +55,11 @@ import {
   uiEvaluationProjection,
   writeNeedsState,
 } from "../lib/capsule.mjs";
-import { MIN_AGE_DAYS, ageText, clockProblem, dependencyAgeGate, heldDependencies } from "../lib/gates.mjs";
+import { HttpError } from "../lib/http.mjs";
+import { loadFeed, refreshFeed } from "../lib/advisories.mjs";
+import { assess, checkRelease, fresh, hold, policy, requireSafe, reviewExpired } from "../lib/protection.mjs";
+import { planRepairs, improvesInstalled } from "../lib/repairs.mjs";
+import { lockIdentities, validateInventory, MIN_AGE_DAYS, ageText, clockProblem, dependencyAgeGate, heldDependencies } from "../lib/gates.mjs";
 import {
   checkLedgerCandidate,
   computePolicyDigest,
@@ -86,7 +91,7 @@ import { selfUpdate, verifyBuildCheckout, verifyHead } from "../lib/selfupdate.m
 import { RECORD, verifiedHere } from "../../../src/trust/check.ts";
 import { localGit } from "../../../src/trust/git.ts";
 import { smokeTest } from "../lib/smoke.mjs";
-import { SOAK_HOURS, cliChannel, commitDetails, commitTime, fetchUpstreamHere, hasMirror, mirrorTags, previousTag, releaseNotes, revParse, soakedTags, upstreamWebUrl, versionOf } from "../lib/upstream.mjs";
+import { soakHoursFor, cliChannel, commitDetails, commitTime, fetchUpstreamHere, hasMirror, mirrorTags, previousTag, releaseNotes, revParse, soakedTags, upstreamWebUrl, versionOf } from "../lib/upstream.mjs";
 import {
   BUILDER_MARKER,
   BUILDER_USER,
@@ -128,6 +133,8 @@ delete process.env[HANDED_ENV];
 let isRerun = false;
 const ACTIVATION = path.join(STATE, "activation.json");
 const DRIFT_DIR = path.join(STATE, "drift");
+const FEED = path.join(SHARED_STATE, "advisories.json");
+const PROTECTION = path.join(STATE, "protection-status.json");
 const VERDICTS = path.join(STATE, "verdicts.json");
 const PROVIDER_VERSIONS_PATH = path.join(T3B_HOME, PROVIDER_VERSIONS_FILE);
 const PROVIDER_REFRESH_INTERVAL_MS = 30 * 60_000;
@@ -205,8 +212,101 @@ async function readUpstreamLockfile(sha, { verifiedHead = null } = {}) {
   return text;
 }
 
-async function buildUpstream(sha, version, current, { checkOnly = false, verifiedHead = null, typecheckOnly = false, compileRequest = null } = {}) {
+let feed, feedError;
+async function onlineFeed() {
+  if (feedError) throw feedError;
+  if (!feed || !fresh(feed.checkedAt)) {
+    progress("checking security advisories");
+    try {
+      fs.mkdirSync(SHARED_STATE, { recursive: true, mode: 0o700 });
+      feed = await refreshFeed(FEED, { progress: (counts) => progress("checking security advisories", counts) });
+    } catch (error) {
+      const message = "Advisory refresh failed: " + error.message;
+      feedError = error instanceof HttpError && (error.retryable || !error.status)
+        ? makeRoutedError(message, "retry", "transient_network") : hold("advisory_unavailable", message);
+      throw feedError;
+    }
+  }
+  return feed;
+}
+
+async function monitorInstalled(current, verifiedHead = null) {
+  if (!current.sha) return;
+  let blocked = [], notices = [], checkedAt = null, repairable;
+  try {
+    const currentFeed = await onlineFeed();
+    const packages = await installedPackages(current, verifiedHead);
+    ({ blocked, notices, repairable } = assess(packages, currentFeed.index));
+    checkedAt = currentFeed.checkedAt;
+  } catch (error) {
+    // A damaged old inventory must not prevent installing a verified repair.
+    log("Installed dependency check incomplete: " + error.message);
+    if (error.needs === "retry") return;
+    blocked.push("Installed security check incomplete. See the updater log.");
+  }
+  if (policy.revokedReleases.includes(current.sha)) blocked.push("Installed release revoked");
+  const last = readJson(PROTECTION, null);
+  writeJsonAtomic(PROTECTION, { sha: current.sha, installedAt: current.installedAt, checkedAt, legacy: !current.inventory, blocked, notices });
+  if (blocked.length) {
+    log("Installed build needs review: " + blocked.slice(0, 12).join(", "));
+    if (last?.sha !== current.sha || String(last.blocked) !== String(blocked)) {
+      platform.notify("T3 Code security review needed", "The installed build was flagged. Check for updates or run blacksand t3 status.");
+    }
+  }
+  return repairable;
+}
+
+// Rebuild an installed revision only when its checked resolution would
+// actually remove a flagged version. A newer eligible release still wins.
+async function installedRepair(current, target, flagged, verifiedHead) {
+  if (!flagged?.size || current.sha !== target?.sha || target.held.some(h => h.sha === current.sha || h.reasonClass === "policy_held")) return false;
+  try {
+    checkRelease(current.sha);
+    target.lockText ??= await readUpstreamLockfile(current.sha, { verifiedHead });
+    const plan = await planRepairs(target.lockText, (await onlineFeed()).index);
+    return improvesInstalled(flagged, plan, lockIdentities(target.lockText));
+  } catch (error) {
+    log("Installed repair unavailable: " + error.message);
+    return false;
+  }
+}
+
+async function installedPackages(build, verifiedHead = null) {
+  if (build.inventory) return validateInventory(build.inventory);
+  // A legacy build has no record of overrides applied at build time. Never
+  // assume today's fixes were part of it.
+  return lockIdentities((await baselineLockfileFor(build, null, { verifiedHead })).text);
+}
+
+function installedRisk(current) {
+  const report = readJson(PROTECTION, null);
+  if (!current.sha || report?.sha !== current.sha || report.installedAt !== current.installedAt || !report.blocked.length) return null;
+  return { schema: DRIFT_SCHEMA, needs: "maintainer", reasonClass: "installed_risk",
+    channel: channelOfRef(current.ref), toRef: current.ref, toVersion: current.version, updatedAt: new Date(report.checkedAt ?? Date.now()).toISOString() };
+}
+
+function checkStaged(build) {
+  checkRelease(build.sha);
+  if (!build.inventory) throw new Error("This staged build predates dependency inventories. Rebuild the update.");
+  const packages = validateInventory(build.inventory);
+  if (reviewExpired(packages, build.checkedAt)) throw hold("dependency_risk", "Dependency review expired. Rebuild the update.");
+  requireSafe(packages, (feed && fresh(feed.checkedAt) ? feed : loadFeed(FEED)).index);
+}
+
+function stagedProblem(build) {
+  try { checkStaged(build); return null; }
+  catch (error) { return error.message; }
+}
+
+async function buildUpstream(sha, version, current, { lockText = null, checkOnly = false, verifiedHead = null, typecheckOnly = false, compileRequest = null } = {}) {
   if (typecheckOnly && !checkOnly) throw new Error("typecheck-only runs cannot produce an installable artifact");
+  checkRelease(sha);
+  const { bytes, index } = await onlineFeed();
+  const { expected, repairs, prunable } = await planRepairs(lockText ?? await readUpstreamLockfile(sha, { verifiedHead }), index, { log, opportunistic: true });
+  if (repairs.length) {
+    const skew = await clockProblem();
+    if (skew) throw makeRoutedError(skew, "owner", "clock_skew");
+  }
   const baselines = { baseline: current.sha ?? null, features: current.baselines ?? {} };
   const expectedOut = checkOnly ? OUT_CHECK : OUT;
   let drift = null;
@@ -214,6 +314,7 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
   try {
     if (!USE_BUILDER) {
       const result = await buildArtifact({
+        advisories: bytes, repairs,
         sha,
         version,
         platform,
@@ -223,6 +324,7 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
         typecheckOnly,
         onDrift: (found) => (drift = found),
       });
+      if (!typecheckOnly) requireSafe(validateInventory(result.inventory, expected, repairs, prunable), index, log);
       return { ...result, drift };
     }
     let result = null;
@@ -239,13 +341,13 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
       ...(typecheckOnly ? ["--typecheck"] : []),
     ];
     await runAsBuilder(args, {
-      verifiedHead,
+      advisories: bytes, repairs, verifiedHead,
       onEvent: (event) => {
         if (event.type === "progress") relayProgress(event);
         else if (event.type === "drift") drift = event.drift;
         else if (event.type === "build-failure") failureMeta = event;
         else if (typecheckOnly && event.type === "typechecked" && event.sha === sha) result = { typechecked: true, skipped: event.skipped ?? [] };
-        else if (event.type === "artifact") result = { artifact: event.artifact, skipped: event.skipped ?? [], compilation: event.compilation };
+        else if (event.type === "artifact") result = { artifact: event.artifact, inventory: event.inventory, skipped: event.skipped ?? [], compilation: event.compilation };
       },
     });
     if (typecheckOnly) {
@@ -254,6 +356,7 @@ async function buildUpstream(sha, version, current, { checkOnly = false, verifie
     }
     if (!result?.artifact) throw new Error("the build account finished without an app");
     assertArtifactInDir(result.artifact, expectedOut);
+    requireSafe(validateInventory(result.inventory, expected, repairs, prunable), index, log);
     return { ...result, drift };
   } catch (error) {
     if (drift) {
@@ -296,7 +399,7 @@ function localRuleIds() {
 }
 
 /**
- * Deterministic 40-hex build identity covering tooling/blacksand-t3/{bin,lib}.
+ * Deterministic 40-hex build identity covering tooling/blacksand-t3/{bin,lib} and Everblack policy.
  * Committing pin.json or unrelated repo changes (docs, gateway, CI) never
  * changes this digest or triggers a redundant T3 rebuild.
  */
@@ -311,6 +414,7 @@ function blacksandDigest() {
       else hash.update(fs.readFileSync(full));
     }
   };
+  hash.update(fs.readFileSync(path.join(ROOT, "../everblack/policy.mjs")));
   for (const sub of ["bin", "lib"]) walk(path.join(ROOT, sub));
   return hash.digest("hex").slice(0, 40);
 }
@@ -613,7 +717,7 @@ async function baselineLockfileFor(current, floor, { verifiedHead = null } = {})
   return { text: await readUpstreamLockfile(baseSha, { verifiedHead }), sha: baseSha };
 }
 
-/** Runs the 24h dependency age and integrity gate for a floating candidate. */
+/** Runs the dependency age and integrity gate for a floating candidate. */
 async function checkFloatingDependencies(ref, sha, baseline, { clockChecked, verifiedHead = null, noCache }) {
   if (!baseline || baseline.sha === sha) return { ok: true, lockText: baseline?.text ?? null, clockChecked };
   if (!clockChecked) {
@@ -623,6 +727,7 @@ async function checkFloatingDependencies(ref, sha, baseline, { clockChecked, ver
   }
   if (verifiedHead) progress("reading dependency lockfile");
   const newLock = await readUpstreamLockfile(sha, { verifiedHead });
+  await planRepairs(newLock, (await onlineFeed()).index);
   const gate = await dependencyAgeGate(baseline.text, newLock, {
     cacheFile: noCache ? null : path.join(STATE, "dependency-metadata.json"),
     onProgress: verifiedHead ? (counts) => progress("verifying dependencies", counts) : undefined,
@@ -651,17 +756,21 @@ async function checkFloatingDependencies(ref, sha, baseline, { clockChecked, ver
       clockChecked: true,
     };
   }
+  if (gate.advisories?.length) {
+    return { ok: false, needs: "maintainer", reasonClass: "publisher_change",
+      message: "Publisher review required for " + ref + ": " + details.join("; "), clockChecked: true };
+  }
   const releaseTimes = gate.young
-    .map(({ publishedAt }) => Date.parse(publishedAt))
+    .map(({ publishedAt, days = MIN_AGE_DAYS }) => Date.parse(publishedAt) + days * 86_400_000)
     .filter(Number.isFinite);
   const notBefore = releaseTimes.length
-    ? new Date(Math.max(...releaseTimes) + MIN_AGE_DAYS * 86_400_000).toISOString()
+    ? new Date(Math.max(...releaseTimes)).toISOString()
     : null;
   return {
     ok: false,
     needs: "wait",
     reasonClass: "dependency_age",
-    message: `waiting for ${ageText()} dependency soak on ${ref}: ${details.join("; ")}`,
+    message: `waiting for dependency publication age on ${ref}: ${details.join("; ")}`,
     notBefore,
     lockText: newLock,
     clockChecked: true,
@@ -680,13 +789,21 @@ function readSelection() {
 }
 
 async function chooseTarget(opts, current, {
-  channel, pin, digest, pDigest, mayCheck, preferredRef = null, verifiedHead = null, persistSelection = true,
+  channel, pin, digest, pDigest, mayCheck, verifiedHead = null, persistSelection = true,
 }) {
-  let { entry, newest, tags } = target(opts, current, channel, pin);
+  const { entry, newest, tags } = target(opts, current, channel, pin);
 
   // Explicit --ref, exact pinned release, or held policy (floor-only): no floating scan.
   if (opts.ref || entry?.mode === "pinned") {
-    return { ...newest, verdict: null, held: [], lockText: null, isFloorFallback: false };
+    checkRelease(newest.sha);
+    let lockText = null;
+    if (opts.ref && mayCheck) {
+      const base = await baselineLockfileFor(current, entry?.floor ?? pinReleaseOf(entry), { verifiedHead });
+      const checked = await checkFloatingDependencies(newest.ref, newest.sha, base, { verifiedHead, noCache: true });
+      if (!checked.ok) throw makeRoutedError(checked.message, checked.needs, checked.reasonClass);
+      lockText = checked.lockText;
+    }
+    return { ...newest, verdict: null, held: [], lockText, isFloorFallback: false };
   }
   if (entry?.mode === "held") {
     const heldEntry = {
@@ -707,8 +824,13 @@ async function chooseTarget(opts, current, {
   // instead of promoting an un-age-checked release past a dependency hold (Astra H3).
   if (!mayCheck && entry?.mode === "floating") {
     const cached = readSelection();
+    // A newer tag can finish its soak between two online checks. Never
+    // advertise an intermediate restart or promote an unchecked tag.
+    const evaluated = cached?.held?.[0] ?? cached;
     if (
       cached &&
+      evaluated.ref === newest.ref && evaluated.sha === newest.sha &&
+      (!current.sha || !cached.held?.length || cached.sha === current.sha) &&
       cached.channel === channel &&
       cached.rulesDigest === digest &&
       cached.policyDigest === pDigest &&
@@ -726,39 +848,17 @@ async function chooseTarget(opts, current, {
       };
     }
     if (current.sha) {
-      return { ref: current.ref, sha: current.sha, verdict: null, held: [], lockText: null, isFloorFallback: false };
+      return { ref: current.ref, sha: current.sha, held: [], awaitingCheck: newest.sha !== current.sha };
     }
   }
 
-  // If a peer machine (e.g., desktop client -> t3b-host update request) hinted a specific canonical tag,
-  // try that exact release first ONLY if it is strictly newer than current and passes the
-  // monotonic ledger (stale/downgrade hints are ignored without polluting `held`, Opus H3).
-  let validPreferred = null;
-  if (preferredRef && isReleaseTag(preferredRef, channel) && tags.includes(preferredRef)) {
-    const isNewerThanCurrent = !current.ref || !isReleaseTag(current.ref, channel) || compareRefs(preferredRef, current.ref) > 0;
-    if (isNewerThanCurrent) {
-      try {
-        const prefSha = revParse(preferredRef);
-        const prefCheck = checkLedgerCandidate(ledger, {
-          channel,
-          ref: preferredRef,
-          sha: prefSha,
-          currentRef: current.ref ?? null,
-          allowDowngrade: Boolean(opts["allow-downgrade"]),
-        });
-        if (prefCheck.ok) validPreferred = preferredRef;
-        else log(`ignoring peer hint ${preferredRef}: ${prefCheck.message}`);
-      } catch (error) {
-        log(`ignoring peer hint ${preferredRef}: ${error.message}`);
-      }
-    }
-  }
-  if (validPreferred) {
-    tags = [validPreferred, ...tags.filter((t) => t !== validPreferred)];
-  }
-  const start = validPreferred && tags[0] === validPreferred ? 0 : Math.max(0, tags.indexOf(newest.ref));
-  const candidates = tags.slice(start, start + MAX_FALLBACK);
-  const baseline = mayCheck && entry?.mode === "floating" && !opts["skip-age-gate"] ? await baselineLockfileFor(current, entry.floor, { verifiedHead }) : null;
+  // An installed floating channel catches up in one jump. Check the whole
+  // newest soaked tree, even when a peer requested an intermediate release.
+  // Keep the existing recovery scan for bootstrap and unpinned tracks.
+  const start = Math.max(0, tags.indexOf(newest.ref));
+  const limit = current.sha && entry?.mode === "floating" ? 1 : MAX_FALLBACK;
+  const candidates = tags.slice(start, start + limit);
+  const baseline = mayCheck ? await baselineLockfileFor(current, entry?.floor, { verifiedHead }) : null;
   let clockChecked = false;
   const held = [];
 
@@ -812,6 +912,7 @@ async function chooseTarget(opts, current, {
       if (i > 0 && current.sha && (sha === current.sha || commitTime(sha) <= commitTime(current.sha))) break;
       if (sha === current.sha) return finish({ ref, sha, verdict: null, held, lockText: baseline?.text ?? null, isFloorFallback: false });
 
+      checkRelease(sha);
       const verdict = await verdictFor(ref, sha, current, { digest, mayCheck, force: opts.force, channel, verifiedHead });
       if (verdict && !verdict.ok) {
         const { needs, reasonClass, ruleIds, driftId } = verdict;
@@ -820,7 +921,7 @@ async function chooseTarget(opts, current, {
         continue;
       }
 
-      if (mayCheck && entry?.mode === "floating" && !opts["skip-age-gate"]) {
+      if (mayCheck && baseline) {
         const depCheck = await checkFloatingDependencies(ref, sha, baseline, {
           clockChecked, verifiedHead, noCache: opts["no-cache"] || opts.force,
         });
@@ -877,7 +978,7 @@ async function chooseTarget(opts, current, {
 const heldLine = (held, installedRef) => {
   const first = held[0];
   const reason = first.message.split("\n")[0].replace(/\.? ?Nothing was installed\.?$/, "");
-  const suffix = first.needs === "wait" ? "Will retry automatically once the 24h soak completes." : "Run `blacksand t3 drift` to inspect.";
+  const suffix = first.needs === "wait" ? "Will retry automatically once the waiting period ends." : "Run `blacksand t3 drift` to inspect.";
   return `Staying on ${installedRef?.replace(/^v/, "") ?? "the installed build"}; ${first.ref.replace(/^v/, "")} is held (${reason}). ${suffix}`;
 };
 
@@ -898,7 +999,7 @@ function target(opts, current, channel, pin = readPin()) {
   if (opts.ref) return { newest: { ref: opts.ref, sha: revParse(opts.ref) } };
   const entry = channelEntry(pin, channel);
   if (entry?.mode === "pinned") return { entry, newest: { ref: entry.ref, sha: revParse(entry.sha) } };
-  const problem = unpinnedProblem(pin, channel, { unpinned: opts.unpinned, soakHours: SOAK_HOURS });
+  const problem = unpinnedProblem(pin, channel, { unpinned: opts.unpinned, soakHours: soakHoursFor(channel) });
   if (problem) throw new Error(problem);
   if (entry?.mode === "held" && entry.floor) {
     const newest = current.sha ? { ref: current.ref, sha: current.sha } : { ref: entry.floor.ref, sha: revParse(entry.floor.sha) };
@@ -1054,7 +1155,7 @@ function install(dir, build, { lockText = null, allowDowngrade = false } = {}) {
     slots: platform.slots,
     staged: dir,
     records: {
-      current: { ref, sha, version, blacksand, policyHead, policyDigest: pDigest, skipped, baselines, installedAt: new Date().toISOString() },
+      current: { ref, sha, version, inventory: build.inventory, blacksand, policyHead, policyDigest: pDigest, skipped, baselines, installedAt: new Date().toISOString() },
       previous: current,
       clearPending: true,
       build,
@@ -1091,6 +1192,7 @@ function keepPending(dir, build, { lockText = null } = {}) {
   const lockDigest = build.lockDigest ?? hashLockfile(lockText);
   const pDigest = build.policyDigest ?? policyDigest();
   writeActivationReceipt(RECEIPT, {
+    inventory: build.inventory, checkedAt: build.checkedAt, repairOf: build.repairOf,
     ref: build.ref,
     sha: build.sha,
     version: build.version,
@@ -1161,11 +1263,6 @@ function isPendingEligible(pending, { sha, digest, pDigest }) {
 
 // --------------------------------------------------------------- commands --
 
-function consumeUpdateRequests() {
-  if (!platform.requestsDir) return { count: 0, targets: [] };
-  return consumeRequests(platform.requestsDir, { log });
-}
-
 async function cmdUpdate(opts) {
   const release = await acquireLock();
   try {
@@ -1177,9 +1274,9 @@ async function cmdUpdate(opts) {
       await rerunHoldingLock(release);
       return;
     }
-    const { targets } = consumeUpdateRequests();
-    const preferredRef = !opts.ref && targets.length ? targets.sort(compareRefs).at(-1) : null;
-    await update({ ...opts, ...(preferredRef ? { _preferredRef: preferredRef } : {}) });
+    // Peer requests wake the updater. The host picks its own newest eligible release.
+    if (platform.requestsDir) consumeRequests(platform.requestsDir, { log });
+    await update(opts);
   } finally {
     await release();
   }
@@ -1206,14 +1303,16 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
   let staged = null;
   let gates;
   try {
+    build.checkedAt ??= new Date().toISOString();
     // Only authorized updates can consume a receipt. Upgrades and overrides compile independently.
     const session = verifiedHead && verifiedHead === build.policyHead && !build.explicitRef &&
-      !opts.unpinned && !opts["skip-age-gate"] && opts["soak-hours"] === undefined && !opts.force && !opts["no-cache"]
+      !opts.unpinned && opts["soak-hours"] === undefined && !opts.force && !opts["no-cache"]
       ? compilationFor(build.sha, build.version, true) : null;
-    const { artifact, skipped, drift, compilation } = await buildUpstream(build.sha, build.version, current, {
-      verifiedHead, compileRequest: session?.request,
+    const { artifact, inventory, skipped, drift, compilation } = await buildUpstream(build.sha, build.version, current, {
+      verifiedHead, lockText, compileRequest: session?.request,
     });
     gates = buildGates();
+    build.inventory = inventory;
     build.skipped = skipped;
     build.baselines = nextBaselines(current, build.sha, skipped);
     const leftOut = skipped.length ? ` Left out: ${labelsOf(skipped).join(", ")} (blacksand t3 drift shows why).` : "";
@@ -1228,9 +1327,10 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
     if (hashArtifact(staged) !== preTripwireDigest) {
       throw makeRoutedError("staged artifact changed during verification; refusing to sign", "maintainer", "integrity_mismatch");
     }
-    if (session && policyDigest() !== build.policyDigest) {
+    if (verifiedHead && policyDigest() !== build.policyDigest) {
       throw makeRoutedError("build policy changed during verification; refusing to sign", "maintainer", "integrity_mismatch");
     }
+    checkStaged(build);
     if (platform.sign) {
       progress("signing");
       platform.sign(staged);
@@ -1254,7 +1354,7 @@ async function buildStageVerifyAndActivate(build, current, opts, { lockText = nu
         }
         keepPending(staged, build, { lockText });
         staged = null;
-        throw new Error(`${build.version} is built but couldn't be installed (${error.message}); it stays staged and installs on the next update or restart`);
+        throw new Error(`${build.version} is built but couldn't be installed (${error.message}); it stays staged for recheck on the next update or restart`);
       }
       if (!opts.json) platform.notify("T3 Code (blacksand) updated", `${build.version} installed.${leftOut}`);
     }
@@ -1305,6 +1405,7 @@ async function update(opts) {
   if (auth.pin && !opts.ref) log(`policy: ${auth.head ? auth.head.slice(0, 10) : "verified"}`);
 
   const current = readJson(CURRENT, {});
+  const checkedAt = new Date().toISOString();
   const digest = blacksandDigest();
   const pDigest = policyDigest();
 
@@ -1312,6 +1413,7 @@ async function update(opts) {
   // blockers update needs.json, host-status.json, and OSC 7501 cleanly (Opus H4 / Astra M4).
   let chosen;
   try {
+    const flagged = await monitorInstalled(current, auth.head);
     platform.checkSigningReady?.();
     progress("fetching upstream");
     await fetchUpstream({ verifiedHead: auth.head });
@@ -1319,9 +1421,9 @@ async function update(opts) {
     chosen = await chooseTarget(opts, current, {
       channel, pin: auth.pin, digest, pDigest,
       mayCheck: true,
-      preferredRef: opts._preferredRef ?? null,
       verifiedHead: auth.head,
     });
+    if (flagged?.size) chosen.repair = await installedRepair(current, chosen, flagged, auth.head);
   } catch (error) {
     const { needs, reasonClass } = classifyError(error);
     const headline = String(error.message).split("\n")[0];
@@ -1350,8 +1452,10 @@ async function update(opts) {
     return;
   }
 
-  const { ref, sha, held, lockText, isFloorFallback } = chosen;
+  const { ref, sha, held, lockText, isFloorFallback, repair } = chosen;
   const build = {
+    ...(repair && { repairOf: current.installedAt }),
+    checkedAt,
     ref,
     sha,
     version: versionOf(ref, sha),
@@ -1362,11 +1466,7 @@ async function update(opts) {
     explicitRef: Boolean(opts.ref),
   };
   const expected = expectedBuild(opts);
-  if (!isExpectedBuild(build, expected)) {
-    throw new Error(`${unexpectedBuildMessage("the approved release", build, expected)}; check for updates again`);
-  }
-
-  // Record any held newest release (even if an older fallback release will be built/staged!).
+  // Publish a newly discovered hold even if a download named an older SHA.
   const newestHeld = held[0] ?? null;
   let newestHeldDriftId = newestHeld?.driftId ?? null;
   if (newestHeld) {
@@ -1405,9 +1505,17 @@ async function update(opts) {
     clearNeedsState();
   }
 
+  if (!isExpectedBuild(build, expected)) {
+    throw new Error(`${unexpectedBuildMessage("the approved release", build, expected)}; check for updates again`);
+  }
+
+  if (!repair && newestHeld && sha === current.sha && auth.entry?.mode === "floating") {
+    await refreshProviders({ force: false });
+    return;
+  }
   const pending = readPending();
   const isBuild = (record) => record?.sha === sha && record.blacksand === build.blacksand;
-  if (isBuild(current) && !opts.force) {
+  if (!repair && isBuild(current) && !opts.force) {
     log(`already on ${ref} (${sha.slice(0, 10)}); nothing to do`);
     if (!newestHeld) {
       publishHostStatus({ needs: "ok", policyHead: auth.head });
@@ -1416,20 +1524,21 @@ async function update(opts) {
     await refreshProviders({ force: false });
     return;
   }
-  if (!opts.force) {
+  if (!repair && !opts.force) {
     const failed = readJson(LAST_FAILURE, null);
     if (failed?.sha === sha && failed.blacksand === build.blacksand && failed.needs !== "retry" && failed.needs !== "wait") {
       log(`skipping ${ref} (${sha.slice(0, 10)}): this exact build already failed at ${failed.failedAt} (${failed.message}); fix and rerun with --force`);
       return;
     }
   }
-  if (isPendingEligible(pending, { sha, digest: build.blacksand, pDigest }) && !opts.force) {
+  if (isPendingEligible(pending, { sha, digest: build.blacksand, pDigest }) && !opts.force && (!repair || pending.repairOf === current.installedAt)) {
     // Revalidate the local activation receipt before reusing or installing any pending build (Opus M1).
     const receipt = readActivationReceipt(RECEIPT);
     const checked = receipt
       ? verifyActivationReceipt(receipt, { pending, stagedPath: platform.pendingPath, blacksand: digest, policyDigest: pDigest })
       : { ok: false, message: "staged build is missing its activation receipt" };
-    if (checked.ok) {
+    const problem = checked.ok ? stagedProblem(pending) : checked.message;
+    if (!problem) {
       if (opts["stage-only"] || platform.isRunning()) {
         log(`${ref} is already built and waiting for T3 Code (blacksand) to restart`);
         announceStaged(pending);
@@ -1442,9 +1551,10 @@ async function update(opts) {
       await refreshProviders({ force: false });
       return;
     }
-    log(`ignoring staged build (${checked.message}); rebuilding`);
+    log(`ignoring staged build (${problem}); rebuilding`);
   }
-  log(current.sha === sha ? `rebuilding ${ref} with the current strip rules` : `updating to ${ref} (${sha.slice(0, 10)})`);
+  if (repair) log(`rebuilding ${ref} to repair installed dependencies`);
+  else log(current.sha === sha ? `rebuilding ${ref} with the current strip rules` : `updating to ${ref} (${sha.slice(0, 10)})`);
   try {
     const res = await buildStageVerifyAndActivate(build, current, opts, { lockText, verifiedHead: auth.head });
     if (!newestHeld) {
@@ -1457,7 +1567,8 @@ async function update(opts) {
   } catch (error) {
     const { needs, reasonClass } = classifyError(error);
     const headline = String(error.message).split("\n")[0];
-    recordFailure(build, headline, { needs, reasonClass });
+    const dynamic = ["dependency_risk", "publisher_change", "release_revoked"].includes(reasonClass);
+    if (!dynamic) recordFailure(build, headline, { needs, reasonClass });
     const canFloorFallback =
       !current.sha &&
       !opts.ref &&
@@ -1488,8 +1599,17 @@ async function update(opts) {
         summary: error.message,
       });
       driftId = recorded.driftId;
+      // A later gate can fail after the online poll approved the source.
+      // Withdraw that offer immediately, including from offline startup.
+      if (current.sha && !opts.ref && auth.entry?.mode === "floating") {
+        saveSelection({
+          channel, rulesDigest: digest, policyDigest: pDigest, currentSha: current.sha,
+          ref: current.ref, sha: current.sha,
+          held: [{ ref, sha, needs, reasonClass, driftId, ruleIds: error.ruleIds ?? [], message: headline }],
+        });
+      }
       // Local packaging failures belong in last-failure.json, not the release verdict cache.
-      if (reasonClass !== "packaging_failure") {
+      if (!dynamic && reasonClass !== "packaging_failure") {
         recordVerdict(sha, digest, { ok: false, message: headline, needs, reasonClass, ruleIds: error.ruleIds ?? [], driftId, skipped: [] });
       }
       if (canFloorFallback) {
@@ -1580,28 +1700,28 @@ async function cmdUpgrade(opts) {
     }
     log(`upgrading ${channel}: ${prev?.ref ?? "(none)"} -> ${ref} (${sha.slice(0, 10)})`);
 
+    const checkedAt = new Date().toISOString();
     let newLock = null;
-    if (!opts["skip-age-gate"] && prev?.sha && prev.sha !== sha) {
+    if (prev?.sha && prev.sha !== sha) {
       const skew = await clockProblem();
       if (skew) throw new Error(skew);
       const baseLock = await readUpstreamLockfile(prev.sha);
       newLock = await readUpstreamLockfile(sha);
       const gate = await dependencyAgeGate(baseLock, newLock);
       if (gate.advisories.length) {
-        log(`advisory dependency notices (${gate.advisories.length}):`);
+        log(`publishing identity changes (${gate.advisories.length}):`);
         for (const { pkg, notes } of gate.advisories) log(`  note: ${pkg}: ${notes.join("; ")}`);
       }
       if (!gate.ok) {
         const held = heldDependencies(gate);
-        throw new Error(`dependency age/integrity gate held ${ref} (under ${ageText()} old or integrity mismatch):\n${held.map((h) => `  - ${h}`).join("\n")}\nRerun once aged, or pass --skip-age-gate to override explicitly.`);
+        throw new Error(`dependency age/integrity gate held ${ref} (under ${ageText()} old or integrity mismatch):\n${held.map((h) => `  - ${h}`).join("\n")}\nWait for publication age or request an exact signed dependency review.`);
       }
-      log(`dependency gate passed: ${gate.added} added package(s), all >= ${ageText()} old with verified registry integrity`);
+      log(`dependency gate passed: ${gate.added} added package(s), publication and registry integrity checked`);
     }
 
     const current = readJson(CURRENT, {});
     const build = {
-      ref,
-      sha,
+      checkedAt, ref, sha,
       version: versionOf(ref, sha),
       blacksand: blacksandDigest(),
       policyHead: repoHeadCommit(),
@@ -1687,17 +1807,24 @@ async function cmdPoll(opts) {
       await rerunHoldingLock(release);
       return;
     }
-    if (release) await fetchUpstream();
     const current = readJson(CURRENT, {});
+    let flagged;
+    if (release) {
+      if (installConfig) flagged = await monitorInstalled(current);
+      await fetchUpstream();
+    }
     const rawPending = readPending();
     const digest = blacksandDigest();
     const pDigest = policyDigest();
-    const pending = rawPending && (!rawPending.policyDigest || rawPending.policyDigest === pDigest) ? rawPending : null;
+    const problem = rawPending?.blacksand === digest && rawPending ? stagedProblem(rawPending) : null;
+    if (problem) log("Staged build needs rechecking: " + problem);
+    const pending = rawPending && !problem && (!rawPending.policyDigest || rawPending.policyDigest === pDigest) ? rawPending : null;
     const channel = cliChannel(opts.channel ?? appChannel());
     const configured = installConfig !== null;
     const chosen = hasMirror()
       ? await chooseTarget(opts, current, { channel, digest, pDigest, mayCheck: Boolean(release), persistSelection: configured })
       : null;
+    if (chosen && flagged?.size) chosen.repair = await installedRepair(current, chosen, flagged);
     const offer = pollOffer({ current, pending, target: chosen, rules: digest });
     let available = null;
     if (offer) {
@@ -1741,7 +1868,7 @@ async function cmdPoll(opts) {
       if (!preserveHostHold) clearNeedsState();
     }
 
-    const needsState = readNeedsState();
+    const needsState = installedRisk(current) ?? readNeedsState();
     const evaluation = uiEvaluationProjection(needsState, {
       currentDigest: digest,
       currentSha: current.sha,
@@ -1772,12 +1899,15 @@ const waitFor = async (condition, ms) => {
   return condition();
 };
 
-async function applyPending(expected = null) {
+async function applyPending(expected = null, online = false) {
   if (!readPending()) return;
   const release = await acquireLock();
   try {
     const pending = readPending();
     if (!pending) return;
+    if (pending.repairOf && pending.repairOf !== readJson(CURRENT, {}).installedAt) {
+      throw new Error("The installed build changed since the dependency repair was staged. Check for updates again.");
+    }
     if (!isExpectedBuild(pending, expected)) {
       throw new Error(`${unexpectedBuildMessage("the staged build", pending, expected)}; check for updates, then restart again`);
     }
@@ -1789,10 +1919,19 @@ async function applyPending(expected = null) {
     const auth = authorizePolicy({ channel, ref: pending.explicitRef ? pending.ref : null });
     if (!auth.ok) throw new Error(`refusing to activate staged build: ${auth.message}`);
     if (!pending.explicitRef) {
-      const problem = unpinnedProblem(auth.pin, channel, { soakHours: SOAK_HOURS });
+      const problem = unpinnedProblem(auth.pin, channel, { soakHours: soakHoursFor(channel) });
       if (problem) throw new Error(`refusing to activate staged build: ${problem}`);
     }
     const pDigest = policyDigest();
+    if (!pending.explicitRef && auth.entry?.mode === "floating") {
+      const current = readJson(CURRENT, {});
+      if (current.sha) {
+        const target = await chooseTarget({}, current, { channel, pin: auth.pin, digest, pDigest, mayCheck: false });
+        if (!pollOffer({ current, pending, target, rules: digest })?.staged) {
+          throw new Error("the staged build is no longer the selected release. Check for updates again.");
+        }
+      }
+    }
     const receipt = readActivationReceipt(RECEIPT);
     if (!receipt) {
       throw new Error("staged build is missing its activation receipt; rebuild with `blacksand t3 update`");
@@ -1804,6 +1943,8 @@ async function applyPending(expected = null) {
       policyDigest: pDigest,
     });
     if (!checked.ok) throw new Error(checked.message);
+    if (online) await onlineFeed();
+    checkStaged(pending);
     install(platform.pendingPath, pending);
     publishHostStatus({ needs: "ok", policyHead: auth.head });
   } finally {
@@ -1816,7 +1957,7 @@ async function cmdApply(opts) {
     const pid = Number(opts["wait-pid"]);
     if (pid && !(await waitFor(() => !isAlive(pid), 60_000))) throw new Error(`T3 Code (blacksand) (pid ${pid}) didn't quit`);
     if (!(await waitFor(() => !platform.isRunning(), 15_000))) throw new Error("T3 Code (blacksand) is still running");
-    await applyPending(expectedBuild(opts));
+    await applyPending(expectedBuild(opts), true);
   } catch (error) {
     log(`update not applied: ${error.message}; the new build stays staged`);
     platform.notify("T3 Code (blacksand) update not applied", error.message);
@@ -2191,15 +2332,21 @@ function cmdStatus() {
   const head = repoHeadCommit();
   console.log(`installed: ${current?.sha ? `${current.ref} (${current.sha.slice(0, 10)}) at ${current.installedAt}` : "none"}`);
   if (current?.skipped?.length) console.log(`left out:  ${labelsOf(current.skipped).join(", ")} (blacksand t3 drift)`);
-  if (pending) console.log(`staged:    ${pending.ref} (${pending.sha.slice(0, 10)}), installs when the app restarts`);
+  if (pending) console.log(`staged:    ${pending.ref} (${pending.sha.slice(0, 10)}), subject to recheck on restart`);
   const behind = buildStateLine({ current, pending, head: digest });
   if (behind) console.log(behind);
+  const report = readJson(PROTECTION, null);
+  if (report && report.sha === current?.sha && report.installedAt === current.installedAt) {
+    console.log("security:  " + (report.checkedAt ? new Date(report.checkedAt).toISOString() : "incomplete") + (fresh(report.checkedAt) ? "" : " (stale)") + (report.legacy ? " (upstream lock only)" : ""));
+    for (const item of report.blocked) console.log("blocked:   " + item);
+    for (const item of report.notices) console.log("notice:    " + item);
+  }
   const needs = uiEvaluationProjection(readNeedsState(), { currentDigest: digest, currentSha: current?.sha, repoRoot: evaluationRepoRoot() });
   if (needs) {
     console.log(`held:      ${needs.toVersion ?? "upstream"} [${needs.needs}/${needs.reasonClass}]${needs.driftId ? ` (${needs.driftId})` : ""}`);
   }
   console.log(trustLine({ head, recorded: verifiedHere(localGit(path.resolve(ROOT, "..", "..")), RECORD, Date.now()) }));
-  console.log(`channel:   ${channelPolicy(readPin(), appChannel(), { soakHours: SOAK_HOURS, minAgeDays: MIN_AGE_DAYS })}`);
+  console.log(`channel:   ${channelPolicy(readPin(), appChannel(), { soakHours: soakHoursFor(appChannel()), minAgeDays: MIN_AGE_DAYS })}`);
   console.log(`app:       ${fs.existsSync(platform.installedPath) ? platform.installedPath : "missing"}`);
   const schedule = readJson(SCHEDULE, null);
   const scheduled = platform.isScheduled();
@@ -2218,6 +2365,14 @@ async function cmdRollback() {
   try {
     const current = readJson(CURRENT, {});
     const previous = readJson(PREVIOUS, {});
+    if (previous.sha) {
+      checkRelease(previous.sha);
+      const packages = await installedPackages(previous);
+      let snapshot;
+      try { snapshot = loadFeed(FEED); }
+      catch { snapshot = await onlineFeed(); }
+      requireSafe(packages, snapshot.index);
+    }
     checkRecords();
     rollBackBuild({ journal: ACTIVATION, slots: platform.slots, records: { current: previous, previous: current, clearPending: false }, commit: commitRecords });
     // Durable ledger is intentionally preserved across rollbacks (ADR 0006 / H3).
@@ -2280,7 +2435,6 @@ const { positionals, values } = parseArgs({
     "stage-only": { type: "boolean", default: false },
     "no-install": { type: "boolean", default: false },
     "if-stranded": { type: "boolean", default: false },
-    "skip-age-gate": { type: "boolean", default: false },
     "expect-sha": { type: "string" },
     "expect-blacksand": { type: "string" },
     offline: { type: "boolean", default: false },
@@ -2323,7 +2477,7 @@ const builderCommands = {
   "build-artifact": async (opts) => {
     const baselines = opts.baselines ? JSON.parse(opts.baselines) : {};
     try {
-      const { artifact, skipped, typechecked, compilation } = await buildArtifact({
+      const { artifact, inventory, skipped, typechecked, compilation } = await buildArtifact({
         sha: opts.ref,
         version: opts["build-version"],
         platform,
@@ -2335,7 +2489,7 @@ const builderCommands = {
         onDrift: (drift) => emit({ type: "drift", drift }),
       });
       if (typechecked) emit({ type: "typechecked", sha: opts.ref, skipped });
-      else emit({ type: "artifact", artifact, skipped, compilation });
+      else emit({ type: "artifact", artifact, inventory, skipped, compilation });
     } catch (error) {
       if (error?.needs || error?.reasonClass || error?.gates) {
         emit({

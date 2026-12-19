@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { verifyStageInstalls } from "../lib/build.mjs";
 import { makeRules } from "../lib/rules.mjs";
 import { classify, installedPackages, main, releaseAgeConfig, shimEnv, stageDigest } from "../lib/stage-install.mjs";
+import { preferVerified } from "../lib/stage-preferences.mjs";
 import { applyRules } from "../lib/strip-engine.mjs";
 import { fakeStage, lockfile, quietly, scratch } from "./stage-fixtures.mjs";
 
@@ -81,6 +82,23 @@ test("an install aimed at the stage is refused however it's spelled; reading wha
   }
 });
 
+test("staging reuses a compatible parent edge, then the newest compatible verified version", () => {
+  const text = lockfile(["parent@1.0.0", "graceful-fs@4.2.11", "@s/b@2.1.0"])
+    .replace("snapshots:", "  graceful-fs@4.2.12:\n    resolution: {integrity: sha512-AAAA}\n\nsnapshots:")
+    .replace("  parent@1.0.0: {}", "  parent@1.0.0:\n    dependencies:\n      graceful-fs: 4.2.11");
+  const prefer = preferVerified(text + "  graceful-fs@4.2.12: {}\n");
+  const pkg = prefer({ name: "parent", version: "1.0.0", dependencies: { "graceful-fs": "^4.2.4" },
+    optionalDependencies: { "@s/b": "^2" }, peerDependencies: { "@s/b": "^2" } });
+  assert.equal(pkg.dependencies["graceful-fs"], "4.2.11");
+  assert.equal(pkg.optionalDependencies["@s/b"], "2.1.0");
+  assert.equal(pkg.peerDependencies["@s/b"], "^2");
+  const resolve = range => prefer({ dependencies: { "graceful-fs": range } }).dependencies["graceful-fs"];
+  assert.equal(resolve("^4"), "4.2.12");
+  for (const range of ["^5", "4.2.4", "latest", "npm:other@^4", "file:./other", "git+https://example.test/a"]) {
+    assert.equal(resolve(range), range);
+  }
+});
+
 describe("staged install guard", { concurrency: true }, () => {
 test("the staged install resolves without scripts, is checked, then installs frozen with a strict release age", async () => {
   const stage = fakeStage();
@@ -119,7 +137,9 @@ test("the guard runs only as the rule calls it, once per stage folder, inside th
   assert.equal(await quietly(() => main("guard", ["install", "--prod"], { cwd: stage.app, env: stage.env, installer: () => stage.env.BLACKSAND_T3_REAL_VP })), 0);
   await assert.rejects(stage.install(), /already installed once/);
   await assert.rejects(stage.install(scratch("outside")), /isn't in the build's private temp folder/);
-  // Upstream turning off pnpm's checks in the stage's own config.
+  const custom = fakeStage();
+  fs.appendFileSync(path.join(custom.app, "pnpm-workspace.yaml"), "pnpmfile: other.mjs\n");
+  await assert.rejects(custom.install(), /sets pnpmfile/);
   const loose = fakeStage();
   fs.appendFileSync(path.join(loose.app, "pnpm-workspace.yaml"), "trustLockfile: true\n");
   await assert.rejects(loose.install(), /sets trustLockfile/);
