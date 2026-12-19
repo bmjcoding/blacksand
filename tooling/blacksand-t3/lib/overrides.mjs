@@ -40,12 +40,16 @@ export function parseOverrides(text) {
 const spans = (overrides) =>
   overrides.map((o) => {
     const { name, version } = split(o.selector);
-    return { name, from: floorOf(version), to: o.version };
+    // Automatic fixes carry an exact digest. Never extend their span below
+    // the version whose incoming ranges the owner checked.
+    return { name, from: o.integrity ? version : floorOf(version), to: o.version, ...(o.parents && { parents: o.parents }) };
   });
 
 /** The overrides as pnpm-workspace.yaml `overrides:` lines. */
 export const overrideYamlLines = (overrides = readOverrides()) => [
-  ...new Set(spans(overrides).map((s) => `  "${s.name}@>=${s.from} <${s.to}": ${s.to}`)),
+  ...new Set(spans(overrides).flatMap(s => s.parents
+    ? Object.keys(s.parents).map(parent => `  "${parent}>${s.name}": ${s.to}`)
+    : `  "${s.name}@>=${s.from} <${s.to}": ${s.to}`)),
 ].join("\n");
 
 /** The overrides whose span holds a version `lockText` locks. */
@@ -61,13 +65,20 @@ export function addOverrides(yaml, overrides) {
   const found = yaml.split(anchor).length - 1;
   if (found !== 1) throw new RuleDrift(`pnpm-workspace.yaml: expected 1 match(es) of ${JSON.stringify(anchor)}, found ${found}`, { file: "pnpm-workspace.yaml", anchor });
   if (!overrides.length) return yaml;
+  const patches = overrides.flatMap(o => Object.entries(o.parents ?? {}))
+    .filter(([, p]) => p.patch).map(([pkg, p]) => `  "${pkg}": patches/blacksand-${p.patch}\n`).join("");
+  if (patches) {
+    const header = "\npatchedDependencies:\n";
+    if (!yaml.includes(header)) yaml += header;
+    yaml = yaml.replace(header, () => header + patches);
+  }
   return yaml.replace(anchor, () => `${anchor}  # blacksand security overrides (lib/overrides.json)\n${overrideYamlLines(overrides)}\n`);
 }
 
 /** The override covering `pkg` (name@version), or null. */
 export function overrideFor(pkg, overrides = readOverrides()) {
   const { name, version } = split(pkg);
-  return spans(overrides).find((s) => s.name === name && compareVersions(version, s.from) >= 0 && compareVersions(version, s.to) < 0) ?? null;
+  return spans(overrides).find((s) => s.name === name && (s.parents ? version === s.from : compareVersions(version, s.from) >= 0 && compareVersions(version, s.to) < 0)) ?? null;
 }
 
 /** `packages` (name@version) as a build with the overrides installs them. */
@@ -103,6 +114,7 @@ function raisedRange(name, range, overrides) {
 
 /** pnpm-workspace.yaml with every catalog entry inside an override's span raised to its fix. */
 export function raiseCatalog(yaml, overrides = readOverrides()) {
+  overrides = overrides.filter(o => !o.parents);
   if (!overrides.length) return yaml;
   const drift = (why) => new RuleDrift(`pnpm-workspace.yaml: ${why}`, { file: "pnpm-workspace.yaml" });
   let docs;

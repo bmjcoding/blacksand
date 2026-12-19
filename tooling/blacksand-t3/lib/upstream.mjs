@@ -13,7 +13,7 @@ export { UPSTREAM_URL };
  * A release must be this old before it's built, so a bad one has time to be
  * noticed and pulled upstream first. `--ref` skips it.
  */
-export const SOAK_HOURS = Number(process.env.BLACKSAND_T3_SOAK_HOURS ?? 24);
+export const soakHoursFor = (channel) => Number(process.env.BLACKSAND_T3_SOAK_HOURS ?? (channel === "nightly" ? 6 : 24));
 
 export const hasMirror = () => {
   if (!USE_BUILDER) return fs.existsSync(path.join(MIRROR, ".git"));
@@ -58,7 +58,7 @@ export const mirrorTags = () => mirrorTagTimes().map(({ tag }) => tag);
  * like v0.1.1-nightly.20261017.3234. Only canonical release tags count (pin.mjs),
  * ordered by release, not by tag date.
  */
-export function soakedTags(name, { soakHours = SOAK_HOURS } = {}) {
+export function soakedTags(name, { soakHours = soakHoursFor(name) } = {}) {
   const channel = cliChannel(name);
   if (!["nightly", "preview", "stable"].includes(channel)) throw new Error(`unknown channel ${channel}`);
   const tags = mirrorTagTimes()

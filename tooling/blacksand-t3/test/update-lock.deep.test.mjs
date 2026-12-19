@@ -9,6 +9,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
+import { copyRuntime } from "./copy-runtime.mjs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -18,7 +19,6 @@ import { HANDED_ENV, tryLock } from "../lib/lock.mjs";
 
 // ---------------------------------------------------------------- one holder --
 
-const REPO = path.dirname(path.dirname(new URL(import.meta.url).pathname));
 const LOCK_MODULE = new URL("../lib/lock.mjs", import.meta.url).href;
 const lockFile = () => path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3b-lock-"))), "update.lock");
 
@@ -234,8 +234,7 @@ function cli() {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3b-lock-cli-")));
   const repo = path.join(dir, "repo/tooling/blacksand-t3");
   fs.mkdirSync(repo, { recursive: true });
-  fs.cpSync(new URL("../../../src/trust", import.meta.url), path.join(dir, "repo/src/trust"), { recursive: true });
-  for (const part of ["bin", "lib"]) fs.cpSync(path.join(REPO, part), path.join(repo, part), { recursive: true });
+  copyRuntime(repo);
   const home = path.join(dir, "home");
   fs.mkdirSync(home, { mode: 0o700 });
   const state = path.join(repo, "state");

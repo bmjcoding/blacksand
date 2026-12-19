@@ -3,21 +3,32 @@
 // install (lib/stage-install.mjs). Resolved with scripts off, checked here
 // against age/integrity/local-tree rules, then installed frozen.
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { ageText, dependencyAgeGate, heldDependencies, lockIdentities, substitutions } from "./gates.mjs";
-import { inTree, parseLockfile, splitPackage } from "./lockfile.mjs";
-import { overrideFor, readOverrides } from "./overrides.mjs";
+import { inTree, parseLockfile, splitPackage, withoutPeers } from "./lockfile.mjs";
+import { applyOverrides, overrideFor, readOverrides } from "./overrides.mjs";
+
+// The owner requires every replacement in the final inventory. Preserve any
+// digest already locked upstream. New digests are verified during resolution.
+export function expectedPackages(text, overrides = readOverrides()) {
+  const locked = lockIdentities(text);
+  if (!overrides.length) return locked;
+  const packages = applyOverrides([...locked.keys()], overrides);
+  return new Map(packages.map(pkg => [pkg, locked.get(pkg) ?? null]));
+}
 
 /**
  * Checks `resolvedText` against `baseText`: every package comes from the npm
  * registry or upstream's tree, no existing version changed integrity, no
  * overridden version survived, and every newly added version has registry
- * integrity and (unless it's an override target) is at least MIN_AGE_DAYS old.
+ * integrity and passes the same age and publisher checks.
  */
 export async function checkResolution(baseText, resolvedText, { overrides = readOverrides(), what = "the lockfile", gate = dependencyAgeGate } = {}) {
-  const resolved = lockIdentities(resolvedText);
+  const lock = parseLockfile(resolvedText);
+  const resolved = lockIdentities(lock);
   const packages = new Set(resolved.keys());
   if (!packages.size) throw new Error(`${what} lists no packages; refusing to install a resolution nothing checked`);
   const survived = [...packages].filter((pkg) => overrideFor(pkg, overrides));
@@ -25,12 +36,38 @@ export async function checkResolution(baseText, resolvedText, { overrides = read
   const base = lockIdentities(baseText);
   const swapped = substitutions(base, resolved);
   if (swapped.length) throw new Error(`${what} changed what an already checked version is, so nothing was installed: ${swapped.map(({ pkg, why }) => `${pkg} ${why}`).join(", ")}`);
+  for (const { selector, version, integrity } of overrides) {
+    if (!integrity) continue;
+    const pkg = splitPackage(selector).name + "@" + version;
+    if (resolved.get(pkg) !== integrity) throw new Error("Missing or substituted dependency repair: " + pkg);
+  }
+  const migrations = [];
+  for (const { selector, version, parents } of overrides) {
+    if (!parents) continue;
+    const name = splitPackage(selector).name;
+    const pkg = name + "@" + version;
+    migrations.push({ source: selector, pkg });
+    const seen = new Set();
+    if (lock.constraints.has(pkg) || lock.patched.has(pkg) || lock.patched.has(name)) throw new Error("Unexpected migration target: " + pkg);
+    for (const [key, edges] of lock.edges) {
+      const parent = withoutPeers(key);
+      for (const [field, child] of edges) {
+        if (withoutPeers(child) !== pkg) continue;
+        const p = parents[parent];
+        if (!p || !field.endsWith(" " + name) || resolved.get(parent) !== p.integrity) throw new Error("Unreviewed consumer of " + pkg);
+        const hash = p.patch ? createHash("sha256").update(fs.readFileSync(new URL("./files/migrations/" + p.patch, import.meta.url))).digest("hex") : p.existingPatch;
+        if (lock.patched.get(parent) !== hash || (hash && !key.includes("(patch_hash=" + hash + ")"))) throw new Error("Unexpected consumer patch: " + parent);
+        seen.add(parent);
+      }
+    }
+    if (seen.size !== Object.keys(parents).length) throw new Error("Missing reviewed consumer of " + pkg);
+  }
   const targets = new Set(overrides.map((o) => `${o.selector.slice(0, o.selector.lastIndexOf("@"))}@${o.version}`));
   const added = [...packages].filter((pkg) => !base.has(pkg) && !targets.has(pkg)).sort();
   if ([...packages].some((pkg) => !base.has(pkg))) {
-    const result = await gate(baseText, resolvedText);
-    const held = heldDependencies({ ...result, young: result.young.filter(({ pkg }) => !targets.has(pkg)) });
-    if (held.length) throw new Error(`${what} resolved versions it can't vouch for (under ${ageText()} old, undated, or not the registry's bytes), so nothing was installed: ${held.join(", ")}`);
+    const result = await gate(baseText, resolvedText, { migrations });
+    const held = heldDependencies(result);
+    if (held.length) throw new Error(`${what} resolved versions it can't vouch for (under ${ageText()} old, undated, changed publisher or repository, or mismatched registry bytes), so nothing was installed: ${held.join(", ")}`);
   }
   return { packages, added };
 }

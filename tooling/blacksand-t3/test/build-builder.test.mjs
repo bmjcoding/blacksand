@@ -93,8 +93,12 @@ function unpack(archive) {
 
 test("the build account's code carries pin.json, bound to the build's commit", () => {
   const clone = fakeClone();
-  const code = unpack(snapshotArchive({ root: clone, sha: SHA }));
-  assert.deepEqual(fs.readdirSync(code).sort(), ["bin", "lib", "pin.json", SNAPSHOT_FILE].sort());
+  const repairs = [{ selector: "demo@1.0.0", version: "1.0.1", integrity: "sha512-AAAA" }];
+  const advisories = Buffer.from("feed");
+  const code = unpack(snapshotArchive({ root: clone, sha: SHA, advisories, repairs }));
+  assert.deepEqual(fs.readdirSync(code).sort(), ["advisories.gz", "bin", "lib", "pin.json", SNAPSHOT_FILE].sort());
+  assert.deepEqual(verifySnapshot({ root: code, sha: SHA, advisories }).repairs, repairs);
+  assert.throws(() => verifySnapshot({ root: code, sha: SHA, advisories: Buffer.from("wrong") }), /snapshot mismatch/);
   assert.equal(fs.readFileSync(path.join(code, "pin.json"), "utf8"), fs.readFileSync(path.join(clone, "pin.json"), "utf8"));
   const snapshot = verifySnapshot({ root: code, sha: SHA });
   assert.equal(snapshot.pinnedBy, "nightly");

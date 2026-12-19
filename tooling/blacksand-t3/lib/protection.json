@@ -1,0 +1,37 @@
+{
+  "revokedReleases": [],
+  "revokedPackages": [],
+  "reviews": [
+    {
+      "scope": "migration",
+      "pkg": "tar@8.1.9",
+      "integrity": "sha512-Plyss5boVYRxjz6MJKWsEvXdCsIHqIheY/E/ZqbNIbsPhh0IBIvfumnSHzjeZT3tNV3k5+37+YR5sGoFi9ZIBg==",
+      "source": "tar@7.5.22",
+      "sourceIntegrity": "sha512-MFO/QzvtAOmJbkhOaCTvbGcFN9L9b+JunIsDwaKljSOdcLMea3NJ1k9Usz/rjdfSXTq4dfzfeS7W4p4YOAAHeA==",
+      "publisher": "GitHub Actions",
+      "previousPublisher": "isaacs",
+      "repository": "https://github.com/isaacs/node-tar",
+      "commit": "a7211c2cb3e7799c556ba267fc8493fa414aa68d",
+      "parents": {
+        "app-builder-lib@26.16.1": {
+          "integrity": "sha512-FhaO6YOup01ZfQW0Z6gt3AyukJjv1gW4uFK47jTgwcHZKqyN/fSlK2LqPf9tAeZYLP2bRJLDzeOkRImsw2X4Pg==",
+          "range": "^7.5.7",
+          "existingPatch": "a779a79aad4c819f2b159aaaf78a5c932523429d766c60d8a1de62635e749a6a"
+        },
+        "node-gyp@12.4.0": {
+          "integrity": "sha512-OMcPNvqTCFUnNaBlmdgq+lfNqY7gTiSmNRDjY3uAXRyudeKZEZxu3CLtjMQrx4zZxCX2b/mpNqTtwuCJgXhHkw==",
+          "range": "^7.5.4",
+          "patch": "node-gyp-tar8.patch"
+        },
+        "@mapbox/node-pre-gyp@2.0.3": {
+          "integrity": "sha512-uwPAhccfFJlsfCxMYTwOdVfOz3xqyj8xYL3zJj8f0pb30tLohnnFPhLuqp4/qoEz8sNxe4SESZedcBojRefIzg==",
+          "range": "^7.4.0",
+          "patch": "node-pre-gyp-tar8.patch"
+        }
+      },
+      "expires": "2027-01-18T00:00:00Z",
+      "reason": "No safe 7.x. Adapt streaming extraction and callbacks in the two legacy consumers. The existing app-builder-lib patch only changes NSIS.",
+      "evidence": "Verified SLSA v1 from .github/workflows/release.yml at refs/tags/v8.1.9, https://github.com/isaacs/node-tar/actions/runs/49604363646/attempts/1"
+    }
+  ]
+}

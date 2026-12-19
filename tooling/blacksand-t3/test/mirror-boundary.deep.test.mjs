@@ -135,7 +135,7 @@ function cli(extra = {}) {
     expectedBuild: () => null, isExpectedBuild: () => true,
     recordFailure: quiet, clearFailure: quiet, recordVerdict: quiet,
     clearNeedsState: quiet, recordCapsuleAndNeeds: () => ({ driftId: null, shouldNotify: false }),
-    readNeedsState: () => null, uiEvaluationProjection: () => null, evaluationRepoRoot: () => null,
+    monitorInstalled: () => {}, installedRisk: () => null, readNeedsState: () => null, uiEvaluationProjection: () => null, evaluationRepoRoot: () => null,
     publishHostStatus: quiet, emitOsc7501: quiet, refreshProviders: async () => {},
     classifyError: () => ({ needs: "retry", reasonClass: "error" }),
     isPendingEligible: () => false, readActivationReceipt: () => null, verifyActivationReceipt: () => ({ ok: false }),

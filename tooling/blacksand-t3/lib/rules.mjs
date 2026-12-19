@@ -162,7 +162,7 @@ export function checkRunnerLaunch(text, file = "packages/ssh/src/tunnel.ts") {
   return text;
 }
 
-export const makeRules = ({ updater }) => [
+export const makeRules = ({ updater, build }) => [
   // --------------------------------------------------- telemetry & cloud --
   {
     id: "server/analytics-noop-layer",
@@ -279,6 +279,26 @@ export const makeRules = ({ updater }) => [
       },
     ],
   },
+  // These Vitest stories appeared after 6288. Insert a reserved suffix only
+  // between a reviewed host and its exact port or path. Keep endpoint identities
+  // distinct and let the ordinary host scan catch new URLs, even in these files.
+  ...[
+    ["Authorization", /(?<="http:\/\/(?:192\.168\.1\.90|100\.101\.102\.90)|"(?:http|ws):\/\/192\.168\.1\.77)(?=:3773")/],
+    ["ConnectionLifecycle", /(?<="http:\/\/(?:192\.168\.1\.(?:20|50|51|52|60|61)|100\.101\.102\.(?:20|50)))(?=:3773")/],
+    ["Onboarding", /(?<="http:\/\/192\.168\.1\.(?:40|44|88)|"(?:http|ws):\/\/192\.168\.1\.(?:89|98))(?=:3773")/],
+    ["RpcSession", /(?<="http:\/\/192\.168\.1\.99)(?=:3773")/],
+    ["PullRequests", /(?<="https:\/\/github\.example\.com)(?=\/external\/oss\/pull\/9")/],
+    ["PullRequestsHelper", /(?<="https:\/\/github\.example\.com)(?=\/(?:acme\/web\/pull\/1|external\/oss\/pull\/9)")/, "testkit/story/PullRequests.ts"],
+    ["ServerLifecycle", /(?<="https:\/\/mcp\.linear\.app)(?=\/v[12]")/],
+  ].map(([story, find, file = "stories/" + story + ".story.ts"]) => ({
+    id: "client/story-" + story.toLowerCase(),
+    why: "Keep the client-runtime story's simulated endpoints on reserved names",
+    kind: "rewrite",
+    roots: ["packages/client-runtime"],
+    include: new RegExp("/packages/client-runtime/" + RegExp.escape(file) + "$"),
+    find,
+    replace: ".invalid",
+  })),
   {
     id: "server/wire-benchmark-tailnet-fixture",
     why: "Use a reserved hostname of the same byte length for the wire benchmark's mock tailnet endpoint",
@@ -1081,7 +1101,7 @@ export const makeRules = ({ updater }) => [
           "          ? `${serverLabel} update queued`\n" +
           "          : m(msg`${{ serverLabel }} updated`),\n" +
           "        description: queuedOnHost\n" +
-          "          ? `Host updater requested to build v${result.value.targetVersion} under signed policy.`\n" +
+          "          ? `The host will check for the latest release allowed by its signed policy.`\n" +
           '          : selfUpdate === "desktop-managed"\n' +
           "            ? m(msg`Desktop app relaunched on ${{ version: result.value.targetVersion }}.`)\n" +
           "            : m(msg`Reconnected on t3@${{ version: result.value.targetVersion }}.`),\n" +
@@ -1240,19 +1260,23 @@ export const makeRules = ({ updater }) => [
   },
 
   // ----------------------------------------- dependency & device-tool guards --
+  ...(build?.repairs ?? []).flatMap(fix => Object.values(fix.parents ?? {}).filter(p => p.patch).map(({ patch }) => ({
+    id: "deps/" + patch, kind: "write", file: "patches/blacksand-" + patch,
+    why: "Adapt a reviewed consumer to the replacement API", content: readFile("migrations/" + patch),
+  }))),
   {
     id: "deps/security-overrides",
     why: "Vulnerable dependency versions upstream hasn't fixed, replaced with vetted fixes (lib/overrides.json)",
     kind: "transform",
     file: "pnpm-workspace.yaml",
-    transform: (yaml, { read }) => addOverrides(yaml, neededOverrides(read("pnpm-lock.yaml"))),
+    transform: (yaml, { read }) => addOverrides(yaml, [...neededOverrides(read("pnpm-lock.yaml")), ...(build?.repairs ?? [])]),
   },
   {
     id: "deps/security-overrides-catalog",
     why: "Raise catalog entries inside the span of a needed security override",
     kind: "transform",
     file: "pnpm-workspace.yaml",
-    transform: (yaml, { read }) => raiseCatalog(yaml, neededOverrides(read("pnpm-lock.yaml"))),
+    transform: (yaml, { read }) => raiseCatalog(yaml, [...neededOverrides(read("pnpm-lock.yaml")), ...(build?.repairs ?? [])]),
   },
   {
     id: "deps/desktop-build-scripts-only",
@@ -2495,17 +2519,17 @@ export const makeRules = ({ updater }) => [
   },
   {
     id: "web/blacksand-update-icon-states",
-    why: "Style ready-to-install badge in theme green and add amber shield+wrench needs-rules icon",
+    why: "Distinguish verified installs, new holds and acknowledged holds",
     file: "apps/web/src/components/sidebar/DesktopUpdateStatusIcon.tsx",
     edits: [
       {
         find: 'import { CheckIcon, CircleArrowUpIcon, DownloadIcon, RotateCwIcon } from "lucide-react";\n',
         replace:
-          'import { CheckIcon, CircleArrowUpIcon, DownloadIcon, RotateCwIcon, ShieldAlertIcon, WrenchIcon } from "lucide-react";\n',
+          'import { CheckIcon, CircleArrowUpIcon, DownloadIcon, RotateCwIcon, ShieldAlertIcon, ShieldIcon, WrenchIcon } from "lucide-react";\n',
       },
       {
         find: '  | "downloaded"\n  | "everything";\n',
-        replace: '  | "downloaded"\n  | "everything"\n  | "needs-rules";\n',
+        replace: '  | "downloaded"\n  | "everything"\n  | "needs-rules"\n  | "acknowledged";\n',
       },
       {
         find: '      <span className="absolute -right-1 -bottom-1 grid size-2.5 place-items-center rounded-full bg-foreground text-background">\n',
@@ -2530,7 +2554,8 @@ export const makeRules = ({ updater }) => [
         find: '  if (status === "everything") return <CircleArrowUpIcon className="size-4" />;\n',
         replace:
           '  if (status === "everything") return <CircleArrowUpIcon className="size-4" />;\n' +
-          '  if (status === "needs-rules") return <DesktopUpdateNeedsRulesIcon />;\n',
+          '  if (status === "needs-rules") return <DesktopUpdateNeedsRulesIcon />;\n' +
+          '  if (status === "acknowledged") return <ShieldIcon className="size-4" />;\n',
       },
     ],
   },
@@ -2542,7 +2567,7 @@ export const makeRules = ({ updater }) => [
       {
         find: 'import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";\n',
         replace:
-          'import { BlacksandDriftPopover } from "./BlacksandDriftPopover";\n' +
+          'import { BlacksandDriftPopover, useDriftAcknowledgment } from "./BlacksandDriftPopover";\n' +
           'import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";\n',
       },
       {
@@ -2620,6 +2645,7 @@ export const makeRules = ({ updater }) => [
           "  });\n",
         replace:
           "  const blacksandEvaluation = state?.blacksandEvaluation ?? null;\n" +
+          "  const review = useDriftAcknowledgment(blacksandEvaluation);\n" +
           "  const hasDriftHold = blacksandEvaluation !== null;\n" +
           "  const { iconStatus, showUpdateDetails, showUpdateIconState } = resolveSidebarUpdatePresentation({\n" +
           "    action,\n" +
@@ -2628,7 +2654,12 @@ export const makeRules = ({ updater }) => [
           "    isDownloading,\n" +
           "    showCheckIcon,\n" +
           "    hasDriftHold,\n" +
-          "  });\n",
+          "  });\n" +
+          '  const compactHold = iconStatus === "needs-rules" && review.acknowledged;\n',
+      },
+      {
+        find: "        status={iconStatus}\n",
+        replace: '        status={compactHold ? "acknowledged" : iconStatus}\n',
       },
       {
         find:
@@ -2654,11 +2685,7 @@ export const makeRules = ({ updater }) => [
         replace:
           "  const tooltip =\n" +
           '    iconStatus === "needs-rules"\n' +
-          '      ? blacksandEvaluation?.needs === "maintainer"\n' +
-          '        ? "Update held · Maintainer review required"\n' +
-          '        : blacksandEvaluation?.needs === "owner"\n' +
-          '          ? "Update held · Owner action required"\n' +
-          '          : "Update held · Rule drift — click to inspect"\n' +
+          '      ? review.tooltip\n' +
           "      : runsEverything\n" +
           "        ? everything.summary\n" +
           "        : showUpdateDetails\n" +
@@ -2677,7 +2704,7 @@ export const makeRules = ({ updater }) => [
           "        : !canCheckForUpdate(state);\n" +
           "  const isInteractionDisabled = disabled || isActionPending || isRunningEverything;\n" +
           "  const showReleaseNotesPopover =\n" +
-          "    !isRunningEverything && shouldUseSidebarUpdateReleaseNotesPopover(showUpdateDetails, state);\n" +
+          '    iconStatus !== "needs-rules" && !isRunningEverything && shouldUseSidebarUpdateReleaseNotesPopover(showUpdateDetails, state);\n' +
           "  const showDriftPopover = !isRunningEverything && !showReleaseNotesPopover && hasDriftHold;\n",
       },
       {
@@ -2709,12 +2736,12 @@ export const makeRules = ({ updater }) => [
           '                  "bg-success/16 text-success-foreground",\n' +
           '                  !isInteractionDisabled && "hover:bg-success/24",\n' +
           "                )\n" +
-          '              : iconStatus === "needs-rules"\n' +
+          '              : iconStatus === "needs-rules" && !compactHold\n' +
           "                ? cn(\n" +
           '                    "bg-warning-surface text-warning-foreground",\n' +
           '                    !isInteractionDisabled && "hover:bg-warning/20",\n' +
           "                  )\n" +
-          "                : showUpdateIconState\n" +
+          "                : showUpdateIconState && !compactHold\n" +
           "                  ? cn(\n" +
           '                      "bg-sidebar-control-surface text-sidebar-foreground",\n' +
           '                      !isInteractionDisabled && "hover:bg-sidebar-row-hover",\n' +
@@ -2724,7 +2751,7 @@ export const makeRules = ({ updater }) => [
         find: "          {statusIcon}\n        </button>\n",
         replace:
           "          {statusIcon}\n" +
-          '          {(iconStatus === "downloaded" || iconStatus === "everything") && hasDriftHold ? (\n' +
+          '          {hasDriftHold && (compactHold || iconStatus === "downloaded" || iconStatus === "available" || iconStatus === "everything") ? (\n' +
           '            <span aria-hidden="true" className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-warning ring-2 ring-sidebar-control-surface" />\n' +
           "          ) : null}\n" +
           "        </button>\n",
@@ -2852,6 +2879,8 @@ export const makeRules = ({ updater }) => [
           '                  <div className={showReleaseNotesPopover ? "mt-2 border-t border-border/60 pt-2" : undefined}>\n' +
           "                    <BlacksandDriftPopover\n" +
           "                      evaluation={blacksandEvaluation}\n" +
+          "                      review={review}\n" +
+          "                      currentVersion={state?.currentVersion}\n" +
           "                      isChecking={showCheckIcon}\n" +
           '                      hasFallbackReady={action === "install"}\n' +
           "                      onClose={() => {\n" +

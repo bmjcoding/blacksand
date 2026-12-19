@@ -280,7 +280,7 @@ export const hashLockfile = (text) => (typeof text === "string" ? createHash("sh
 
 /**
  * Deterministic 64-hex content digest of every policy and build input:
- * `.allowed_signers`, `src/trust/*.ts`, `pin.json`, `bin/`, and `lib/`.
+ * `.allowed_signers`, `src/trust/*.ts`, Everblack policy, `pin.json`, `bin/`, and `lib/`.
  * Unrelated commits on `main` (docs, gateway, CI) leave this digest unchanged
  * so staged builds are never stranded by unrelated merges (Opus H2 / Astra M2).
  */
@@ -324,6 +324,7 @@ function digestPolicyFiles({ componentRoot, repoRoot = path.resolve(componentRoo
       addFile(`src/trust/${name}`, path.join(trustDir, name));
     }
   }
+  addFile("tooling/everblack/policy.mjs", path.join(repoRoot, "tooling/everblack/policy.mjs"));
   addFile("pin.json", path.join(componentRoot, "pin.json"));
   walk(path.join(componentRoot, "bin"), "bin");
   walk(path.join(componentRoot, "lib"), "lib");
@@ -333,13 +334,13 @@ function digestPolicyFiles({ componentRoot, repoRoot = path.resolve(componentRoo
 /** Writes the owner-controlled local activation receipt atomically (mode 0600). */
 export function writeActivationReceipt(
   file,
-  { ref, sha, version, blacksand, policyDigest, policyHead = null, artifactDigest, lockDigest = null, createdAt = new Date().toISOString() },
+  { ref, sha, version, blacksand, policyDigest, policyHead = null, artifactDigest, lockDigest = null, inventory = null, checkedAt = null, repairOf = null, createdAt = new Date().toISOString() },
 ) {
   if (!SHA.test(String(sha))) throw new Error("receipt needs a 40-char upstream sha");
   if (!SHA.test(String(blacksand))) throw new Error("receipt needs a 40-char blacksand digest");
   if (!HEX64.test(String(policyDigest))) throw new Error("receipt needs a 64-char policyDigest");
   if (!HEX64.test(String(artifactDigest))) throw new Error("receipt needs a 64-char artifactDigest");
-  const receipt = { version: 2, ref, sha, buildVersion: version, blacksand, policyDigest, policyHead, artifactDigest, lockDigest, createdAt };
+  const receipt = { version: 2, inventoryDigest: hashLockfile(JSON.stringify([inventory, checkedAt, repairOf])), ref, sha, buildVersion: version, blacksand, policyDigest, policyHead, artifactDigest, lockDigest, createdAt };
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   writeJsonAtomic(file, receipt, { mode: 0o600 });
   return receipt;
@@ -366,6 +367,9 @@ export function readActivationReceipt(file) {
 export function verifyActivationReceipt(receipt, { pending, stagedPath, blacksand, policyDigest = null }) {
   if (!receipt || (receipt.version !== 1 && receipt.version !== 2)) {
     return { ok: false, message: "staged build has no valid activation receipt; rebuild with `blacksand t3 update`" };
+  }
+  if ((pending?.inventory || receipt.inventoryDigest) && receipt.inventoryDigest !== hashLockfile(JSON.stringify([pending?.inventory ?? null, pending?.checkedAt ?? null, pending?.repairOf ?? null]))) {
+    return { ok: false, message: "staged dependency inventory differs from activation receipt" };
   }
   if (receipt.sha !== pending?.sha) {
     return { ok: false, message: `activation receipt sha (${receipt.sha?.slice(0, 10)}) does not match staged build (${pending?.sha?.slice(0, 10)})` };

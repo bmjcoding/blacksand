@@ -65,11 +65,10 @@ the audited one (`tooling/blacksand-t3/test/fixtures/pin-file-digests.json` hold
 digest named). Once the new pin is committed, a small cleanup removes everything that served
 only the old pin.
 
-The evaluator pins only a release that its strict rules apply to. So a machine that
-follows the pin doesn't meet a strict rule that fails. If a strict rule fails anyway,
-the update stops. On a track built without a pin, the update runs the rules first. It
-falls back to the newest release, up to 5 back, that still works. If none works, the
-machine stays on the installed build and says why.
+On an installed floating channel the updater checks every strict rule against
+the newest eligible release. A failure keeps the installed build in place and
+opens one review covering all outstanding rules for that release. Only first
+installs and unpinned tracks search up to five releases for a working build.
 
 ## What the rules change
 

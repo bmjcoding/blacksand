@@ -1,0 +1,9 @@
+diff --git a/lib/install.js b/lib/install.js
+--- a/lib/install.js
++++ b/lib/install.js
+@@ -233,3 +233,4 @@
+               }),
+-              tar.extract({
++              input => tar.extract({
++                input,
+                 strip: 1,

@@ -1,4 +1,6 @@
 import { test } from "node:test";
+import { soakedTags } from "../lib/upstream.mjs";
+import { expectedBuild, isExpectedBuild, pollOffer, staleRulesProblem, unexpectedBuildMessage } from "../lib/expect.mjs";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -67,6 +69,8 @@ function fixture(overrides = {}) {
   const events = [], calls = [], writes = [], capsules = [];
   const noop = () => {};
   const ctx = vm.createContext({
+    monitorInstalled: noop, checkRelease: noop, checkStaged: noop, stagedProblem: noop, validateInventory: noop, requireSafe: noop,
+    planRepairs: () => ({ repairs: [], expected: new Map() }), onlineFeed: () => ({}),
     performance, verification, typecheckGates, buildGates, networkFailure, buildDriftCapsule, sanitizeGuest, checkFloors, needsFloorRaise, USE_BUILDER: false,
     floorLine, channelEntry, pinReleaseOf, upgradedEntry, upgradeProblem, isReleaseTag,
     process: { exitCode: 0 }, cliChannel: String, CURRENT: "", readJson: () => ({}),
@@ -323,7 +327,7 @@ test("poll and download share metadata but always check the registry clock first
 });
 
 test("activation verifies a disposable copy, checks the original again and reports the action it took", async () => {
-  const bypass = ["force", "no-cache", "soak-hours", "skip-age-gate", "unpinned", "explicit", "unverified"];
+  const bypass = ["force", "no-cache", "soak-hours", "unpinned", "explicit", "unverified"];
   for (const mode of ["running", "stopped", "stage-only", "changed", "egress", "scan", "copy", "policy", ...bypass]) {
     const { ctx, calls } = fixture();
     const noop = () => {};
@@ -436,7 +440,7 @@ test("floating selection shares the soaked list and verdict digest, retries on f
   const options = { channel: "nightly", pin, digest: previous, pDigest: "policy", mayCheck: true };
   const verdicts = { [sha + ":" + previous.slice(0, 16)]: { ok: false, needs: "fix", message: "held" } };
   const { ctx } = fixture({
-    SOAK_HOURS: 24, MAX_FALLBACK: 5, LEDGER: "", VERDICTS: "", DRIFT_DIR: ".", path, fs: { existsSync: () => false },
+    soakHoursFor: () => 6, MAX_FALLBACK: 5, LEDGER: "", VERDICTS: "", DRIFT_DIR: ".", path, fs: { existsSync: () => false },
     unpinnedProblem, compareRefs, channelOfRef: () => "nightly", safeStem: String, readLedger: () => ({}),
     soakedTags: (_, { soakHours }) => { scans.push(soakHours); return [ref, floor.ref]; },
     revParse: (tag) => tag === ref ? sha : previous, checkLedgerCandidate: () => ({ ok: true }),
@@ -465,4 +469,91 @@ test("floating selection shares the soaked list and verdict digest, retries on f
   assert.equal(moved.isFloorFallback, true);
   assert.equal(moved.sha, previous);
   assert.deepEqual([observed, checks], [[], []]);
+});
+
+test("one week away gives one review of the newest six-hour nightly, then one verified restart", async () => {
+  const days = Array.from({ length: 8 }, (_, i) => ({
+    ref: `v0.1.17-nightly.2026121${i}.62${10 + i}`, sha: String(i).repeat(40),
+  }));
+  const [current, , , , , clean, sixth, seventh] = days;
+  const entry = { mode: "floating", floor: current };
+  const pin = { version: 2, channels: { nightly: entry } };
+  const ruleIds = ["desktop/day3", "server/day6", "web/day7"];
+  const options = { channel: "nightly", pin, digest: previous, pDigest: "policy", mayCheck: true };
+  const checks = [], reviews = [], installs = [], builds = [];
+  const noop = () => {};
+  let selection, pending = { ...clean, channel: "nightly", blacksand: previous };
+  let blocked = true;
+  let now = 7 * 86400 + 6 * 3600 - 1;
+  const { ctx, capsules } = fixture({
+    soakHoursFor: () => 6, MAX_FALLBACK: 5, LEDGER: "", VERDICTS: "verdicts", RECEIPT: "", LAST_FAILURE: "failed",
+    DRIFT_DIR: ".", path, fs: { existsSync: () => false }, safeStem: String, compareRefs, channelOfRef: () => "nightly",
+    mirrorTagTimes: () => days.map(({ ref }, i) => ({ tag: ref, time: i * 86400 })),
+    revParse: (tag) => days.find((d) => d.ref === tag).sha, commitTime: Number,
+    unpinnedProblem, readLedger: noop, checkLedgerCandidate: () => ({ ok: true }), recordObservedTag: noop,
+    readSelection: () => selection, saveSelection: (value) => { selection = value; },
+    readJson: (key) => key === "" ? current : {}, writeJsonAtomic: noop, localRuleIds: () => new Set(ruleIds),
+    baselineLockfileFor: () => current, checkFloatingDependencies: (_tag, _sha, base) => {
+      assert.equal(base.sha, current.sha);
+      return { ok: true };
+    },
+    runCheck(tag) {
+      checks.push(tag);
+      return tag === seventh.ref && blocked
+        ? { ok: false, needs: "fix", reasonClass: "strict_rule_drift", ruleIds, message: "moved" }
+        : { ok: true };
+    },
+    authorizePolicy: () => ({ ok: true, entry, pin }), expectedBuild, isExpectedBuild, unexpectedBuildMessage,
+    recordCapsuleAndNeeds: (review) => { reviews.push(review); return {}; },
+    publishHostStatus: noop, clearNeedsState: noop, emitOsc7501: noop, refreshProviders: noop, heldLine: noop,
+    readPending: () => pending, staleRulesProblem, pollOffer, readActivationReceipt: () => ({}),
+    verifyActivationReceipt: () => ({ ok: true }), install: (_dir, build) => installs.push(build.sha),
+    buildStageVerifyAndActivate: (build) => { builds.push(build.sha); pending = build; return { staged: true }; },
+  });
+  ctx.now = () => now * 1000;
+  vm.runInContext([
+    "Date.now = now;", soakedTags.toString(),
+    section("function target(", "/** Downloads the pricing"),
+    section("async function chooseTarget(", "const heldLine"),
+    section("function recordVerdict(", "/** Reads the SHA-keyed"),
+    section("function isPendingEligible(", "// --------------------------------------------------------------- commands"),
+    section("async function update(opts)", "/**\n * Single owner command"),
+    section("async function applyPending(", "async function cmdApply("),
+  ].join("\n"), ctx);
+  const offline = () => ctx.chooseTarget({}, current, { ...options, mayCheck: false });
+  assert.equal((await ctx.chooseTarget({}, current, options)).sha, sixth.sha);
+  now++;
+  const expired = await offline();
+  assert.equal(expired.sha, current.sha, "yesterday's selection expired");
+  const rebuild = { ...pending, ...current, stagedAt: "today" };
+  assert.equal(pollOffer({ current, target: expired, pending: rebuild, rules: previous }), null);
+  await ctx.update({ channel: "nightly", force: true });
+  assert.deepEqual(checks, [sixth.ref, seventh.ref]);
+  assert.deepEqual(builds, [], "force must not rebuild the installed release while held");
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].toSha, seventh.sha);
+  assert.equal(reviews[0].fallbackVersion, null);
+  assert.deepEqual([...capsules[0].host.brokenRuleIds], ruleIds);
+  const held = await offline();
+  assert.equal(held.held.length, 1);
+  assert.equal(pollOffer({ current, target: held, pending, rules: previous }), null);
+  await assert.rejects(ctx.applyPending(), /no longer the selected release/);
+  assert.deepEqual(installs, []);
+  blocked = false;
+  await ctx.update({ channel: "nightly", "expect-sha": seventh.sha });
+  assert.deepEqual(builds, [seventh.sha]);
+  assert.equal(pollOffer({ current, target: await offline(), pending, rules: previous }).staged, true);
+  await ctx.applyPending({ sha: seventh.sha, blacksand: previous });
+  assert.deepEqual(installs, [seventh.sha]);
+  assert.deepEqual(checks, [sixth.ref, seventh.ref, seventh.ref]);
+
+  // A later gate can still veto an otherwise clean source check.
+  ctx.recordFailure = noop;
+  ctx.buildStageVerifyAndActivate = () => { throw Object.assign(new Error("blocked"), {
+    needs: "maintainer", reasonClass: "forbidden_endpoint",
+  }); };
+  await ctx.update({ channel: "nightly", force: true, json: true });
+  assert.equal((await offline()).held[0].reasonClass, "forbidden_endpoint");
+  await assert.rejects(ctx.applyPending(), /no longer the selected release/);
+  assert.equal(installs.length, 1);
 });

@@ -2,8 +2,8 @@
 
 blacksand-t3 builds [T3 Code](https://github.com/pingdotgg/t3code) from upstream
 source, with its telemetry, stock auto-updater, cloud sync, and other calls home removed.
-Each machine verifies the signed release `pin.json` names, then builds it locally in an
-isolated build account.
+Each machine selects a release under the signed policy in `pin.json`, then builds it
+locally in an isolated build account.
 
 Coding agents can also run in separate macOS accounts on an always-on host. The
 desktop app reaches them over SSH.
@@ -12,10 +12,12 @@ desktop app reaches them over SSH.
 
 - Every build removes T3 Code's usage reporting, OpenTelemetry export, T3 Connect/Clerk
   cloud services, native speech runtime, and stock auto-updater.
-- Upgrading `pin.json` locally (`./blacksand t3 upgrade`) checks the npm lockfile delta
-  against a 24-hour release-age gate and registry integrity hashes (verifying the local
-  clock against the npm registry's HTTPS `Date` header) before building, scanning the
-  packaged artifact, and running the packaged-server network tripwire.
+- [Continuous npm protection](docs/updates/how-updates-arrive.md#continuous-npm-protection)
+  checks installed and staged versions against advisories and signed revocations.
+  New dependency versions wait 24 hours, or 72 hours for new names. The updater
+  checks the local clock against npm, verifies registry integrity and holds
+  publishing identity changes for review. Artifact scanning and the packaged
+  network tripwire still run on every build.
 - A machine takes repository changes only when every commit along `main`'s `--first-parent`
   chain carries an SSH signature from a hardware key in `.allowed_signers`
   (`blacksand-maintainer` or `blacksand-recovery`). PR branches may be signed with a

@@ -20,7 +20,8 @@ import { verifySnapshot } from "./builder.mjs";
 import { isRegistryVersion, parseLockfile, splitPackage } from "./lockfile.mjs";
 import { DEADLINES } from "./git.mjs";
 import { applyRules, findHosts, scanForbidden } from "./strip-engine.mjs";
-import { ageText, pool } from "./gates.mjs";
+import { decodeIndex, requireSafe } from "./protection.mjs";
+import { ageText, pool, lockIdentities } from "./gates.mjs";
 import { neededOverrides, readOverrides } from "./overrides.mjs";
 import { PNPM_ENV, RAISE_PNPM, checkVitePlusHome, holdBuildTools, pnpmPinProblemIn, runsAsBuilder, seedVitePlusHome, verifiedPnpm, vitePlusHome } from "./pnpm.mjs";
 import { checkLinksInTree, checkResolution, trackedTree } from "./resolution.mjs";
@@ -322,6 +323,7 @@ async function typecheck(opts) {
 }
 
 async function typecheckOrLeaveOut({ sha, build, stripped, opts }) {
+  const checkedLock = fs.readFileSync(path.join(WORK, "pnpm-lock.yaml"));
   for (let attempt = 1; ; attempt++) {
     log("typechecking");
     const errors = await typecheck(opts);
@@ -334,6 +336,7 @@ async function typecheckOrLeaveOut({ sha, build, stripped, opts }) {
     leaveOutUncompiled(blamed, owners, stripped.skipped);
     checkoutWork(sha);
     stripped = strip({ sha, build, skipped: stripped.skipped });
+    fs.writeFileSync(path.join(WORK, "pnpm-lock.yaml"), checkedLock);
   }
 }
 
@@ -390,7 +393,7 @@ async function findLiquidGlassIcon() {
  * Runs upstream's packager in the build's private TMPDIR with lib/stage-install.mjs
  * shims and guard active.
  */
-async function packageApp(version, platform, opts, stages, request, icon) {
+async function packageApp(version, platform, opts, stages, request, icon, inventory) {
   log(`building desktop app ${version} (${platform.name}, unsigned)`);
   const verifiedLock = path.join(stages.tmpdir, "verified-lock.yaml");
   fs.copyFileSync(path.join(WORK, "pnpm-lock.yaml"), verifiedLock);
@@ -407,7 +410,13 @@ async function packageApp(version, platform, opts, stages, request, icon) {
   }
   if (compilation?.hits.monitor) env.T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR = "true";
   await runTail(process.execPath, ["scripts/build-desktop-artifact.ts", ...args, "--build-version", version], { ...opts, env }, "building the app");
-  const { lines } = verifyStageInstalls(stages, record);
+  const { lines, locks } = verifyStageInstalls(stages, record);
+  for (const lock of locks) {
+    for (const [pkg, integrity] of lockIdentities(lock)) {
+      if (inventory.has(pkg) && inventory.get(pkg) !== integrity) throw new Error("Staged integrity changed for " + pkg);
+      inventory.set(pkg, integrity);
+    }
+  }
   for (const line of lines) log(line);
   return compilation;
 }
@@ -513,13 +522,14 @@ function pruneStore() {
  * Builds `sha` into an unsigned app in `outDir` (default OUT). Owner-side
  * scanArtifact, packaged networkCheck, signing, and activation run after handoff.
  */
-export async function buildArtifact({ sha, version, platform, changes = null, baseline = null, baselines = {}, outDir = OUT, onDrift = () => {}, typecheckOnly = false, compileRequest = null }) {
+export async function buildArtifact({ repairs = [], advisories = fs.readFileSync(new URL("../advisories.gz", import.meta.url)), sha, version, platform, changes = null, baseline = null, baselines = {}, outDir = OUT, onDrift = () => {}, typecheckOnly = false, compileRequest = null }) {
   if (IS_BUILDER) {
-    const snap = verifySnapshot({ sha });
+    const snap = verifySnapshot({ sha, advisories });
+    repairs = snap.repairs;
     if (!snap.pinnedBy && snap.policyMode !== "floating") log(`building ${sha.slice(0, 10)}, which pin.json doesn't pin or float`);
   }
   const stages = platform.beginBuild();
-  const build = { version, changes, baseline, baselines };
+  const build = { version, changes, baseline, baselines, repairs };
   let gate = "strip";
   let releaseTools = async () => {};
   try {
@@ -534,7 +544,7 @@ export async function buildArtifact({ sha, version, platform, changes = null, ba
     const opts = { cwd: WORK, env: buildEnv() };
     if (!runsAsBuilder()) seedVitePlusHome(VITE_PLUS_HOME);
     checkVitePlusHome(VITE_PLUS_HOME);
-    await installDependencies(opts, sha);
+    const inventory = await installDependencies(opts, sha, decodeIndex(advisories), repairs);
     gate = "typecheck";
     progress("typechecking");
     const [stripped, icon] = await Promise.all([
@@ -550,7 +560,9 @@ export async function buildArtifact({ sha, version, platform, changes = null, ba
       progress("building the app");
       // Selective restore requires the entire parallel-build feature, including the client join.
       const request = IS_BUILDER && (outDir === OUT_CHECK || outDir === OUT) && !stripped.skipped.size ? compileRequest : null;
-      compilation = await packageApp(version, platform, opts, stages, request, stripped.skipped.has("app-icon") ? {} : icon);
+      fs.writeFileSync(path.join(stages.tmpdir, "advisories.gz"), advisories);
+      opts.env.BLACKSAND_T3_REPAIRED = JSON.stringify(repairs.map(r => r.selector));
+      compilation = await packageApp(version, platform, opts, stages, request, stripped.skipped.has("app-icon") ? {} : icon, inventory);
     }
     try {
       checkVitePlusHome(VITE_PLUS_HOME);
@@ -564,7 +576,7 @@ export async function buildArtifact({ sha, version, platform, changes = null, ba
     const artifact = collect(stages.findArtifact(), outDir);
     pruneStore();
     if (IS_BUILDER) prepareOutputForHandoff(outDir);
-    return { artifact, skipped: [...stripped.skipped.keys()], compilation: compilation?.capture() };
+    return { artifact, inventory: [...inventory], skipped: [...stripped.skipped.keys()], compilation: compilation?.capture() };
   } catch (error) {
     if (error.drift) onDrift(error.drift);
     error.gates ??= buildGates(error instanceof StrictDrift ? "strip" : gate);
@@ -579,14 +591,15 @@ export async function buildArtifact({ sha, version, platform, changes = null, ba
   }
 }
 
-/** Re-resolves the checkout's lockfile with scripts off, without installing. */
+// Project pnpmfiles can override allowBuilds even with --ignore-scripts.
+// Ignore them in both workspace passes. Staging uses our own hook instead.
 export function resolveLockfile(opts = { cwd: WORK, env: buildEnv() }, { pnpm = verifiedPnpm } = {}) {
-  run(pnpm(), ["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile", "--no-trust-lockfile"], opts);
+  run(pnpm(), ["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile", "--no-trust-lockfile", "--ignore-pnpmfile"], opts);
   return fs.readFileSync(path.join(opts.cwd, "pnpm-lock.yaml"), "utf8");
 }
 
-async function installDependencies(opts, sha) {
-  const overrides = readOverrides();
+async function installDependencies(opts, sha, index, repairs) {
+  const overrides = [...readOverrides(), ...repairs];
   log("installing dependencies");
   const baseText = fs.readFileSync(path.join(opts.cwd, "pnpm-lock.yaml"), "utf8");
   const needed = neededOverrides(baseText, overrides);
@@ -595,8 +608,13 @@ async function installDependencies(opts, sha) {
     log(`security overrides applied: ${needed.length} of ${overrides.length} apply, ${added.length} other version(s) added, all at least ${ageText()} old`);
   }
   const tree = trackedTree(mirrorOut(["ls-tree", "-r", "-t", "-z", sha], { dir: opts.cwd }, `listing ${sha.slice(0, 10)}'s files`));
-  checkLinksInTree(fs.readFileSync(path.join(opts.cwd, "pnpm-lock.yaml"), "utf8"), opts.cwd, tree);
-  run(verifiedPnpm(), ["install", "--frozen-lockfile", "--no-trust-lockfile"], opts);
+  const effective = fs.readFileSync(path.join(opts.cwd, "pnpm-lock.yaml"), "utf8");
+  checkLinksInTree(effective, opts.cwd, tree);
+  const inventory = lockIdentities(effective);
+  requireSafe(inventory, index, log);
+  run(verifiedPnpm(), ["install", "--frozen-lockfile", "--no-trust-lockfile", "--ignore-pnpmfile"], opts);
+  if (fs.readFileSync(path.join(opts.cwd, "pnpm-lock.yaml"), "utf8") !== effective) throw new Error("Frozen install changed its checked lockfile");
+  return inventory;
 }
 
 /** Dry run: checkout, strip, and blocking host allowlist check. Returns { ok, sha, message, skipped, drift, hosts, needs, reasonClass, ruleIds, unfamiliarHosts }. */

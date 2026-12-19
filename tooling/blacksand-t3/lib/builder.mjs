@@ -68,7 +68,7 @@ function extractFromVerifiedGit(root, verifiedHead, dest) {
   const repoTop = top.stdout.trim();
   const relComponent = path.relative(fs.realpathSync(repoTop), fs.realpathSync(root)).split(path.sep).join("/");
   const prefix = relComponent && !relComponent.startsWith("..") ? `${relComponent}/` : "";
-  const paths = [`${prefix}bin`, `${prefix}lib`, "src/trust"];
+  const paths = [`${prefix}bin`, `${prefix}lib`, "src/trust", "tooling/everblack/policy.mjs"];
   const hasPin = spawnSync("git", ["-C", repoTop, "cat-file", "-e", `${verifiedHead}:${prefix}${PIN_FILE}`]).status === 0;
   if (hasPin) paths.push(`${prefix}${PIN_FILE}`);
   const archive = spawnSync("git", ["-C", repoTop, "archive", "--format=tar", verifiedHead, "--", ...paths], { maxBuffer: 64 << 20 });
@@ -96,21 +96,27 @@ function extractFromVerifiedGit(root, verifiedHead, dest) {
 
 /**
  * What the build account unpacks: tooling/blacksand-t3/{bin,lib,pin.json}
- * and src/trust, preserving the runtime import paths. When `verifiedHead` is
+ * with Everblack policy and src/trust, preserving the runtime import paths. When `verifiedHead` is
  * given (a verified 40-char commit SHA), files are read directly from git's
  * immutable object store (`git archive <verifiedHead>`) so nothing edited on
  * disk after verification can enter the builder snapshot.
  */
-export function snapshotArchive({ root = ROOT, sha = null, verifiedHead = null } = {}) {
+export function snapshotArchive({ root = ROOT, sha = null, verifiedHead = null, advisories = null, repairs = [] } = {}) {
   const extra = fs.mkdtempSync(path.join(os.tmpdir(), "blacksand-snapshot-"));
   try {
     const component = path.join(extra, SNAPSHOT_COMPONENT);
-    const fromGit = SHA40.test(String(verifiedHead ?? "")) && extractFromVerifiedGit(root, verifiedHead, extra);
-    if (!fromGit) {
+    if (verifiedHead != null) {
+      if (!SHA40.test(verifiedHead) || !extractFromVerifiedGit(root, verifiedHead, extra)) {
+        throw new Error("Cannot extract the verified builder snapshot from Git");
+      }
+    } else {
       // Preserve repository-relative imports, including the one authoritative TS
       // verifier. Never copy the owner clone's .git, state, dependencies or secrets.
       fs.mkdirSync(component, { recursive: true });
       for (const dir of ["bin", "lib"]) fs.cpSync(path.join(root, dir), path.join(component, dir), { recursive: true });
+      const policy = path.join(extra, "tooling/everblack/policy.mjs");
+      fs.mkdirSync(path.dirname(policy), { recursive: true });
+      fs.copyFileSync(new URL("../../everblack/policy.mjs", import.meta.url), policy);
       const trust = path.join(extra, "src/trust");
       fs.mkdirSync(trust, { recursive: true });
       const source = fileURLToPath(new URL("../../../src/trust/", import.meta.url));
@@ -121,6 +127,7 @@ export function snapshotArchive({ root = ROOT, sha = null, verifiedHead = null }
       if (fs.existsSync(pinSource)) fs.copyFileSync(pinSource, path.join(component, PIN_FILE));
     }
 
+    if (advisories) fs.writeFileSync(path.join(component, "advisories.gz"), advisories);
     const pinFile = path.join(component, PIN_FILE);
     const pin = fs.existsSync(pinFile) ? fs.readFileSync(pinFile, "utf8") : null;
     const parsed = pin === null ? null : validatePin(JSON.parse(pin));
@@ -142,7 +149,7 @@ export function snapshotArchive({ root = ROOT, sha = null, verifiedHead = null }
     const policyMode = pinnedBy ? "pinned" : floatingBy ? "floating" : null;
 
     fs.writeFileSync(path.join(extra, "package.json"), '{"type":"module"}\n');
-    fs.writeFileSync(path.join(component, SNAPSHOT_FILE), `${JSON.stringify({ sha, pin: pin === null ? null : digest(pin), pinnedBy, policyMode })}\n`);
+    fs.writeFileSync(path.join(component, SNAPSHOT_FILE), `${JSON.stringify({ sha, ...(advisories && { advisories: digest(advisories), repairs }), pin: pin === null ? null : digest(pin), pinnedBy, policyMode })}\n`);
     const tar = spawnSync("tar", ["-C", extra, "-cf", "-", "."], { maxBuffer: 64 << 20 });
     if (tar.status !== 0) throw new Error(`couldn't package bin/, lib/ and pin.json: ${tar.stderr}`);
     return tar.stdout;
@@ -156,9 +163,10 @@ export function snapshotArchive({ root = ROOT, sha = null, verifiedHead = null }
  * run, i.e. for upstream `sha` (when given) and still carrying the pin.json
  * that was validated and sent. Returns snapshot.json.
  */
-export function verifySnapshot({ root = ROOT, sha = null } = {}) {
+export function verifySnapshot({ root = ROOT, sha = null, advisories = null } = {}) {
   const snapshot = readJson(path.join(root, SNAPSHOT_FILE), null);
   if (!snapshot) throw new Error(`the build account's code has no ${SNAPSHOT_FILE}; rerun the update`);
+  if (advisories && snapshot.advisories !== digest(advisories)) throw new Error("Advisory snapshot mismatch");
   if (sha && snapshot.sha !== sha) throw new Error(`the build account's code was copied to build ${snapshot.sha ?? "nothing in particular"}, not ${sha}`);
   const pinFile = path.join(root, PIN_FILE);
   const pin = fs.existsSync(pinFile) ? digest(fs.readFileSync(pinFile, "utf8")) : null;
@@ -166,8 +174,8 @@ export function verifySnapshot({ root = ROOT, sha = null } = {}) {
   return snapshot;
 }
 
-function syncCode(sha, verifiedHead = null) {
-  const archive = snapshotArchive({ sha, verifiedHead });
+function syncCode(sha, verifiedHead, advisories, repairs) {
+  const archive = snapshotArchive({ sha, verifiedHead, advisories, repairs });
   const install = 'rm -rf "$1/code.new" && mkdir -p "$1/code.new" "$1/tmp" && tar -C "$1/code.new" -xf - && rm -rf "$1/code" && mv "$1/code.new" "$1/code"';
   const result = asBuilder(["/bin/sh", "-c", install, "sh", BUILDER_HOME], { input: archive });
   if (result.status !== 0) throw new Error(`couldn't copy the code to ${BUILDER_USER}: ${result.stderr}`);
@@ -188,7 +196,7 @@ let builderLockDepth = 0;
  * installations so no two processes can clobber `_blacksand-build`'s `code/`,
  * `work/`, or `out/` concurrently.
  */
-export async function runAsBuilder(args, { onEvent = () => {}, verifiedHead = null } = {}) {
+export async function runAsBuilder(args, { onEvent = () => {}, verifiedHead = null, advisories = null, repairs = [] } = {}) {
   let releaseBuilderLock = null;
   if (builderLockDepth === 0) {
     const lockDir = path.dirname(BUILDER_LOCK);
@@ -201,7 +209,7 @@ export async function runAsBuilder(args, { onEvent = () => {}, verifiedHead = nu
   builderLockDepth++;
   try {
     const ref = args.includes("--ref") ? args[args.indexOf("--ref") + 1] : null;
-    syncCode(/^[0-9a-f]{40}$/.test(ref ?? "") ? ref : null, verifiedHead);
+    syncCode(/^[0-9a-f]{40}$/.test(ref ?? "") ? ref : null, verifiedHead, advisories, repairs);
     const env = {
       PATH: builderPath(),
       HOME: BUILDER_HOME,

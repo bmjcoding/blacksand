@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as vm from "node:vm";
 
+import { DRIFT_SCHEMA, uiEvaluationProjection } from "../lib/capsule.mjs";
 import { expectedBuild, isExpectedBuild, pollOffer, staleRulesProblem, unexpectedBuildMessage } from "../lib/expect.mjs";
 
 const A = "a".repeat(40);
@@ -45,7 +46,7 @@ test("the app's updater passes what it chose to the CLI", () => {
   assert.match(updater, /\["--expect-sha", build\.sha, \.\.\.\(build\.blacksand \? \["--expect-blacksand", build\.blacksand\] : \[\]\)\]/);
   const cli = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
   assert.match(cli, /"expect-sha": \{ type: "string" \}/);
-  assert.match(cli, /applyPending\(expectedBuild\(opts\)\)/);
+  assert.match(cli, /applyPending\(expectedBuild\(opts\), true\)/);
   assert.match(cli, /emit\(\{ type: "staged", ref, sha, version, blacksand \}\)/);
 });
 
@@ -89,7 +90,7 @@ test("poll never offers a build of another release than update's, one staged bef
 });
 
 /** cmdPoll from bin/t3, run against stubbed records. */
-function runPoll({ pending, target, rules, policy = "p".repeat(64) }) {
+function runPoll({ pending, target, rules, policy = "p".repeat(64), current = installed, needs = null, offline = true }) {
   const source = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
   const start = source.indexOf("async function cmdPoll(opts)");
   const end = source.indexOf("\nconst waitFor =", start);
@@ -100,10 +101,10 @@ function runPoll({ pending, target, rules, policy = "p".repeat(64) }) {
     installConfig: { role: "ui" },
     console: { log: () => {} },
     process: { env: {} },
-    readJson: () => installed,
+    readJson: () => current,
     readPending: () => pending,
     hasMirror: () => target !== null,
-    chooseTarget: async () => ({ ...target, held: [], verdict: null }),
+    chooseTarget: async () => ({ held: [], verdict: null, ...target }),
     pollOffer,
     blacksandCommit: () => rules,
     blacksandDigest: () => rules,
@@ -113,14 +114,36 @@ function runPoll({ pending, target, rules, policy = "p".repeat(64) }) {
     heldLine: () => "held",
     cliChannel: (channel) => channel,
     appChannel: () => "nightly",
-    readNeedsState: () => null,
-    uiEvaluationProjection: () => null,
+    tryLock: () => null, offline,
+    stagedProblem: () => null, installedRisk: () => null, readNeedsState: () => needs,
+    uiEvaluationProjection,
     evaluationRepoRoot: () => null,
     clearNeedsState: () => {},
     emit: (event) => events.push(event),
   });
-  return vm.runInContext(`${source.slice(start, end)}\ncmdPoll({ offline: true, json: true })`, context).then(() => events);
+  return vm.runInContext(`${source.slice(start, end)}\ncmdPoll({ offline, json: true })`, context).then(() => events);
 }
+
+test("a held target stays visible on restart and prevents an intermediate restart offer", async () => {
+  const current = { ...installed, ref: "v0.1.17-nightly.20261215.6288" };
+  const needs = {
+    schema: DRIFT_SCHEMA, needs: "maintainer", reasonClass: "unfamiliar_host", channel: "nightly",
+    toRef: "v0.1.17-nightly.20261216.6316", toSha: A, blacksandDigest: RULES,
+  };
+  const poll = async (options) => (await runPoll({ current, target: { ...current, held: [needs] }, rules: RULES, needs, ...options }))[0];
+  const restart = await poll();
+  assert.equal(restart.update, null);
+  assert.equal(restart.evaluation.toRef, needs.toRef);
+  assert.equal((await poll({ offline: false })).evaluation.toRef, needs.toRef);
+  for (const commit of [B, OTHER_RULES]) {
+    const held = await poll({ pending: staged(commit, RULES), needs: { ...needs, needs: "fix", reasonClass: "strict_rule_drift" } });
+    assert.equal(held.update, null);
+    assert.equal(held.evaluation.needs, "fix");
+  }
+  for (const change of [{ needs: "owner" }, { reasonClass: "policy_held" }, { toRef: current.ref }, { toRef: null }]) {
+    assert.ok((await poll({ needs: { ...needs, ...change } })).evaluation);
+  }
+});
 
 test("the CLI's poll announces a build made with older rules or stale policyDigest as a download, which update rebuilds", async () => {
   const [stale] = await runPoll({ pending: staged(A, OLD_RULES), target: newer, rules: RULES });
@@ -141,7 +164,7 @@ test("status says when the installed build isn't this clone's, and whether a bui
   assert.equal(buildStateLine({ current: {}, pending: null, head: RULES }), null, "nothing installed");
   assert.equal(buildStateLine({ current, pending: null, head: null }), null, "no HEAD to compare");
   assert.equal(buildStateLine({ current, pending: null, head: RULES }), "this clone: at 2222222222, but the installed build is from blacksand 1111111111: it isn't built yet; blacksand t3 update builds it");
-  assert.equal(buildStateLine({ current, pending: { sha: B, blacksand: RULES }, head: RULES }), "this clone: at 2222222222, but the installed build is from blacksand 1111111111: a build from it is staged and installs when the app restarts");
+  assert.equal(buildStateLine({ current, pending: { sha: B, blacksand: RULES }, head: RULES }), "this clone: at 2222222222, but the installed build is from blacksand 1111111111: a build from it is staged for recheck on restart");
   assert.equal(buildStateLine({ current, pending: { sha: B, blacksand: OTHER_RULES }, head: RULES }), "this clone: at 2222222222, but the installed build is from blacksand 1111111111: it isn't built yet; blacksand t3 update builds it");
   assert.match(buildStateLine({ current: { sha: A }, pending: null, head: RULES }), /from an unrecorded blacksand commit/);
   // bin/t3's status prints it, keyed by blacksandDigest() (content digest of bin/ + lib/).

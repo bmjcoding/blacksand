@@ -9,17 +9,17 @@ This page is a reference, not a block to paste.
 
 | Command | Purpose |
 |---|---|
-| `blacksand t3 update` | build the pinned release on your track, then strip, build, verify, smoke-test and install it |
+| `blacksand t3 update` | Check the newest eligible release on a floating track or the exact signed release on a pinned track. Verify before installing or staging. |
 | `blacksand t3 update --force` | Recheck cached release verdicts and rebuild even when nothing changed. Bypasses dependency metadata and compiler caches. All gates still apply. |
 | `blacksand t3 update --no-cache` | Fetch registry metadata afresh and compile from source if a build is needed. An eligible staged or installed build still counts as current. The ordinary pnpm store still applies. |
 | `blacksand t3 update --channel nightly` | build a given track: nightly, preview or stable. It refuses a track that `pin.json` doesn't pin |
 | `blacksand t3 upgrade --channel nightly --ref TAG --no-install` | build and verify TAG without installing, then write it into `pin.json`: a floating or held channel's floor (keeping its soak or hold reason), else its pin. It refuses a held channel unless `--channel` names it, and a floor older than the current one unless `--allow-downgrade` |
 | `blacksand t3 update --channel stable --allow-downgrade` | switch to a track whose release is older than the one installed. Without this flag, it keeps the installed one |
-| `blacksand t3 update --channel stable --unpinned` | build a track that `pin.json` doesn't pin. It takes the track's newest release that is at least 48 hours old, without the evaluator's gates |
+| `blacksand t3 update --channel stable --unpinned` | build a track that `pin.json` doesn't pin. It takes the track's newest release that is at least 24 hours old by default, with dependency checks |
 | `blacksand t3 update --ref TAG_OR_SHA` | build any tag or commit you name, without checking it against the pin |
 | `blacksand t3 update --expect-sha SHA` | build only if the approved release is still SHA. The app's download runs this |
-| `blacksand t3 poll` | take any newer signed pin, then check whether there's a newer release |
-| `blacksand t3 poll --offline` | the same check, from local state only. The app's automatic checks run this |
+| `blacksand t3 poll` | refresh signed policy, reassess installed npm dependencies and check for a newer release |
+| `blacksand t3 poll --offline` | Check local state only. The app uses this at startup. A held nightly stays visible and blocks older restart offers. Choose **Acknowledge** to reduce its warning to an amber dot on this device. Click the dot to review details or restore the warning. A different finding gets a fresh warning. |
 | `blacksand t3 check` | dry-run the rules against the pinned release, or any release with `--ref`, without building |
 | `blacksand t3 check --typecheck` | Run the strip rules, dependency install, typechecks and both source host scans for intermediate edits. Packaging and runtime verification still require a full build. |
 | `blacksand t3 check --build` | Build, scan and exercise the app without installing. Isolated checks can reuse [compiler outputs](building/pipeline.md#incremental-compilation). |
@@ -34,8 +34,8 @@ This page is a reference, not a block to paste.
 | `blacksand t3 review` | gather the waiting build's report and upstream commits for an agent |
 | `blacksand t3 smoke` | rerun the zero-egress smoke test on the last build |
 | `blacksand t3 launch` | open the app, first installing a waiting build if this clone's commit made it |
-| `blacksand t3 status` | show the installed build, the pin and its gates, the schedule, the role, the build account and signing |
-| `blacksand t3 rollback` | swap back to the previously installed build |
+| `blacksand t3 status` | show the installed build, last dependency assessment, the pin and its gates, the schedule, the role, the build account and signing |
+| `blacksand t3 rollback` | recheck the previous build against current revocations and advisories before switching back |
 | `blacksand t3 schedule` | schedule updates hourly, the default |
 | `blacksand t3 schedule --day monday --hour 4` | schedule them weekly at 4:00, or daily with `--day daily` |
 | `blacksand t3 unschedule` | turn off scheduled updates |
@@ -87,7 +87,7 @@ yourself.
 | `BLACKSAND_T3_UPDATE_DAY`, `BLACKSAND_T3_UPDATE_HOUR` | `install.sh`'s schedule (`hourly`, `daily` or a weekday) |
 | `BLACKSAND_T3_VAULT` | `install.sh`'s 1Password vault for the signing certificate (default `Personal`) |
 | `BLACKSAND_T3_HOME`, `BLACKSAND_T3_APPS`, `BLACKSAND_T3_UPDATE_REQUESTS`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME` | install locations ([desktop](install/desktop.md#changing-role-or-locations)) |
-| `BLACKSAND_T3_MIN_AGE_DAYS` | the dependency age gate, in days (default 1: 24 hours) |
-| `BLACKSAND_T3_SOAK_HOURS` | the soak for unpinned tracks (default 48) |
+| `BLACKSAND_T3_MIN_AGE_DAYS` | minimum days on npm, at least one day for an existing name or three for a new name |
+| `BLACKSAND_T3_SOAK_HOURS` | release wait in hours unless signed policy specifies one (6 for nightly, 24 otherwise) |
 | `BLACKSAND_T3_UNISOLATED_BUILD=1` | let a checkout that isn't an install build as you, for CI and development |
 | `BLACKSAND_T3_GITHUB_TOKEN` | a GitHub token for the advisory API (CI) |

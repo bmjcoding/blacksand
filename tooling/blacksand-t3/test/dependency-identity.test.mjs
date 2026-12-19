@@ -88,7 +88,7 @@ test("checkResolution refuses a re-resolution that swaps an existing version's s
     /is-number@7\.0\.0 is resolved from http:\/\/127\.0\.0\.1:9\/payload\.tgz, not the npm registry/,
   );
   await assert.rejects(checkResolution(base, lockfileOf({ "is-number@7.0.0": "sha512-c3dhcHBlZA==" }), { overrides: [], gate: nothing }), /changed what an already checked version is.*is-number@7\.0\.0/);
-  // An override's fix skips the age gate, not the registry's bytes.
+  // The registry integrity check also applies to overrides.
   const overrides = [{ selector: "is-number@7.0.0", version: "7.0.1", advisories: [] }];
   const badBytes = async () => ({ young: [], unknown: [], substituted: [{ pkg: "is-number@7.0.1", why: "locked as x, but the registry's tarball is y" }] });
   await assert.rejects(checkResolution(base, lockfileOf({ "is-number@7.0.1": "sha512-eA==" }), { overrides, gate: badBytes }), /is-number@7\.0\.1 \(locked as x/);
@@ -100,10 +100,10 @@ test("checkResolution: the security overrides must take, and versions the base l
   const noGate = async () => assert.fail("the age gate shouldn't run: nothing was added");
   // A vulnerable version an override replaces is still there.
   await assert.rejects(checkResolution(base, base, { overrides, gate: noGate }), /security overrides didn't take: body-parser@2.3.0/);
-  // Its fix is fine without an age check (the gate still checks its integrity); nothing else was added.
+  // An override alone cannot waive the age check.
   const fixed = lockfileOf({ "is-number@7.0.0": "sha512-AAAA", "body-parser@2.4.0": "sha512-AAAA" });
-  const oldEnough = async () => ({ young: [{ pkg: "body-parser@2.4.0", publishedAt: "2026-10-29T00:00:00.000Z" }], unknown: [], substituted: [] });
-  assert.deepEqual((await checkResolution(base, fixed, { overrides, gate: oldEnough })).added, []);
+  const tooNew = async () => ({ young: [{ pkg: "body-parser@2.4.0", publishedAt: "2026-10-29T00:00:00.000Z" }], unknown: [], substituted: [] });
+  await assert.rejects(checkResolution(base, fixed, { overrides, gate: tooNew }), /body-parser@2.4.0/);
   // A version the base doesn't have, under the minimum age.
   const youngGate = async () => ({ young: [{ pkg: "fresh@1.0.1", publishedAt: "2026-10-29T00:00:00.000Z" }], unknown: [], substituted: [] });
   await assert.rejects(checkResolution(base, lockfileOf({ "is-number@7.0.0": "sha512-AAAA", "body-parser@2.4.0": "sha512-AAAA", "fresh@1.0.1": "sha512-AAAA" }), { overrides, gate: youngGate }), /under 24 hours old.*fresh@1\.0\.1/);
@@ -117,9 +117,9 @@ test("WORK's resolution and frozen install force pnpm's lockfile verification on
   const record = path.join(scratch, "pnpm-args");
   fs.writeFileSync(path.join(bin, "pnpm"), `#!/bin/sh\necho "$@" >> '${record}'\necho "lockfileVersion: '9.0'" > pnpm-lock.yaml\n`, { mode: 0o755 });
   resolveLockfile({ cwd: work, env: { PATH: `${bin}:/usr/bin:/bin` } }, { pnpm: () => path.join(bin, "pnpm") });
-  assert.match(fs.readFileSync(record, "utf8"), /^install --lockfile-only --ignore-scripts --no-frozen-lockfile --no-trust-lockfile$/m);
+  assert.match(fs.readFileSync(record, "utf8"), /^install --lockfile-only --ignore-scripts --no-frozen-lockfile --no-trust-lockfile --ignore-pnpmfile$/m);
   const source = fs.readFileSync(new URL("../lib/build.mjs", import.meta.url), "utf8");
-  assert.match(source, /run\(verifiedPnpm\(\), \["install", "--frozen-lockfile", "--no-trust-lockfile"/);
+  assert.match(source, /run\(verifiedPnpm\(\), \["install", "--frozen-lockfile", "--no-trust-lockfile", "--ignore-pnpmfile"/);
   assert.match(source, /pnpm_config_trust_lockfile: "false"/);
 });
 
@@ -141,7 +141,7 @@ test("verified facts bridge poll to download, retaining advisories and recheckin
     now, cacheFile, meta, onProgress: (p) => progress.push(p), ...options,
   });
   const first = await run();
-  assert.ok(first.ok);
+  assert.equal(first.ok, false);
   assert.equal(first.advisories.length, 1);
   assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600);
   assert.deepEqual(await run({ now: now + 299999 }), first);

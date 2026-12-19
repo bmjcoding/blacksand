@@ -7,6 +7,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import vm from "node:vm";
+import { spawnSync } from "node:child_process";
+import { snapshotArchive, SNAPSHOT_COMPONENT } from "../lib/builder.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -25,7 +27,7 @@ const list = (entries) => entries.map(([principal, key]) => `${principal} namesp
 const treeOf = (f, rev = "HEAD") => run(f.origin, ["rev-parse", `${rev}^{tree}`]);
 
 /** bin/t3's update(), run with build/install stubbed, a staged build of the pinned release waiting. */
-async function updateBody({ verdict, scheduled, buildFailure, role = "host", unisolatedBuild = false, opts = {}, receiptOk = true, pinDoc = { version: 1, channels: { nightly: { ref: NIGHTLY(3917), sha: "a".repeat(40), evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } } } }) {
+async function updateBody({ verdict, scheduled, buildFailure, repair = false, role = "host", unisolatedBuild = false, opts = {}, receiptOk = true, pinDoc = { version: 1, channels: { nightly: { ref: NIGHTLY(3917), sha: "a".repeat(40), evaluatedAt: "2026-10-30T00:00:00.000Z", leftOut: [] } } } }) {
   const src = fs.readFileSync(new URL("../bin/t3", import.meta.url), "utf8");
   const authFn = src.slice(src.indexOf("function authorizePolicy("), src.indexOf("// --------------------------------------------------------------- commands"));
   const body = src.slice(src.indexOf("async function update(opts)"), src.indexOf("/**\n * Single owner command"));
@@ -33,8 +35,8 @@ async function updateBody({ verdict, scheduled, buildFailure, role = "host", uni
   const seen = { build: 0, install: 0, verdicts: [], failures: [], events: [], process: { exitCode: 0 } };
   const quiet = () => {};
   const context = vm.createContext({
-    fetchUpstream: async () => {}, progress: quiet, CURRENT: "", LAST_FAILURE: "", RECEIPT: "", readJson: () => ({}),
-    chooseTarget: async () => ({ ...chosen, held: [], lockText: null, isFloorFallback: false }), versionOf: () => "v", blacksandDigest: () => "b".repeat(40),
+    fetchUpstream: async () => {}, progress: quiet, CURRENT: "", LAST_FAILURE: "", RECEIPT: "", readJson: () => repair ? { ...chosen, installedAt: "yesterday", blacksand: "b".repeat(40) } : {},
+    monitorInstalled: () => repair && new Set(["demo@1.0.0"]), installedRepair: () => repair, stagedProblem: quiet, chooseTarget: async () => ({ ...chosen, held: [], lockText: null, isFloorFallback: false }), versionOf: () => "v", blacksandDigest: () => "b".repeat(40),
     policyDigest: () => "d".repeat(64),
     expectedBuild: () => null, isExpectedBuild: () => true, readPending: () => ({ ...chosen, blacksand: "b".repeat(40), policyDigest: "d".repeat(64) }),
     readActivationReceipt: () => ({ version: 2, sha: chosen.sha, blacksand: "b".repeat(40), policyDigest: "d".repeat(64), artifactDigest: "e".repeat(64) }),
@@ -51,6 +53,14 @@ async function updateBody({ verdict, scheduled, buildFailure, role = "host", uni
   await vm.runInContext(`${authFn}\n${body}\nupdate(${JSON.stringify(opts)})`, context);
   return { ...seen, message: seen.events.at(-1)?.message };
 }
+
+test("an eligible same-commit repair bypasses the up-to-date shortcut and an older staged build", async () => {
+  const seen = await updateBody({ verdict: { result: "verified" }, repair: true, buildFailure: { needs: "maintainer", reasonClass: "dependency_risk" } });
+  assert.equal(seen.build, 1);
+  assert.equal(seen.install, 0);
+  assert.deepEqual(seen.verdicts, []);
+  assert.deepEqual(seen.failures, []);
+});
 
 test("update builds and installs nothing until HEAD & working tree are verified here, and says how to recover", async () => {
   const refused = { result: "refused", message: "commit abc isn't signed" };
@@ -92,12 +102,34 @@ test("local packaging failures block automatic retries without marking the relea
   }
 });
 
+test("the builder gets committed Everblack policy and never falls back to a mutable checkout", () => {
+  const f = fixture();
+  const policy = "tooling/everblack/policy.mjs";
+  const root = path.join(f.origin, SNAPSHOT_COMPONENT);
+  const before = head(f.origin);
+  const verifiedHead = f.commit(f.owner, {
+    [policy]: "// verified", "src/trust/check.ts": "// fixture",
+    [SNAPSHOT_COMPONENT + "/bin/t3"]: "// fixture", [SNAPSHOT_COMPONENT + "/lib/build.mjs"]: "// fixture",
+  }, "verified runtime");
+  fs.writeFileSync(path.join(f.origin, policy), "// changed");
+  const input = snapshotArchive({ root, verifiedHead });
+  const file = spawnSync("tar", ["-xOf", "-", "./" + policy], { input, encoding: "utf8" });
+  assert.equal(file.status, 0, file.stderr);
+  assert.equal(file.stdout, "// verified");
+  assert.throws(() => snapshotArchive({ root, verifiedHead: before }), /verified builder snapshot/);
+});
+
 test("verifyBuildCheckout refuses modified, untracked, or gitignored edits in build/policy paths (B3)", () => {
   const f = fixture();
   f.commit(f.owner, { "lib/rules.mjs": "// signed\n" }, "add signed rules");
   const clone = f.fresh("clean");
   const ok = verifyBuildCheckout({ repo: clone, componentRoot: clone, now: T });
   assert.equal(ok.result, "verified");
+  const policy = path.join(clone, "tooling/everblack/policy.mjs");
+  fs.mkdirSync(path.dirname(policy), { recursive: true });
+  fs.writeFileSync(policy, "// unsigned policy");
+  assert.equal(verifyBuildCheckout({ repo: clone, componentRoot: clone, now: T }).result, "refused");
+  fs.unlinkSync(policy);
   // Edit a tracked rule file without committing: must be refused!
   fs.writeFileSync(path.join(clone, "lib/rules.mjs"), "// tampered\n");
   const dirty = verifyBuildCheckout({ repo: clone, componentRoot: clone, now: T });
@@ -161,7 +193,7 @@ async function updateWithPin(file) {
   const seen = { verified: 0, built: [] };
   const quiet = () => {};
   const context = vm.createContext({
-    readPin: () => readPin(file), channelEntry, unpinnedProblem, SOAK_HOURS: 3, cliChannel: (channel) => channel, appChannel: () => "nightly",
+    monitorInstalled: quiet, checkRelease: quiet, readPin: () => readPin(file), channelEntry, unpinnedProblem, soakHoursFor: () => 3, cliChannel: (channel) => channel, appChannel: () => "nightly",
     revParse: (ref) => (ref === NEWEST ? "b".repeat(40) : ref), channelOfRef: () => "nightly", commitTime: () => 0,
     soakedTags: () => [NEWEST], MAX_FALLBACK: 5, verdictFor: async () => ({ ok: true }), heldLine: () => "",
     readLedger: () => ({ version: 1, channels: {} }), checkLedgerCandidate: () => ({ ok: true }), recordObservedTag: quiet, LEDGER: "", RECEIPT: "",

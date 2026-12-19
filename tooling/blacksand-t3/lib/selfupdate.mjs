@@ -73,7 +73,7 @@ export function verifyHead({ repo = ROOT, now = Date.now() } = {}) {
  *   1. Verifies HEAD's first-parent history via verifyHead().
  *   2. Compares the working tree byte-for-byte against HEAD (compareWorktree)
  *      across all build and policy paths (`.allowed_signers`, `src/trust/`,
- *      `pin.json`, `bin/`, `lib/`), catching modified, missing, untracked, and
+ *      Everblack policy, `pin.json`, `bin/`, `lib/`), catching modified, missing, untracked, and
  *      even gitignored files in those directories.
  *   3. Confirms HEAD did not move during verification.
  */
@@ -105,6 +105,7 @@ export function verifyBuildCheckout({ repo = ROOT, componentRoot = ROOT, now = D
     const clean = name.replace(/\/$/, "");
     return (
       clean === ".allowed_signers" ||
+      clean === "tooling/everblack" || clean === "tooling/everblack/policy.mjs" ||
       clean === "src/trust" ||
       clean.startsWith("src/trust/") ||
       clean === `${prefix}pin.json` ||

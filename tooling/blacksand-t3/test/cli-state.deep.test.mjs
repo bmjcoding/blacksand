@@ -3,6 +3,7 @@
 // app-activation.test.mjs and install-config.test.mjs cover the underlying recovery and role rules in-process).
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import { copyRuntime } from "./copy-runtime.mjs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, test } from "node:test";
@@ -10,7 +11,6 @@ import assert from "node:assert/strict";
 
 import { BUILDER_MARKER } from "../lib/util.mjs";
 
-const REPO = path.dirname(path.dirname(new URL(import.meta.url).pathname));
 const isMac = process.platform === "darwin";
 const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3b-cli-")));
 
@@ -37,8 +37,7 @@ function cli() {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3b-cli-")));
   const repo = path.join(dir, "repo/tooling/blacksand-t3");
   fs.mkdirSync(repo, { recursive: true });
-  fs.cpSync(new URL("../../../src/trust", import.meta.url), path.join(dir, "repo/src/trust"), { recursive: true });
-  for (const part of ["bin", "lib"]) fs.cpSync(path.join(REPO, part), path.join(repo, part), { recursive: true });
+  copyRuntime(repo);
   const home = path.join(dir, "home");
   fs.mkdirSync(home, { mode: 0o700 });
   const apps = path.join(dir, "Applications");
@@ -74,8 +73,7 @@ function cli() {
 function smokeClone() {
   const dir = tmp();
   const repo = path.join(dir, "repo/tooling/blacksand-t3");
-  fs.cpSync(new URL("../../../src/trust", import.meta.url), path.join(dir, "repo/src/trust"), { recursive: true });
-  for (const part of ["bin", "lib"]) fs.cpSync(path.join(REPO, part), path.join(repo, part), { recursive: true });
+  copyRuntime(repo);
   const server = path.join(repo, "build", "work", "apps", "server", "dist");
   fs.mkdirSync(server, { recursive: true });
   fs.writeFileSync(path.join(server, "bin.mjs"), "process.exit(17);\n");

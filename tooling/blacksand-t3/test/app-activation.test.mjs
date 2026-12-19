@@ -3,6 +3,7 @@
 // fails, or wherever the process dies, recovery leaves the folders and the
 // records agreeing, and it only ever finishes a journal this install wrote. And
 // what counts as the app running: the desktop, not servers run from it.
+import { copyRuntime } from "./copy-runtime.mjs";
 import fsDefault, * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -172,7 +173,6 @@ test("a damaged journal stops recovery instead of guessing", () => {
 
 // ------------------------------------------ which journals recovery finishes --
 
-const REPO = path.dirname(path.dirname(new URL(import.meta.url).pathname));
 
 /** Installed v2, rollback copy v1, v3 staged; an unrelated project beside them. */
 function journalWorld() {
@@ -283,9 +283,8 @@ test("journals this install wrote still recover, from either staging folder", ()
 test("the CLI refuses a crafted rollback journal naming another project, and leaves it alone", () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3b-app-cli-")));
   const repo = path.join(dir, "repo/tooling/blacksand-t3");
-  fs.cpSync(new URL("../../../src/trust", import.meta.url), path.join(dir, "repo/src/trust"), { recursive: true });
+  copyRuntime(repo);
   fs.mkdirSync(repo, { recursive: true });
-  for (const part of ["bin", "lib"]) fs.cpSync(path.join(REPO, part), path.join(repo, part), { recursive: true });
   const state = path.join(repo, "state");
   fs.mkdirSync(state, { mode: 0o700 });
   const victim = path.join(dir, "unrelated-project");
